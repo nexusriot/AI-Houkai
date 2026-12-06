@@ -1,7 +1,7 @@
 """Numbers in the documentation must match the thing they describe.
 
 `docs/DESIGN.md` carries a per-file table of what each test module covers, and
-both it and the README quote a headline total. Every one of those numbers is a
+quotes a headline total. Every one of those numbers is a
 hand-maintained copy of something pytest already knows, and an audit found
 thirteen of them stale, two modules missing from the table entirely, and a
 "needs_model" count off by one — none of which any reader could have caught
@@ -34,10 +34,11 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 DESIGN = REPO / "docs" / "DESIGN.md"
 README = REPO / "README.md"
+CONFIGURING = REPO / "docs" / "CONFIGURING.md"
 
 # `| `test_foo.py` | 12 | …` — the table rows in DESIGN.md's test inventory.
 _ROW = re.compile(r"^\| `(test_\w+\.py)` \| (\d+) \|", re.MULTILINE)
-# `### 1356 tests across 47 files`, and the same pair in the README's comments.
+# `### 1356 tests across 47 files` — DESIGN.md's test-inventory heading.
 _HEADLINE = re.compile(r"(\d+) tests across (\d+) files")
 
 
@@ -87,10 +88,9 @@ def test_design_table_counts_are_current(collected: Counter) -> None:
         f"{stale}")
 
 
-@pytest.mark.parametrize("doc", [DESIGN, README])
+@pytest.mark.parametrize("doc", [DESIGN])
 def test_headline_totals_are_current(doc: Path, collected: Counter) -> None:
-    """`N tests across M files` — quoted in DESIGN.md's heading and twice in
-    the README's tree/commands."""
+    """`N tests across M files` — quoted in DESIGN.md's test-inventory heading."""
     found = _HEADLINE.findall(doc.read_text())
     assert found, f"{doc.name} no longer quotes a test total"
     want = (str(sum(collected.values())), str(len(collected)))
@@ -104,7 +104,7 @@ def test_needs_model_count_is_current() -> None:
     """The fast suite's promise: everything else runs on FakeEmbedder, and
     exactly this many tests opt back into a real sentence-transformers model."""
     marked = sum(_collect("-m", "needs_model").values())
-    for doc in (DESIGN, README):
+    for doc in (DESIGN,):
         quoted = re.findall(r"\*{0,2}(\d+) tests?\*{0,2} (?:are )?marked "
                             r"`needs_model`", doc.read_text())
         assert quoted, f"{doc.name} no longer quotes the needs_model count"
@@ -120,7 +120,7 @@ _TOOL_CLAIM = re.compile(r"(\d+)\s*(?:MCP\s+)?tools?\b")
 _ROUTE_CLAIM = re.compile(r"(?:(\d+)\s*HTTP\s+routes?\b|HTTP\s+routes?\s*\((\d+)\))")
 
 
-@pytest.mark.parametrize("doc", [DESIGN, README])
+@pytest.mark.parametrize("doc", [DESIGN, README, CONFIGURING])
 def test_documented_surface_sizes_match_parity(doc: Path) -> None:
     """Prose quotes the size of the remote surface in a dozen places.
 

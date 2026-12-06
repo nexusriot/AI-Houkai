@@ -37,6 +37,7 @@
 26. [Curation & Trash](#26-curation--trash)
 27. [Working Set: Pinned, Trust, Idempotent](#27-working-set-pinned-trust-idempotent)
 28. [Retrieval Evaluation](#28-retrieval-evaluation)
+29. [Feature Matrix](#29-feature-matrix)
 
 ---
 
@@ -1236,6 +1237,21 @@ from real ones. Re-derive the marker set with
 `AI_HOUKAI_TEST_REAL_EMBEDDER=1 pytest tests/ -q` — whatever fails needs the
 marker.
 
+### Running the suites
+
+```bash
+pytest tests/ -q                       # whole unit suite
+pytest tests/ -q -m "not needs_model"  # the fast subset — no torch, no download
+pytest functional_tests -v             # 16 black-box e2e tests (needs an install)
+./functional_tests/run.sh              # hermetic container: unit + functional
+cd go && go test ./...                 # Go port (add -race for concurrent packages)
+```
+
+The functional suite drives the installed `houkai` / `ai-houkai-serve` console
+scripts as subprocesses; running it in the container is the only thing that
+exercises a genuinely clean install. CI runs both ports plus a port-parity job
+— see [.github/workflows/ci.yml](../.github/workflows/ci.yml).
+
 This is what makes CI viable: the fast job installs the `[test]` extra, which
 deliberately omits `sentence-transformers`, and asserts the module is absent so
 the promise cannot rot.
@@ -1986,7 +2002,7 @@ tick.
 | background daemon | `houkai maintenance start/status/stop` | `spawn_detached()` + PID file, logs to `~/.ai_houkai/maintenance.log` |
 
 Configuration lives in the `[maintenance]` section of
-`~/.config/ai_houkai/config.toml` (see README for the full key list);
+`~/.config/ai_houkai/config.toml` (see [CONFIGURING.md](CONFIGURING.md#scheduled-maintenance) for the full key list);
 `reflect.apply` defaults to **false** so reflection observes without
 writing until explicitly enabled, and `reflect.summarizer` selects an
 LLM summarizer spec (§7) for the daemon's reflection runs.
@@ -2174,15 +2190,37 @@ core memory layer, mirroring the project's lean-deps stance (cf. the stdlib
 | `GET\|POST /recall` | `recall(...)` incl. `source`/`since`/`until`/`include_expired`/`explain`; the POST body also carries the advanced knobs (`fusion`, `diversity`, `dedup_threshold`, `min_cosine`, `graph` weight, and an `expand` object incl. `rerank`) that don't map onto a query string |
 | `POST /recall_pack` | `recall_pack(...)` incl. `graph` weight + `expand` (rerank) |
 | `POST /links` · `POST /unlink` | `link` / `unlink` |
-| `POST /supersede` · `POST /conflicts` | `supersede` / `find_conflicts` |
+| `POST /supersede` · `POST /restore` · `POST /conflicts` | `supersede` / `restore` / `find_conflicts` |
+| `POST /auto_context` | `auto_context_pack(task, ...)` — multi-angle context block; response adds the fan-out `queries` |
+| `POST /subgraph` · `POST /find_path` | `subgraph(memory_ids, depth?)` / `find_path(a, b)` |
+| `POST /merge` · `GET /memories/{id}/versions` | `merge` (re-points incoming links) / `versions` (§26) |
+| `GET /tags` · `POST /tags/rename` · `POST /tags/merge` · `DELETE /tags/{tag}` | tag curation (§26) |
+| `GET /trash` · `POST /trash` · `POST /trash/restore` · `POST /trash/purge` | recoverable delete (§26) |
+| `GET /journal?n=&op=&since=` · `POST /undo` | audit-journal tail / reverse a journaled mutation (`{ts?, memory_id?}`) (§18) |
+| `POST /nuke` | delete every memory — guarded by `{"confirm": "DELETE ALL"}` |
+| `POST /export` · `POST /import` | `.ahkai` archives at server-side paths (§19). Because they reach past the store onto the filesystem, they **require a configured auth token** — a tokenless server refuses them |
 
-The stable `/recall` parameter set is `query`, `k` / `token_budget`, `type`,
-`tag`, `min_importance`, `source`, `since`, `until`, `mode`,
-`include_superseded`, `include_expired`, and `explain`. The heavier ranking
-and compression knobs (`fusion`, `diversity`, `dedup_threshold`, `min_cosine`,
-`expand`, and `recall_pack`'s `compress*` group) are **not** exposed over
-HTTP; a configured `reranker` still applies (it is store config, not a request
-param). Callers needing the full ranking surface use the Python API or MCP.
+`GET /recall` takes `query`, `k`, `type`, `tag`, `min_importance`, `source`,
+`since`, `until`, `mode`, `include_superseded`, `include_expired`, `explain`,
+`overfetch`, `as_of`, `min_trust`, `lexical_index` and `touch`; the POST body
+additionally takes `fusion` (`weighted`|`rrf`), `diversity`,
+`dedup_threshold`, `min_cosine`, `graph` and a nested `expand` object.
+`/recall_pack` accepts the same ranking knobs plus the compression trio
+`compress`/`compress_threshold`/`compress_min_group` (responses include a
+`compressed_groups` list). `/auto_context` takes `task` (required) plus
+`token_budget`, `max_phrases`, `mode`, `min_cosine`, `header` and the same
+compression trio. A configured `reranker` still applies (it is store config,
+not a request param).
+
+`touch=false` makes recall read-only — access counters aren't bumped, so
+eval/monitoring traffic doesn't feed decay reinforcement. String `tags` in
+`POST /memories` / `PATCH /memories/{id}` are coerced to a one-element list
+(anything other than a string or list of strings is a `400`). Every serialised
+memory carries `pinned` and `trust` explicitly — including their defaults
+(`false` / `"trusted"`) — because an absent key would be indistinguishable
+from "not pinned" / "unlabelled". `POST /memories` returns `201`/`stored:true`
+when a row is created, `200`/`stored:false` when `idempotent` matched an
+existing one, and `409` only for a real conflict rejection.
 
 ### Design
 
@@ -2220,6 +2258,14 @@ param). Callers needing the full ranking surface use the Python API or MCP.
   trusted network or reverse proxy.
 - **Attribution.** The server sets the store's actor to `"http"`, so journal
   entries from API writes are distinguishable from `cli` / `mcp` / `lib`.
+- **Concurrency.** The server is multi-threaded but serialises all store
+  access through a single lock, because `MemoryStore` writes (links,
+  supersede, the access-count bump on every recall) are read-modify-write and
+  would otherwise race under concurrent requests. ChromaDB already serialises
+  internally, so the lock costs little; for true parallelism run multiple
+  processes against separate stores. (`AsyncMemoryStore` gives the same
+  guarantee in-process via a single-threaded executor, since ChromaDB's
+  SQLite backend is not safe under concurrent writes.)
 
 ### Entry points
 
@@ -2347,6 +2393,27 @@ asserted), which keeps diffs readable and duplicates impossible.
 The Python test additionally checks that every tool and route appears in its
 module's docstring inventory — the docstring is the thing agents and readers
 actually see, and it had already drifted (`POST /memories/batch` was missing).
+
+### What the Go port covers
+
+The Go port (`go/`) ships two static binaries (`houkai` CLI + `ai-houkai-mcp`
+MCP server) with no Python runtime, packaged as a Debian `.deb` and macOS
+tarballs. Beyond the asserted remote surface it also ports hybrid retrieval
+with the full ranking suite (RRF, MMR diversity/dedup, `min_cosine`,
+read-only/`explain` recall, created-based recency, multi-hop link decay, CJK
+tokenization), graph-proximity fusion and gated expansion, context packing
+with compression, reranking, TTL, point-in-time history, runtime metrics, the
+curation set, trash, pinned/trust/idempotent writes, tiered reflection, the
+retrieval-eval harness (metric-for-metric with Python, same gold-set format),
+decay/reflection with LLM summarizers, bulk ingest, collections, importance
+auto-assignment, installers for Claude Code / Cursor / OpenCode, a Bubble Tea
+TUI, and diagnostics (`houkai doctor` + `GET /ready`).
+
+Embeddings are delegated to Ollama (default), OpenAI or DigitalOcean rather
+than bundled sentence-transformers. The store is
+[chromem-go](https://github.com/philippgille/chromem-go) — not
+binary-compatible with ChromaDB, but the portable `.ahkai` format (§19)
+bridges the two.
 
 **CLI commands are deliberately not asserted.** The two CLIs legitimately
 differ — Python ships installers as console scripts, Go has `houkai install`
@@ -2645,3 +2712,61 @@ runs are attributable.
 Metrics (binary relevance, each relevant id credited once so duplicates cannot
 inflate anything): recall@k · precision@k · MRR · MAP · nDCG@k. `k` is reported
 as `-1` when cases used mixed values.
+
+---
+
+## 29. Feature Matrix
+
+One line per shipped capability; the numbered sections above explain the internals.
+
+| Feature | Description |
+|---|---|
+| **Vector search** | Cosine-space HNSW via ChromaDB + sentence-transformers |
+| **Memory types** | `episodic` · `semantic` · `procedural` · `feedback` |
+| **Rich metadata** | `importance`, `tags`, `source`, access tracking |
+| **In-place edit** | `edit()` — update text/metadata keeping id, links, history; journaled + undoable |
+| **Validated vocabularies** | Enum params (`type`, `rel`, `mode`, `fusion`, policies, `direction`) checked once in the store — typos raise, never silently degrade |
+| **Decay** | Exponential forgetting — prune old, unimportant memories |
+| **Reflection** | Cluster episodic memories → condense into semantic summaries |
+| **Memory linking** | Typed directed edges — `refines`, `supersedes`, `derived_from`, … |
+| **Conflict detection** | Duplicate / contradiction scan with configurable policies |
+| **Hybrid retrieval** | Cosine + BM25 + recency (creation-time by default) + importance + polarity blended scoring; CJK/Korean lexical tokenization |
+| **Retrieval controls** | RRF fusion · MMR diversity · near-duplicate dedup · `min_cosine` relevance gate · read-only/`explain` recall |
+| **Graph-proximity fusion** | Opt-in `HybridWeights.graph` — PPR-lite spread over the link graph lifts candidates connected to strong hits; gated expansion (`ExpandSpec.rerank`) routes expanded nodes through the same dedup/MMR/top-k as primary hits |
+| **Reranking** | Pluggable second-stage `reranker` (e.g. a cross-encoder) rescores the candidate pool before the top-k cut |
+| **TTL / expiry** | Per-memory `ttl_seconds`/`expires_at` — expired memories hidden from recall, reclaimed by `purge_expired` |
+| **History / point-in-time** | `history()` timeline per memory + `state_at()`/`get_at()` journal replay ("what did I know as of T?") |
+| **Runtime metrics** | `metrics()` — op counters (all mutators) + recall latency (avg/max + p50/p95/p99), via `GET /metrics` and the `metrics` MCP tool |
+| **Retrieval eval** | `houkai eval <goldset.jsonl>` + the `eval_recall` MCP tool — stdlib-only harness scoring recall/precision/MRR/MAP/nDCG against a gold set, in both ports |
+| **Pluggable embedder** | `MemoryStore(embedding_function=…)` or `AI_HOUKAI_EMBEDDER=provider:model` — stdlib OpenAI-compatible / Ollama backends in `ai_houkai.embed`; the local sentence-transformers model is now the `[local]` extra, so the core install needs no torch |
+| **Full-corpus lexical recall** | Opt-in `lexical_index="corpus"` — pulls candidates whose text contains the query's tokens into the pool via Chroma's own `where_document`, so an exact-token match with a weak embedding is reachable at all. No second database |
+| **Curation** | `merge` (re-points incoming links) · `versions` · tag rename/merge/delete · `find_path` — graduated out of ai-houkai-service, which had been reaching through the library's private API |
+| **Trash** | Recoverable delete between `supersede` and `forget` — `trash` / `trash_list` / `trash_restore` / `trash_purge`; decay pruning routes here instead of hard-deleting |
+| **Pinned working set** | `pinned` memories lead `recall_pack`/`auto_context` inside the budget and are exempt from decay and eviction — a standing-instruction slot, so `importance` stops doing three jobs |
+| **Idempotent writes** | `remember(idempotent=True)` dedupes by normalised-text content hash instead of writing a near-duplicate every session |
+| **Provenance trust** | `trust` = `trusted` / `reported` / `untrusted`, set at ingest boundaries; `recall(min_trust=…)` filters and the packer annotates untrusted lines |
+| **Tiered reflection** | `ReflectionEngine(types=…)` instead of episodic-only, with a `level` tag so reflections-of-reflections form a hierarchy under a `max_level` guard |
+| **Test helpers** | `ai_houkai.testing` — hash-based `FakeEmbedder` + `fake_store` fixtures, so a suite runs with no torch and no model download |
+| **Context packing** | `recall_pack` — assemble top-ranked memories into a token-budgeted, ready-to-inject block |
+| **Importance auto-assignment** | Heuristic 0–1 scoring from text (instructions > decisions > completions > observations) |
+| **Bulk ingest** | `houkai ingest` — chunk files/stdin into memories (markdown-aware) |
+| **Batch write** | `remember_many` / `POST /memories/batch` / MCP `remember_many` — bulk store with batched embedding (`ceil(N/batch)` encode passes instead of N) |
+| **Collections** | `houkai collections` — list/create/delete/copy namespaces in one store |
+| **TUI browser** | `houkai tui` — Textual UI: search, detail pane, link-graph walking |
+| **Scheduled maintenance** | Automatic decay + reflection daemon — cron, foreground loop, or background daemon |
+| **Audit journal** | Append-only JSONL log of every mutation — `journal tail` / `journal show` / `journal undo` |
+| **Portable import/export** | Gzipped `.ahkai` archives with embedded vectors, conflict policies, dry-run |
+| **Recall filters** | Narrow search by `source` provenance and a `since`/`until` creation-time window |
+| **MCP server** | 41 tools for any MCP client (Claude Code, Claude Desktop) |
+| **HTTP/REST API** | `houkai serve` — stdlib JSON server (remember/recall/pack/links/history/metrics), `/health` + `/ready` probes, optional bearer-token auth |
+| **Diagnostics** | `houkai doctor` — active embedder probe (latency + dim), embed-dim guardrail, store/journal checks; `GET /ready` readiness endpoint (200/503, auth-exempt, minimal body, ~5 s cached) |
+| **CLI (`houkai`)** | 39 commands + 5 sub-groups — CRUD, graph, curation, trash, tags, maintenance, diagnostics, eval, I/O |
+| **Port parity, enforced** | `parity.json` is the single source of truth for the MCP tool list, HTTP routes and recall knobs; both ports assert against it in their own suites, so drift fails a build instead of going unnoticed |
+| **Multi-provider** | Claude · OpenAI · Ollama (local) agent examples |
+
+Related documents: the original proposals for hybrid retrieval, conflict
+detection and memory linking (all shipped) are archived in
+[PROPOSALS.md](../PROPOSALS.md); forward-looking recommendations live in
+[ROADMAP.md](ROADMAP.md); the Go port's internals are in
+[go/DESIGN.md](../go/DESIGN.md), and the original porting feasibility study in
+[GO_PORT_DESIGN.md](../GO_PORT_DESIGN.md).
