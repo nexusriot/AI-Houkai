@@ -189,3 +189,48 @@ func TestResolveConfigRepairsAZeroEmbedDim(t *testing.T) {
 		t.Errorf("embed_dim = %d, want the 384 default rather than 0", cfg.EmbedDim)
 	}
 }
+
+// Every binary builds its store config through StoreConfig, so the embedding
+// model is always stamped: ai-houkai-serve used to leave it empty, writing
+// archives with no model in the header and importing any archive's vectors
+// without the mismatch check.
+func TestStoreConfigStampsEmbeddingModel(t *testing.T) {
+	for provider, want := range map[string]string{
+		"":             "ollama:nomic-embed-text",
+		"ollama":       "ollama:nomic-embed-text",
+		"openai":       "openai:text-embedding-3-small",
+		"digitalocean": "digitalocean:do-model",
+	} {
+		cfg := defaultConfig()
+		cfg.EmbedProvider = provider
+		cfg.OllamaModel = "nomic-embed-text"
+		cfg.OpenAIModel = "text-embedding-3-small"
+		cfg.DOModel = "do-model"
+		for _, actor := range []string{"cli", "mcp", "http"} {
+			sc := StoreConfig(cfg, actor, false)
+			if sc.EmbeddingModel != want {
+				t.Errorf("provider %q actor %q: EmbeddingModel = %q, want %q",
+					provider, actor, sc.EmbeddingModel, want)
+			}
+			if sc.Actor != actor {
+				t.Errorf("Actor = %q, want %q", sc.Actor, actor)
+			}
+		}
+	}
+}
+
+func TestStoreConfigImportance(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.DefaultImportance.Value = 0.7
+	sc := StoreConfig(cfg, "http", false)
+	if sc.DefaultImportance != 0.7 || sc.ImportanceFn != nil {
+		t.Fatalf("plain config: importance %v fn set %v", sc.DefaultImportance, sc.ImportanceFn != nil)
+	}
+	if StoreConfig(cfg, "mcp", true).ImportanceFn == nil {
+		t.Fatal("autoImportance flag must enable heuristic scoring")
+	}
+	cfg.DefaultImportance.Auto = true
+	if StoreConfig(cfg, "cli", false).ImportanceFn == nil {
+		t.Fatal(`default_importance = "auto" must enable heuristic scoring`)
+	}
+}

@@ -324,3 +324,68 @@ func TestRaiseIntoAnEmptyStoreIsNeverAConflict(t *testing.T) {
 		t.Errorf("count = %d, want 1", c)
 	}
 }
+
+// Forgetting a superseder left the rows it superseded pointing at a missing
+// id — hidden from every default read forever.
+func TestForgetSupersederReleasesSuperseded(t *testing.T) {
+	s := newTestStore(t)
+	bg := context.Background()
+	old, _, _, _ := s.Remember(bg, "the old fact", RememberOpts{})
+	nw, _, _, _ := s.Remember(bg, "the new fact", RememberOpts{})
+	if err := s.Supersede(bg, old.ID, nw.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Forget(bg, nw.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetByID(bg, old.ID)
+	if got.SupersededBy != "" {
+		t.Fatalf("superseded_by still points at forgotten %q", got.SupersededBy)
+	}
+	live, _ := s.ListRecent(bg, 10, false, false)
+	if len(live) != 1 || live[0].ID != old.ID {
+		t.Fatalf("released memory not live: %v", live)
+	}
+}
+
+// A 3-long supersede cycle used to be accepted (only a direct 2-cycle was
+// checked) and hid every member from the live view.
+func TestSupersedeRefusesLongCycle(t *testing.T) {
+	ctx := context.Background()
+	store := newJournaledMemStore(t)
+	a, _, _, _ := store.Remember(ctx, "alpha one", RememberOpts{})
+	b, _, _, _ := store.Remember(ctx, "beta two", RememberOpts{})
+	c, _, _, _ := store.Remember(ctx, "gamma three", RememberOpts{})
+	if err := store.Supersede(ctx, a.ID, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Supersede(ctx, b.ID, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Supersede(ctx, c.ID, a.ID); err == nil {
+		t.Fatal("a 3-long cycle was accepted")
+	}
+	got, _ := store.GetByID(ctx, c.ID)
+	if got.SupersededBy != "" {
+		t.Errorf("the chain head was superseded: %q", got.SupersededBy)
+	}
+}
+
+// Re-pointing an already-superseded memory left the first head's edge (and a
+// copied pin) behind.
+func TestSupersedeRefusesSecondHead(t *testing.T) {
+	ctx := context.Background()
+	store := newJournaledMemStore(t)
+	a, _, _, _ := store.Remember(ctx, "rule v1", RememberOpts{})
+	b, _, _, _ := store.Remember(ctx, "rule v2", RememberOpts{})
+	c, _, _, _ := store.Remember(ctx, "rule v3", RememberOpts{})
+	if err := store.Supersede(ctx, a.ID, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Supersede(ctx, a.ID, b.ID); err != nil {
+		t.Fatalf("same pair must stay idempotent: %v", err)
+	}
+	if err := store.Supersede(ctx, a.ID, c.ID); err == nil {
+		t.Fatal("re-superseding to a second head was accepted")
+	}
+}

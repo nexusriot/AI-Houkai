@@ -467,3 +467,14 @@ class TestBlankTagRejected:
         assert store.get(mem.id).tags == ["my tag"]
         renamed = store.rename_tag("my tag", "your tag")
         assert renamed.changed == 1
+
+
+# Blank text is refused by the write path.
+
+@pytest.mark.parametrize("text", ["", "   ", "\n\t"])
+def test_blank_text_is_rejected(store, text):
+    with pytest.raises(ValueError, match="non-empty"):
+        store.remember(text)
+    with pytest.raises(ValueError):
+        store.remember_many([text])
+    assert store.count() == 0

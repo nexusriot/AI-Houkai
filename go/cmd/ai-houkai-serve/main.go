@@ -59,13 +59,7 @@ func main() {
 	}
 	defer backend.Close()
 
-	storeCfg := memory.DefaultStoreConfig(cfg.StorePath, cfg.Collection)
-	storeCfg.DefaultImportance = cfg.DefaultImportance.Value
-	if cfg.DefaultImportance.Auto {
-		storeCfg.ImportanceFn = memory.ScoreImportance
-	}
-	storeCfg.Actor = "http"
-	store := memory.NewMemoryStore(backend, embedder, storeCfg)
+	store := memory.NewMemoryStore(backend, embedder, cli.StoreConfig(cfg, "http", false))
 
 	host := envOr("AI_HOUKAI_HTTP_HOST", "127.0.0.1")
 	port := 8077

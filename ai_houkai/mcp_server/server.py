@@ -58,6 +58,7 @@ from mcp.server.fastmcp import FastMCP
 
 from ai_houkai.eval import EvalCase, evaluate
 from ai_houkai.maintenance.scheduler import MaintenanceScheduler
+from ai_houkai.maintenance.state import state_path_for
 from ai_houkai.cli.config import load_maintenance
 from ai_houkai.memory_system import MemoryStore
 from ai_houkai.memory_system.importance import score_importance
@@ -1210,14 +1211,15 @@ def maintenance_tick(
         }
     if reflect_apply is None:
         reflect_apply = mcfg.reflect_apply
+    tick_store = get_store()
     sched = MaintenanceScheduler(
-        store=get_store(),
+        store=tick_store,
         decay_every=mcfg.decay_every,
         reflect_every=mcfg.reflect_every,
         purge_every=mcfg.purge_every,
         trash_ttl_days=mcfg.trash_ttl_days,
         tick_interval=mcfg.tick_interval,
-        state_path=mcfg.state_path,
+        state_path=state_path_for(mcfg.state_path, tick_store),
         decay_rate=mcfg.decay_rate,
         min_score=mcfg.min_score,
         protect_types=mcfg.protect_types,
@@ -1259,8 +1261,7 @@ def journal_tail(
     if n <= 0:  # entries[-0:] would be the WHOLE journal, not none of it
         return []
     since = (time.time() - since_seconds) if since_seconds is not None else None
-    entries = list(get_store().journal.read(since=since, op=op))
-    entries = entries[-n:][::-1]
+    entries = get_store().journal.tail(n, since=since, op=op)[::-1]
     return [
         {"ts": e.ts, "op": e.op, "actor": e.actor,
          "id": e.id, "summary": e.summary(), "meta": e.meta}

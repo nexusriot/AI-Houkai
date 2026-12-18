@@ -15,6 +15,7 @@ import signal
 import threading
 import time
 from datetime import datetime
+from types import SimpleNamespace
 
 import typer
 
@@ -28,7 +29,7 @@ from ai_houkai.maintenance.daemon import (
 )
 from ai_houkai.maintenance.durations import format_duration
 from ai_houkai.maintenance.scheduler import MaintenanceScheduler
-from ai_houkai.maintenance.state import MaintenanceState
+from ai_houkai.maintenance.state import MaintenanceState, state_path_for
 from ai_houkai.memory_system.summarizers import build_summarizer
 
 maintenance_app = typer.Typer(
@@ -51,7 +52,7 @@ def _make_scheduler(store, mcfg) -> MaintenanceScheduler:
         purge_every=mcfg.purge_every,
         trash_ttl_days=mcfg.trash_ttl_days,
         tick_interval=mcfg.tick_interval,
-        state_path=mcfg.state_path,
+        state_path=state_path_for(mcfg.state_path, store),
         decay_rate=mcfg.decay_rate,
         min_score=mcfg.min_score,
         protect_types=mcfg.protect_types,
@@ -107,8 +108,11 @@ def tick_cmd(ctx: typer.Context) -> None:
         typer.echo(f"  Decay error: {result.decay_error}", err=True)
     if result.reflect_error:
         typer.echo(f"  Reflect error: {result.reflect_error}", err=True)
+    purge_error = getattr(result, "purge_error", None)
+    if purge_error:
+        typer.echo(f"  Purge error: {purge_error}", err=True)
 
-    if result.decay_error or result.reflect_error:
+    if result.decay_error or result.reflect_error or purge_error:
         raise typer.Exit(1)
 
 
@@ -195,7 +199,15 @@ def stop_cmd(ctx: typer.Context) -> None:
 def status_cmd(ctx: typer.Context) -> None:
     """Show daemon state, last run times, and next scheduled runs."""
     mcfg = load_maintenance()
-    state = MaintenanceState.load(mcfg.state_path)
+    # Key the state the same way tick/run do, from the configured store —
+    # without opening it (status must not load an embedder).
+    obj = ctx.obj or {}
+    store = obj.get("store")
+    if store is None and obj.get("config") is not None:
+        cfg = obj["config"]
+        store = SimpleNamespace(path=cfg.store_path, collection_name=cfg.collection)
+    state_file = state_path_for(mcfg.state_path, store)
+    state = MaintenanceState.load(state_file)
 
     pid = get_pid(mcfg.pid_path)
     alive = is_alive(mcfg.pid_path)
@@ -219,7 +231,7 @@ def status_cmd(ctx: typer.Context) -> None:
     typer.echo(f"  Next decay:     {_fmt_next(state.last_decay_at, mcfg.decay_every)}")
     typer.echo(f"  Next reflect:   {_fmt_next(state.last_reflect_at, mcfg.reflect_every)}")
     typer.echo("─" * width)
-    typer.echo(f"  State file:     {mcfg.state_path}")
+    typer.echo(f"  State file:     {state_file}")
     typer.echo(f"  Log file:       {mcfg.log_path}")
     typer.echo(f"  reflect_apply:  {mcfg.reflect_apply}")
     consolidate = {False: "none", True: "soft"}.get(

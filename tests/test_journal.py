@@ -468,3 +468,88 @@ def test_rotate_compresses_via_temp_name(tmp_path: Path, monkeypatch) -> None:
     assert not list(tmp_path.glob("j-*.log.gz"))
     ids = [e.id for e in j.read(include_archives=True)]
     assert ids == [f"id-{i}" for i in range(5)]
+
+
+# Undo picks the right entry and refuses stale supersedes.
+
+def test_find_by_ts_returns_closest_entry(store):
+    store.remember_many(["one", "two", "three", "four"])
+    entries = [e for e in store.journal.read() if e.op == "remember"]
+    assert len(entries) == 4
+    last = entries[-1]
+    found = store.journal.find_by_ts(last.ts)
+    assert found is not None and found.id == last.id
+    assert store.undo(found)
+    remaining = {m.text for m in store.list_recent(limit=10)}
+    assert remaining == {"one", "two", "three"}
+
+
+def test_undo_remember_of_superseder_releases_superseded(store):
+    x = store.remember("v1")
+    y = store.remember("v2")
+    store.supersede(x.id, y.id)
+    entry = next(e for e in store.journal.read(op="remember") if e.id == y.id)
+    assert store.undo(entry)
+    assert store.get(x.id).superseded_by == ""
+
+
+def test_undo_stale_supersede_is_refused(store):
+    x = store.remember("x")
+    y = store.remember("y")
+    z = store.remember("z")
+    store.supersede(x.id, y.id)
+    e1 = [e for e in store.journal.read(op="supersede")][-1]
+    store.restore(x.id)  # re-pointing directly to a second head is refused
+    store.supersede(x.id, z.id)
+    assert store.undo(e1) is False
+    assert store.get(x.id).superseded_by == z.id
+
+
+def test_undo_current_supersede_still_works(store):
+    x = store.remember("x")
+    y = store.remember("y")
+    store.supersede(x.id, y.id)
+    e = [e for e in store.journal.read(op="supersede")][-1]
+    assert store.undo(e)
+    assert store.get(x.id).superseded_by == ""
+
+
+# Journal.tail: the newest entries without parsing the whole file.
+
+def _journal_with_entries(store, n=40):
+    for i in range(n):
+        m = store.remember(f"journal entry {i} " + "x" * (i * 7))
+        if i % 5 == 0:
+            store.forget(m.id)
+    return store.journal
+
+
+def test_tail_matches_the_end_of_a_full_read(store, monkeypatch):
+    j = _journal_with_entries(store)
+    monkeypatch.setattr(type(j), "_TAIL_BLOCK", 97)  # lines straddle blocks
+    full = list(j.read())
+    for n in (1, 3, 10, len(full), len(full) + 5):
+        assert [e.ts for e in j.tail(n)] == [e.ts for e in full[-n:]], n
+    forgets = [e.ts for e in j.read(op="forget")]
+    assert [e.ts for e in j.tail(3, op="forget")] == forgets[-3:]
+    cut = full[len(full) // 2].ts
+    assert [e.ts for e in j.tail(1000, since=cut)] == [e.ts for e in full if e.ts >= cut]
+    assert j.tail(0) == [] and j.tail(-2) == []
+
+
+def test_tail_skips_damaged_lines_and_never_reads_everything(store, monkeypatch):
+    j = _journal_with_entries(store, 12)
+    newest = list(j.read())[-2:]
+    with open(j.path, "ab") as f:
+        f.write(b"{not json\n\xff\xfe broken utf8\n\n")
+    # read() survives the damage too (it used to raise UnicodeDecodeError)
+    assert [e.ts for e in list(j.read())[-2:]] == [e.ts for e in newest]
+
+    def no_full_read(*a, **k):
+        raise AssertionError("tail must not stream the whole journal")
+    monkeypatch.setattr(type(j), "read", no_full_read)
+    assert [e.ts for e in j.tail(2)] == [e.ts for e in newest]
+
+
+def test_tail_of_a_missing_journal_is_empty(tmp_path):
+    assert Journal(tmp_path / "absent.log").tail(5) == []

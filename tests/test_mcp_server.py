@@ -10,6 +10,9 @@ import pytest
 import ai_houkai.mcp_server.server as srv
 from ai_houkai.cli.config import MaintenanceConfig
 from ai_houkai.maintenance.scheduler import TickResult
+from ai_houkai.maintenance.state import MaintenanceState, state_path_for
+from ai_houkai.memory_system import MemoryStore
+from ai_houkai.testing import FakeEmbedder
 
 
 @pytest.fixture()
@@ -270,3 +273,24 @@ class TestBatchStoredCountsOnlyNewRows:
     def test_without_the_flag_every_item_is_a_new_row(self, mcp_store):
         out = srv.remember_many(items=[{"text": "dup"}, {"text": "dup"}])
         assert out["stored"] == 2
+
+
+# Maintenance_tick keys its run history to this store.
+
+def test_mcp_maintenance_tick_uses_per_store_state(tmp_path, monkeypatch):
+
+    shared = str(tmp_path / "m.state.json")
+    cfg = MaintenanceConfig(
+        enabled=True, decay_every=None, reflect_every=None, purge_every=3600,
+        tick_interval=300, log_path=str(tmp_path / "m.log"), state_path=shared,
+        pid_path=str(tmp_path / "m.pid"), decay_rate=0.1, min_score=0.05,
+        protect_types=("procedural",), frequency_weight=0.0,
+        min_cluster_size=2, reflect_apply=False, summarizer=None)
+    store = MemoryStore(path=str(tmp_path / "chroma"), collection="mcp_coll",
+                        embedding_function=FakeEmbedder())
+    monkeypatch.setattr(srv, "load_maintenance", lambda: cfg)
+    monkeypatch.setattr(srv, "get_store", lambda: store)
+    MaintenanceState(last_purge_at=9e18).save(shared)   # another store's run
+    out = srv.maintenance_tick()
+    assert out["ran_purge"] is True
+    assert MaintenanceState.load(state_path_for(shared, store)).last_purge_at

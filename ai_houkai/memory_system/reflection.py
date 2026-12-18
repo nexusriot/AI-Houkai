@@ -256,7 +256,7 @@ class ReflectionEngine:
         mems: list[Memory] = []
         kept_embs: list[list[float]] = []
         for i, d, m, e in zip(ids, docs, metas, embs):
-            mem = Memory.from_record(i, d, m)
+            mem = self.store._record(i, d, m)
             if mem.superseded_by:
                 continue
             # An expired memory is on its way out — hidden from recall/list and

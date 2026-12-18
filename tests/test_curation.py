@@ -688,3 +688,34 @@ class TestTrashCorruption:
         assert [e.memory_id for e in fake_store.trash_list()] == [a.id]
         assert fake_store.trash_restore(a.id) is not None
         assert fake_store.trash_purge() >= 0
+
+
+# Merge keeps supersede chains live and pointed at the merged row.
+
+def test_merge_into_own_superseder_result_is_live(store):
+    a = store.remember("alpha fact")
+    b = store.remember("beta fact")
+    store.supersede(a.id, b.id)
+    merged = store.merge(a.id, b.id)
+    assert merged.superseded_by == ""
+    assert a.id in {m.id for m in store.list_recent(limit=10)}
+
+
+def test_merge_repoints_rows_superseded_by_the_absorbed_memory(store):
+    old = store.remember("old version")
+    b = store.remember("newer version")
+    t = store.remember("target memory")
+    store.supersede(old.id, b.id)
+    store.merge(t.id, b.id)
+    assert store.get(old.id).superseded_by == t.id
+
+
+# merge keeps the union of both sides' tags.
+
+def test_merge_unions_tags(store):
+    keep = store.remember("the surviving half", tags=["x", "shared"])
+    gone = store.remember("the merged-away half", tags=["shared", "y", "z"])
+    merged = store.merge(keep.id, gone.id)
+    assert merged.tags == ["x", "shared", "y", "z"]
+    assert store.get(keep.id).tags == ["x", "shared", "y", "z"]
+    assert {t[0] for t in store.list_tags()} >= {"x", "y", "z"}

@@ -2,6 +2,7 @@ package memory
 
 import (
 	"compress/gzip"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,5 +97,68 @@ func TestJournalPlainRotationWinsOverSameStemArchive(t *testing.T) {
 	entries, err := j.Read(ReadOpts{IncludeArchives: true})
 	if err != nil || len(entries) != 4 {
 		t.Fatalf("entries = %d err=%v, want 4 (no double-yield)", len(entries), err)
+	}
+}
+
+// Undo-by-timestamp must pick the exact (or nearest) entry, not the first
+// inside the tolerance window — batch writes land microseconds apart.
+func TestFindByTSPicksClosestEntry(t *testing.T) {
+	j := NewJournal(filepath.Join(t.TempDir(), "journal.log"), 0, 0)
+	base := 1.7e9
+	for i, op := range []string{"remember", "remember", "remember"} {
+		j.Append(JournalEntry{TS: base + float64(i)*0.0003, Op: op, ID: string(rune('a' + i))})
+	}
+	for ts, want := range map[float64]string{
+		base:          "a",
+		base + 0.0003: "b",
+		base + 0.0006: "c",
+		base + 0.0004: "b",
+		base + 0.0007: "c",
+	} {
+		e, err := j.FindByTS(ts, 1e-3)
+		if err != nil || e == nil {
+			t.Fatalf("ts %f: %v %v", ts, e, err)
+		}
+		if e.ID != want {
+			t.Errorf("FindByTS(%f) = %s, want %s", ts, e.ID, want)
+		}
+	}
+	if e, _ := j.FindByTS(base+0.01, 1e-3); e != nil {
+		t.Errorf("out-of-window ts matched %s", e.ID)
+	}
+}
+
+// Undoing an OLD supersede entry must not reverse a newer, unrelated
+// supersede of the same memory.
+func TestUndoOldSupersedeRefusedWhenSuperseded(t *testing.T) {
+	s := newTestStore(t)
+	bg := context.Background()
+	a, _, _, _ := s.Remember(bg, "memory a", RememberOpts{})
+	b, _, _, _ := s.Remember(bg, "memory b", RememberOpts{})
+	c, _, _, _ := s.Remember(bg, "memory c", RememberOpts{})
+	if err := s.Supersede(bg, a.ID, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := s.Journal().Read(ReadOpts{Op: "supersede"})
+	if len(entries) != 1 {
+		t.Fatalf("supersede entries = %d", len(entries))
+	}
+	first := entries[0]
+	if ok, err := s.Restore(bg, a.ID); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if err := s.Supersede(bg, a.ID, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.Undo(bg, first); ok || err != nil {
+		t.Fatalf("undo of stale supersede: ok=%v err=%v", ok, err)
+	}
+	if got, _ := s.GetByID(bg, a.ID); got.SupersededBy != c.ID {
+		t.Fatalf("newer supersede reversed: superseded_by=%q", got.SupersededBy)
+	}
+	// The current one still undoes.
+	entries, _ = s.Journal().Read(ReadOpts{Op: "supersede"})
+	if ok, err := s.Undo(bg, entries[len(entries)-1]); !ok || err != nil {
+		t.Fatalf("undo of current supersede: ok=%v err=%v", ok, err)
 	}
 }

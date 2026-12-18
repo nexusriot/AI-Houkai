@@ -55,7 +55,9 @@
 package httpserver
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -159,11 +161,7 @@ func (s *Server) Handler() http.Handler {
 
 // ListenAndServe binds host:port and serves until ctx is cancelled.
 func (s *Server) ListenAndServe(ctx context.Context, host string, port int) error {
-	srv := &http.Server{
-		Addr:              net.JoinHostPort(host, strconv.Itoa(port)),
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := s.newHTTPServer(net.JoinHostPort(host, strconv.Itoa(port)))
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -174,6 +172,61 @@ func (s *Server) ListenAndServe(ctx context.Context, host string, port int) erro
 		return err
 	}
 	return nil
+}
+
+// newHTTPServer builds the http.Server with every timeout set. With only
+// ReadHeaderTimeout, a client that sent headers and then trickled (or never
+// sent) its body held a connection — and formerly the store lock — forever.
+// WriteTimeout bounds the whole request (handler included), so it is generous
+// enough for a large import or export.
+func (s *Server) newHTTPServer(addr string) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      10 * time.Minute,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
+const (
+	errBrowserDenied = "cross-origin browser requests are refused; call the API from a " +
+		"non-browser client (no Origin header)"
+	errHostDenied = "Host header must be an IP address or localhost when no auth token is " +
+		"configured (DNS-rebinding protection)"
+)
+
+// originAllowed: browsers attach Origin to every cross-origin fetch/XHR and to
+// every non-GET request; API clients (curl, SDKs, agents) do not. A text/plain
+// "simple" POST needs no CORS preflight, so without this check any web page
+// the user visits could drive /nuke or /trash/purge on a loopback server.
+func originAllowed(r *http.Request) bool {
+	return r.Header.Get("Origin") == ""
+}
+
+// hostAllowed rejects DNS rebinding: a hostile domain re-resolved to
+// 127.0.0.1 gives a page same-origin access, but its Host header still carries
+// the hostile name. Tokenless servers accept only IP literals and localhost;
+// with a token configured a rebinding page cannot authenticate anyway.
+func hostAllowed(host, token string) bool {
+	if token != "" || host == "" {
+		return true
+	}
+	name := strings.TrimSpace(host)
+	if strings.HasPrefix(name, "[") { // [::1]:8077
+		name = strings.TrimPrefix(name, "[")
+		if i := strings.Index(name, "]"); i >= 0 {
+			name = name[:i]
+		}
+	} else if strings.Count(name, ":") == 1 { // 127.0.0.1:8077 / localhost:8077
+		name = name[:strings.Index(name, ":")]
+	}
+	name = strings.ToLower(strings.TrimRight(name, "."))
+	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
+		return true
+	}
+	return net.ParseIP(name) != nil
 }
 
 // middleware applies optional bearer-token auth, turns any panic into a 500 so
@@ -187,6 +240,16 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				writeJSON(w, 500, map[string]any{"error": fmt.Sprintf("%v", rec)})
 			}
 		}()
+		// Order matters: browser and rebinding refusals come before auth, so
+		// a hostile page learns nothing from a 401-vs-200 difference.
+		if !originAllowed(r) {
+			writeJSON(w, 403, map[string]any{"error": errBrowserDenied})
+			return
+		}
+		if !hostAllowed(r.Host, s.token) {
+			writeJSON(w, 403, map[string]any{"error": errHostDenied})
+			return
+		}
 		if !s.authorized(r) {
 			writeJSON(w, 401, map[string]any{"error": "unauthorized"})
 			return
@@ -248,7 +311,10 @@ func (s *Server) authorized(r *http.Request) bool {
 	if s.token == "" || r.URL.Path == "/health" || r.URL.Path == "/ready" {
 		return true
 	}
-	return r.Header.Get("Authorization") == "Bearer "+s.token
+	// Constant-time: a byte-by-byte == leaks how much of a guess matched.
+	got := []byte(r.Header.Get("Authorization"))
+	want := []byte("Bearer " + s.token)
+	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
 // wrap adapts a (status, payload, error) handler to http.HandlerFunc, rendering
@@ -257,6 +323,10 @@ type apiFunc func(r *http.Request) (int, any, error)
 
 func (s *Server) wrap(fn apiFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Read the body BEFORE taking storeMu: a client that sends headers and
+		// then stalls its body must only tie up its own goroutine, not every
+		// other request waiting on the store lock.
+		bufferBody(r)
 		status, payload, err := s.callLocked(fn, r)
 		if err != nil {
 			var he *httpError
@@ -1383,6 +1453,26 @@ func clip(s string, n int) string {
 	}
 	return s[:n]
 }
+
+// bufferBody reads the request body (bounded by maxBody+1, so readBody can
+// still detect an oversized one) into memory and replaces r.Body with it. A
+// read error is replayed to readBody, which reports it as before.
+func bufferBody(r *http.Request) {
+	if r.Body == nil || r.Body == http.NoBody || r.ContentLength > maxBody {
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	_ = r.Body.Close()
+	if err != nil {
+		r.Body = io.NopCloser(errReader{err})
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
 
 func readBody(r *http.Request) (map[string]any, error) {
 	if r.ContentLength > maxBody {

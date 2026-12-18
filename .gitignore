@@ -8,12 +8,15 @@ __pycache__/
 *.egg-info/
 .eggs/
 
-# Build & distribution
+# Build & distribution (incl. go/dist/ .deb packages and binaries)
 build/
 dist/
 *.whl
 *.tar.gz
 MANIFEST
+
+# Go binaries
+go/bin/
 
 # Virtual environments
 .venv/
@@ -21,14 +24,26 @@ venv/
 env/
 .env
 
-# ChromaDB persistence
+# Memory stores and their sidecar files.
+# A store at ./.chroma (the Python default) or a project-local ./.ai_houkai
+# (the Go README's per-project layout) keeps its journal, trash, rebuild
+# backup, maintenance state and Go backups *beside* the store directory, i.e.
+# in the repo root when run from here.
 .chroma/
 *.chroma/
-
-# go binaries
-go/bin/
-
-
+.ai_houkai/
+/journal.log
+/journal-*.log
+/journal-*.log.gz
+/journal-*.log.gz.tmp
+/trash.jsonl.gz
+/trash.jsonl.gz.*
+/*.rebuild.ahkai
+/maintenance_state*.json
+/maintenance_state*.lock
+/maintenance.pid
+/maintenance.log
+/backups/
 
 # Testing & coverage
 .pytest_cache/
@@ -36,21 +51,22 @@ go/bin/
 .coverage.*
 htmlcov/
 coverage.xml
-*.xml
+junit*.xml
 
-# Type checking
+# Linting & type checking
+.ruff_cache/
 .mypy_cache/
 .pytype/
 .pyre/
 
-# IDEs
+# IDEs / tools
 .idea/
 .vscode/
 *.iml
+.serena/
 
 # macOS
 .DS_Store
 
 # HuggingFace model cache (large, re-downloadable)
 .cache/
-.serena/

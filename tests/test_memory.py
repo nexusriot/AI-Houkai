@@ -236,3 +236,56 @@ class TestTouchControl:
         store.recall("alpha shared token", k=2, touch=True)
         assert store.get(a.id).access_count == 1
         assert store.get(b.id).access_count == 1
+
+
+# Recall, listing and scans make no count() round trip; answers unchanged.
+
+def _count_calls(store, monkeypatch):
+    calls = {"count": 0}
+    col = store.collection
+    real = col.count
+
+    def counting():
+        calls["count"] += 1
+        return real()
+    monkeypatch.setattr(col, "count", counting)
+    return calls
+
+
+def test_recall_list_and_scans_make_no_count_round_trip(store, monkeypatch):
+    for i in range(6):
+        store.remember(f"rollback runbook step {i}")
+    calls = _count_calls(store, monkeypatch)
+    assert store.recall("rollback runbook", k=3)
+    assert store.recall("rollback runbook", k=3, mode="semantic")
+    assert len(store.list_recent(limit=50)) == 6
+    store.find_conflicts()
+    store.list_tags()
+    assert calls["count"] == 0, calls
+
+
+def test_empty_store_answers_without_count(store, monkeypatch):
+    calls = _count_calls(store, monkeypatch)
+    assert store.recall("anything", k=5) == []
+    assert store.list_recent() == []
+    assert store.find_conflicts() == []
+    assert calls["count"] == 0
+
+
+def test_recall_over_asking_a_small_store_returns_everything(store):
+    ids = {store.remember(f"fact {i} about compose").id for i in range(3)}
+    hits = store.recall("fact about compose", k=50)
+    assert {m.id for m, _ in hits} == ids
+
+
+def test_fast_path_still_refetches_when_validity_drops_rows(store):
+    # A fast-path recall (semantic, superseded + expired included, no filters)
+    # fetches exactly k; rows not yet valid are dropped after the fetch, so a
+    # full first page must trigger the overfetched pass.
+    future = time.time() + 3600
+    for i in range(4):
+        store.remember(f"later fact {i} deploy", valid_from=future)
+    keep = store.remember("current fact deploy")
+    hits = store.recall("later fact deploy", k=1, mode="semantic",
+                        include_superseded=True, include_expired=True, overfetch=10)
+    assert [m.id for m, _ in hits] == [keep.id]

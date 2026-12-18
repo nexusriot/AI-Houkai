@@ -5,12 +5,36 @@ Saved as JSON at ~/.ai_houkai/maintenance.state.json (configurable).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+
+def state_path_for(state_path: str | Path, store: Any) -> str:
+    """Per-store state file derived from the configured *state_path*.
+
+    Run history is a property of one collection in one store: a single
+    shared file let whichever ticker ran first (the daemon on `ai_houkai`,
+    say) stamp `last_decay_at`/`last_purge_at` for every other collection
+    (each installer gives its client its own), which then never got decay,
+    TTL purge or trash retention. The key is the resolved store path plus
+    the collection name; the lock file follows the state file, so tickers
+    of the same store still serialise.
+    """
+    if not str(state_path):
+        return str(state_path)
+    p = Path(state_path).expanduser()
+    store_path = getattr(store, "path", None)
+    collection = getattr(store, "collection_name", None)
+    if not store_path or not collection:
+        return str(p)
+    ident = f"{os.path.realpath(os.path.expanduser(str(store_path)))}\n{collection}"
+    key = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:12]
+    return str(p.with_name(f"{p.stem}.{key}{p.suffix or '.json'}"))
 
 
 @dataclass

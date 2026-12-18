@@ -213,7 +213,10 @@ class Journal:
         for fp in files:
             opener = gzip.open if fp.suffix == ".gz" else open
             try:
-                handle = opener(fp, "rt", encoding="utf-8")
+                # errors="replace": one damaged byte used to raise
+                # UnicodeDecodeError out of read() and make the whole history
+                # unreadable; now that line just fails to parse and is skipped.
+                handle = opener(fp, "rt", encoding="utf-8", errors="replace")
             except OSError:
                 continue
             with handle as f:
@@ -251,9 +254,81 @@ class Journal:
                     if limit is not None and n_yielded >= limit:
                         return
 
+    _TAIL_BLOCK = 64 * 1024
+
+    def tail(
+        self,
+        n: int,
+        *,
+        since:     float | None = None,
+        op:        str | None = None,
+        actor:     str | None = None,
+        memory_id: str | None = None,
+    ) -> list[JournalEntry]:
+        """The newest *n* entries of the current file matching the filters,
+        oldest first — what ``list(read(...))[-n:]`` returns, without parsing
+        the whole file: it reads backwards from the end in blocks and stops
+        as soon as it has *n*. (A journal rotates at ``rotate_mb``, 64 MB by
+        default, so the full read could be tens of MB per call.)"""
+        if n <= 0 or not self.path.exists():
+            return []
+        found: list[JournalEntry] = []
+
+        def take(raw: bytes) -> bool:
+            line = raw.strip()
+            if not line:
+                return False
+            try:
+                entry = JournalEntry.from_dict(json.loads(line.decode("utf-8")))
+            except (UnicodeDecodeError, json.JSONDecodeError, KeyError, ValueError):
+                return False
+            if ((self.scope and entry.scope != self.scope)
+                    or (since is not None and entry.ts < since)
+                    or (op is not None and entry.op != op)
+                    or (actor is not None and entry.actor != actor)
+                    or (memory_id is not None and entry.id != memory_id)):
+                return False
+            found.append(entry)
+            return len(found) >= n
+
+        try:
+            f = open(self.path, "rb")
+        except OSError:
+            return []
+        with f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            carry = b""
+            while pos > 0:
+                step = min(self._TAIL_BLOCK, pos)
+                pos -= step
+                f.seek(pos)
+                pieces = (f.read(step) + carry).split(b"\n")
+                # Unless this block starts the file, its first piece is the
+                # tail of a line that began in the block before it.
+                carry = pieces.pop(0) if pos > 0 else b""
+                for raw in reversed(pieces):
+                    if take(raw):
+                        return found[::-1]
+            if carry and take(carry):
+                return found[::-1]
+        return found[::-1]
+
     def find_by_ts(self, ts: float, *, tol: float = 1e-3) -> JournalEntry | None:
-        """Locate the entry with timestamp matching *ts* (within *tol* seconds)."""
+        """Locate the entry whose timestamp is closest to *ts* (within *tol* s).
+
+        Batch operations (``remember_many``, supersede, merge) write several
+        entries microseconds apart, so "first entry inside the window" would
+        pick a sibling and an undo-by-ts would reverse the wrong operation.
+        An exact match wins; otherwise the nearest entry does, the earliest on
+        a tie.
+        """
+        best: JournalEntry | None = None
+        best_d = float("inf")
         for entry in self.read(since=ts - tol, until=ts + tol, include_archives=True):
-            if abs(entry.ts - ts) <= tol:
-                return entry
-        return None
+            d = abs(entry.ts - ts)
+            if d <= tol and d < best_d:
+                best, best_d = entry, d
+                if d == 0:
+                    break
+        return best

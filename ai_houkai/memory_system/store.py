@@ -13,8 +13,10 @@ New in this version:
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
+import operator
 import gzip
 import os
 import re
@@ -22,7 +24,7 @@ import threading
 import time
 import uuid
 import warnings
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -31,6 +33,11 @@ from typing import Any, Callable, Iterable, Iterator, Literal
 
 import chromadb
 from chromadb.config import Settings
+
+try:  # chromadb depends on NumPy; the conflict scan's fast path uses it if present
+    import numpy as _np
+except ImportError:  # pragma: no cover — the pure-Python scan still works
+    _np = None
 
 from ai_houkai.embed import (
     as_chroma_embedding_function,
@@ -77,6 +84,51 @@ DIRECTIONS:        tuple[str, ...] = ("out", "in", "both")
 # start disagreeing about what they are exchanging.
 EXPORT_FORMAT  = "ai-houkai/export"
 EXPORT_VERSION = 1
+# The longest JSONL row import_() will read (a memory's text, tags and vector
+# serialised); anything longer is not an export row.
+IMPORT_MAX_LINE_CHARS = 64 * 1024 * 1024
+_IMPORT_FLOAT_FIELDS = ("importance", "created_at", "last_accessed",
+                        "superseded_at", "expires_at", "valid_from", "valid_until")
+
+
+def _import_row_problem(row: dict[str, Any], meta: dict[str, Any]) -> str | None:
+    """Why an archive row cannot be imported as-is, or ``None``.
+
+    An archive is caller-supplied, and these used to be stored verbatim: a
+    blank text, ``tags: "abc"`` (split into three one-letter tags), an id like
+    ``../../x`` that no per-id route can address, or ``1e308``/``-inf``
+    numbers that break ranking."""
+    mid = row.get("id") or meta.get("id")
+    if not isinstance(mid, str) or not mid.strip() or len(mid) > 128:
+        return "id must be a non-empty string of at most 128 characters"
+    if any(c in mid for c in "/\\") or any(c.isspace() for c in mid):
+        return "id must not contain slashes or whitespace"
+    text = row.get("text") or meta.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return "text must be a non-empty string"
+    tags = meta.get("tags")
+    if tags is not None and (not isinstance(tags, list)
+                             or not all(isinstance(t, str) for t in tags)):
+        return "tags must be a list of strings"
+    for name in _IMPORT_FLOAT_FIELDS:
+        v = meta.get(name)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
+                or v < 0 or v > 1e12:
+            return f"{name} must be a finite, non-negative number"
+    return None
+
+
+def _usable_vector(vector: Any, dim: int) -> bool:
+    """A carried vector the store can take: numbers only, of the store's
+    dimension (when known), all finite."""
+    if not isinstance(vector, list) or not vector:
+        return False
+    if dim and len(vector) != dim:
+        return False
+    return all(isinstance(x, (int, float)) and not isinstance(x, bool)
+               and math.isfinite(x) for x in vector)
 
 
 def _validate_choice(value: object, allowed: tuple[str, ...], param: str) -> None:
@@ -344,10 +396,6 @@ class ConflictError(Exception):
     def __init__(self, conflicts: list[Conflict]) -> None:
         super().__init__(f"{len(conflicts)} conflict(s) detected")
         self.conflicts = conflicts
-
-
-class _ImportConflict(Exception):
-    """Internal — used to short-circuit a single import row."""
 
 
 class ImportConflictError(Exception):
@@ -633,11 +681,97 @@ def _negation_diff(s1: str, s2: str) -> bool:
     return (_count_neg(s1) % 2) != (_count_neg(s2) % 2)
 
 
+# Query-text embeddings, shared by every store in the process that uses the
+# same embedder: a cross-collection search recalls each collection with the
+# same text, and each recall used to have Chroma embed it again (with a hosted
+# embedder that is one paid request per collection). Keyed by the embedder's
+# identity and the text; the value keeps the embedder so a recycled id() can
+# never serve another embedder's vector.
+_QUERY_EMB_MAX = 64
+_query_emb_cache: "OrderedDict[tuple[int, str], tuple[Any, list[float]]]" = OrderedDict()
+_query_emb_lock = threading.Lock()
+
+
+def _cached_query_embedding(embed_fn: Any, chroma_ef: Any, text: str) -> list[float]:
+    """*text* embedded the way Chroma embeds query_texts (``embed_query``
+    when the function has it), computed once per embedder and text."""
+    key = (id(embed_fn), text)
+    with _query_emb_lock:
+        hit = _query_emb_cache.get(key)
+        if hit is not None and hit[0] is embed_fn:
+            _query_emb_cache.move_to_end(key)
+            return hit[1]
+    embed_query = getattr(chroma_ef, "embed_query", None)
+    raw = (embed_query(input=[text]) if embed_query is not None else chroma_ef([text]))[0]
+    vec = [float(x) for x in raw]
+    with _query_emb_lock:
+        _query_emb_cache[key] = (embed_fn, vec)
+        _query_emb_cache.move_to_end(key)
+        while len(_query_emb_cache) > _QUERY_EMB_MAX:
+            _query_emb_cache.popitem(last=False)
+    return vec
+
+
+# Pairs whose fast (BLAS) cosine is this far below the threshold cannot reach
+# it under the exact Python sum either; the slack only absorbs rounding.
+_PREFILTER_SLACK = 1e-6
+_PREFILTER_BLOCK = 512
+
+
+def _similar_pair_candidates(embs: list, thr: float) -> dict[int, list[int]] | None:
+    """For each row i, the ascending j > i whose cosine may reach *thr*.
+
+    A NumPy block matrix product does the O(n²) work in native code; the
+    caller still computes the exact similarity (and every other rule) for
+    the few candidates, so results match the pure-Python scan bit for bit.
+    Returns None when the fast path cannot be used (no NumPy, ragged or
+    non-numeric vectors, or a threshold so low every pair is a candidate).
+    """
+    if thr <= _PREFILTER_SLACK or len(embs) < 2:
+        return None
+    if _np is None:
+        return None
+    np = _np
+    try:
+        m = np.asarray(embs, dtype=np.float64)
+    except Exception:  # noqa: BLE001 — any failure just means the slow path
+        return None
+    if m.ndim != 2:
+        return None
+    norms = np.linalg.norm(m, axis=1)
+    safe = np.where(norms > 0, norms, 1.0)
+    unit = m / safe[:, None]
+    unit[norms == 0] = 0.0  # _cosine_sim gives 0.0 for a zero vector
+    cut = thr - _PREFILTER_SLACK
+    out: dict[int, list[int]] = {}
+    n = len(unit)
+    for start in range(0, n, _PREFILTER_BLOCK):
+        block = unit[start:start + _PREFILTER_BLOCK] @ unit.T
+        for r in range(block.shape[0]):
+            i = start + r
+            js = np.nonzero(block[r, i + 1:] >= cut)[0]
+            if js.size:
+                out[i] = (js + i + 1).tolist()
+    return out
+
+
 def _cosine_sim(a: list[float], b: list[float]) -> float:
     dot = sum(x * y for x, y in zip(a, b))
     na  = math.sqrt(sum(x * x for x in a))
     nb  = math.sqrt(sum(y * y for y in b))
     return dot / (na * nb) if na and nb else 0.0
+
+
+def _norm(a: list[float]) -> float:
+    """``_cosine_sim``'s norm, by the same expression (so the same bits)."""
+    return math.sqrt(sum(x * x for x in a))
+
+
+def _cosine_with_norms(a: list[float], b: list[float], na: float, nb: float) -> float:
+    """``_cosine_sim`` with both norms computed once per row instead of once
+    per pair. ``sum`` sees the same products in the same order, so the value
+    is bit-identical."""
+    return sum(map(operator.mul, a, b)) / (na * nb) if na and nb else 0.0
 
 
 def _estimate_tokens(text: str) -> int:
@@ -834,8 +968,12 @@ class MemoryStore(CurationMixin):
         journal_path: str | None = None,
         journal_rotate_mb: int = 64,
         journal_keep_days: int = 90,
+        touch_flush_interval: float = 0.0,
     ) -> None:
         _validate_choice(conflict_policy, CONFLICT_POLICIES, "conflict_policy")
+        if not (isinstance(touch_flush_interval, (int, float))
+                and math.isfinite(touch_flush_interval) and touch_flush_interval >= 0):
+            raise ValueError("touch_flush_interval must be a finite number >= 0")
         self.path = path
         self.collection_name = collection
         self.embedding_model = embedding_model
@@ -851,6 +989,10 @@ class MemoryStore(CurationMixin):
         if embedding_function is None:
             embedding_function = build_embedder(
                 os.environ.get("AI_HOUKAI_EMBEDDER", ""))
+        # Whether the vectors come from the local default model, whose name
+        # is `embedding_model`; any other backend is identified by its own
+        # label (see _embedding_identity).
+        self._uses_local_default = embedding_function is None
         embed_fn = embedding_function or local_embedder(embedding_model)
         # Kept so diagnostics (readiness / doctor) can actively probe the
         # embedding backend rather than waiting for the first lazy embed —
@@ -858,10 +1000,12 @@ class MemoryStore(CurationMixin):
         self._embed_fn = embed_fn
         # Chroma's collection API needs more than a bare callable (embed_query
         # on the query path, name()/is_legacy in the config), so adapt anything
-        # that does not already satisfy it.
+        # that does not already satisfy it. Kept: the query-embedding cache
+        # embeds through the very function the collection would use.
+        self._chroma_ef = as_chroma_embedding_function(embed_fn)
         self.collection = self.client.get_or_create_collection(
             name=collection,
-            embedding_function=as_chroma_embedding_function(embed_fn),
+            embedding_function=self._chroma_ef,
             metadata={"hnsw:space": "cosine"},
         )
 
@@ -888,6 +1032,20 @@ class MemoryStore(CurationMixin):
         # target for parallel health probes) can't tear the read-modify-write.
         self._readiness_cache: tuple[float, dict[str, Any]] | None = None
         self._readiness_lock = threading.Lock()
+
+        # Deferred access tracking (touch_flush_interval > 0). A recall's
+        # access bump is a vector-store write, and every write pays a durable
+        # disk sync (~50 ms on ext4, whatever its size) — 20x the read it rides
+        # on. Bumps are kept here as ABSOLUTE (last_accessed, access_count) per
+        # id, applied to every memory this store reads ([_record]), and written
+        # in one call by [flush_touches]: on the next touch after the interval,
+        # or whenever the owner flushes (a timer, shutdown, export). Absolute
+        # values make a flush idempotent and safe to land after any other
+        # write; an id deleted since is skipped by the vector store.
+        self._touch_flush_interval = float(touch_flush_interval)
+        self._pending_touch: dict[str, tuple[float, int]] = {}
+        self._touch_lock = threading.Lock()
+        self._last_touch_flush = time.monotonic()
 
         self._actor           = actor
         self._journal_enabled = journal_enabled
@@ -947,6 +1105,10 @@ class MemoryStore(CurationMixin):
         Shared by :meth:`remember` and :meth:`remember_many` so both agree on
         validation, TTL resolution and importance auto-scoring.
         """
+        if not isinstance(text, str) or not text.strip():
+            # edit() already refuses empty text; a blank memory is unfindable
+            # noise that still costs an embedding and a slot in every scan.
+            raise ValueError("text must be a non-empty string")
         _validate_choice(type, MEMORY_TYPES, "type")
         _validate_choice(trust, TRUST_LEVELS, "trust")
         if polarity not in (-1, 0, 1):
@@ -1223,7 +1385,34 @@ class MemoryStore(CurationMixin):
         self.collection.delete(ids=[memory_id])
         self._metric_calls["forget"] += 1
         self._journal("forget", memory_id, before=before.to_dict())
+        self._release_superseded(memory_id)
         return True
+
+    def _superseded_by_rows(self, superseder_id: str) -> list[Memory]:
+        res = self.collection.get(where={"superseded_by": superseder_id},
+                                  include=["documents", "metadatas"])
+        return [self._record(i, d, m) for i, d, m in
+                zip(res["ids"], res["documents"], res["metadatas"])]
+
+    def _release_superseded(self, deleted_id: str) -> int:
+        """Un-supersede every row whose superseder *deleted_id* is gone.
+
+        Superseded rows are excluded from recall, listings and conflict scans
+        on the strength of their superseder; with that row deleted they would
+        stay hidden forever behind an id that no longer exists. Each release
+        is journaled as a ``restore`` so it is auditable and undoable.
+        """
+        released = 0
+        for mem in self._superseded_by_rows(deleted_id):
+            before = mem.to_dict()
+            mem.superseded_by = ""
+            mem.superseded_at = 0.0
+            self.collection.update(ids=[mem.id], metadatas=[mem.to_metadata()])
+            self._journal("restore", mem.id, before=before, after=mem.to_dict(),
+                          meta={"superseder_id": deleted_id,
+                                "reason": "superseder_deleted"})
+            released += 1
+        return released
 
     _UNSET: Any = object()  # sentinel: "leave field unchanged" where None is meaningful
 
@@ -1334,6 +1523,8 @@ class MemoryStore(CurationMixin):
 
     def nuke(self) -> int:
         """Delete every memory in the current collection. Returns the count deleted."""
+        with self._touch_lock:
+            self._pending_touch.clear()
         result = self.collection.get(include=[])
         ids = result["ids"]
         if not ids:
@@ -1363,7 +1554,7 @@ class MemoryStore(CurationMixin):
                             {"expires_at": {"$lte": t}}]},
             include=["documents", "metadatas"],
         )
-        expired = [Memory.from_record(i, d, m) for i, d, m
+        expired = [self._record(i, d, m) for i, d, m
                    in zip(res["ids"], res["documents"], res["metadatas"])]
         if not dry_run and expired:
             with self.as_actor("purge"):
@@ -1473,8 +1664,10 @@ class MemoryStore(CurationMixin):
         t0 = time.perf_counter()
         self._metric_calls["recall"] += 1
 
-        count = self.collection.count()
-        if k <= 0 or count == 0:
+        # No count() round trip: Chroma clamps n_results to what exists and an
+        # empty collection answers with no rows (the lost-index check below
+        # tells that apart from a damaged index).
+        if k <= 0:
             self._record_recall_latency(time.perf_counter() - t0)
             return []
 
@@ -1496,8 +1689,7 @@ class MemoryStore(CurationMixin):
             and reranker is None and min_trust is None
             and lexical_index == "pool" and as_of is None
         )
-        n_fetch = k if no_post_filter else min(k * overfetch, count)
-        n_fetch = max(n_fetch, k)
+        n_fetch = k if no_post_filter else max(k * overfetch, k)
 
         # A memory replaced since T is exactly what "what was true at T" should
         # return, so as_of admits superseded rows into the pool and lets the
@@ -1533,7 +1725,7 @@ class MemoryStore(CurationMixin):
             )
 
         while True:
-            res = self.collection.query(
+            res = self._vector_query(
                 query_texts=[query],
                 n_results=n_fetch,
                 where=where,
@@ -1550,7 +1742,7 @@ class MemoryStore(CurationMixin):
             # index problem it is.
             if not (res.get("ids") or [[]])[0] and self._vector_index_lost():
                 raise VectorIndexError(
-                    f"collection {self.collection_name!r} holds {count} "
+                    f"collection {self.collection_name!r} holds {self.collection.count()} "
                     f"memories but its vector index returned no candidates; "
                     f"the index is missing or out of sync — call "
                     f"rebuild_vectors() to rebuild it from the stored text"
@@ -1583,10 +1775,12 @@ class MemoryStore(CurationMixin):
             # the fetch-exactly-k guard cannot anticipate. When it does — and
             # unfetched rows remain — fall back to one overfetched pass rather
             # than silently returning fewer than k.
-            if no_post_filter and len(scored) < k and n_fetch < count:
+            # A short page means the query already returned every match, so
+            # only a full page can hide more rows.
+            if (no_post_filter and len(scored) < k
+                    and len((res.get("ids") or [[]])[0]) >= n_fetch):
                 no_post_filter = False
-                n_fetch = min(k * overfetch, count)
-                n_fetch = max(n_fetch, k)
+                n_fetch = max(k * overfetch, k)
                 continue
             break
 
@@ -1724,10 +1918,11 @@ class MemoryStore(CurationMixin):
         if not fetched["ids"]:
             return res
 
-        # Chroma does not hand back the vector it embedded the query into, so
-        # embed once here to score the newcomers on the same scale.
+        # The vector the query itself used (from the query-embedding cache),
+        # so the newcomers are scored on the same scale without a second
+        # embedding request.
         try:
-            query_vec = list(self._embed_fn([query])[0])
+            query_vec = list(self._query_embedding(query))
         except Exception:  # noqa: BLE001 — a lexical bonus is never worth a 500
             return res
         fetched_embs = fetched.get("embeddings")
@@ -1845,14 +2040,14 @@ class MemoryStore(CurationMixin):
             as_of=as_of,
         )
         if include_pinned:
-            ranked = self._prepend_pinned(ranked, min_trust=min_trust)
+            ranked = self._prepend_pinned(ranked, min_trust=min_trust, as_of=as_of)
         return self._pack_ranked(
             ranked, token_budget=token_budget, count_fn=count_fn, header=header,
             compress=compress, compress_threshold=compress_threshold,
             compress_min_group=compress_min_group,
         )
 
-    def _pinned_memories(self) -> list[Memory]:
+    def _pinned_memories(self, as_of: float | None = None) -> list[Memory]:
         """Every live pinned memory, newest first.
 
         Pushed into Chroma as an equality filter rather than read-and-filter:
@@ -1869,10 +2064,12 @@ class MemoryStore(CurationMixin):
             where={"pinned": True}, include=["documents", "metadatas"])
         out: list[Memory] = []
         for i, d, m in zip(res["ids"], res["documents"], res["metadatas"]):
-            mem = Memory.from_record(i, d, m)
+            mem = self._record(i, d, m)
             if mem.superseded_by:
                 continue
             if mem.expires_at and mem.expires_at <= now:
+                continue
+            if not _is_valid_at(mem, as_of if as_of is not None else now):
                 continue
             out.append(mem)
         out.sort(key=lambda m: m.created_at, reverse=True)
@@ -1883,6 +2080,7 @@ class MemoryStore(CurationMixin):
         ranked: list[tuple[Memory, float]],
         *,
         min_trust: TrustLevel | None = None,
+        as_of: float | None = None,
     ) -> list[tuple[Memory, float]]:
         """Put pinned memories at the front of a ranked list.
 
@@ -1890,7 +2088,7 @@ class MemoryStore(CurationMixin):
         instruction is included *because* it is pinned, not because it matched.
         Already-ranked pinned memories are moved rather than duplicated.
         """
-        pinned = self._pinned_memories()
+        pinned = self._pinned_memories(as_of)
         if min_trust is not None:
             floor = TRUST_LEVELS.index(min_trust)
             pinned = [m for m in pinned if trust_rank(m.trust) <= floor]
@@ -2052,12 +2250,10 @@ class MemoryStore(CurationMixin):
             # memories[:-1] would return everything *except* the oldest —
             # nearly the whole store for a caller that asked for less than 0.
             raise ValueError("limit must be >= 0")
-        if self.collection.count() == 0:
-            return []
-
+        # No count() guard: get() on an empty collection is simply empty.
         res = self.collection.get(include=["documents", "metadatas"])
         memories = [
-            Memory.from_record(i, d, m)
+            self._record(i, d, m)
             for i, d, m in zip(res["ids"], res["documents"], res["metadatas"])
         ]
         if not include_superseded:
@@ -2094,6 +2290,38 @@ class MemoryStore(CurationMixin):
             except Exception:  # noqa: BLE001 — a label must never break a probe
                 pass
         return getattr(fn, "__name__", None) or type(fn).__name__
+
+    def _embedding_identity(self) -> str:
+        """Name of the vector space this store's embeddings live in, as written
+        to and checked against export headers. The local default keeps its
+        historical label (`embedding_model`) so existing archives still match;
+        an injected / env-selected embedder is identified by its own name —
+        comparing the constructor default there would wave through vectors
+        from a different model."""
+        return self.embedding_model if self._uses_local_default else self.embedder_name
+
+    def _store_embedding_dim(self) -> int:
+        """Dimension of this store's vectors (0 when unknown).
+
+        Read from a stored vector when there is one; otherwise from embedding
+        a probe text, remembered per store — the embedder does not change
+        under a store, and with a hosted embedder each probe is a paid
+        request (an import into an empty store made two every time)."""
+        try:
+            got = self.collection.get(limit=1, include=["embeddings"])
+            embs = got.get("embeddings")
+            if embs is not None and len(embs):
+                return len(embs[0])
+        except Exception:  # noqa: BLE001 — fall back to a probe
+            pass
+        cached = getattr(self, "_probed_dim", 0)
+        if cached:
+            return cached
+        probe = self.probe_embedding()
+        dim = int(probe.get("dim") or 0) if probe.get("ok") else 0
+        if dim:
+            self._probed_dim = dim
+        return dim
 
     def probe_embedding(
         self, text: str = "ai-houkai health probe"
@@ -2280,22 +2508,31 @@ class MemoryStore(CurationMixin):
         memory_id: str | None = None,
         *,
         threshold: float | None = None,
+        limit: int | None = None,
     ) -> list[Conflict]:
         """Find duplicate / contradiction pairs.
 
+        *limit* keeps only the strongest *limit* pairs (most similar first) and
+        bounds memory while scanning: a pairwise scan's OUTPUT grows as n² too,
+        and 1000 near-identical rows produced ~500k pairs. ``None`` keeps every
+        pair in scan order (the historical behaviour).
+
         If *memory_id* is given, check that specific memory against all
         others.  Otherwise scan pairwise over the whole store (requires
-        embeddings — O(n²) but fine at agent scale).
+        embeddings). The pair count is still O(n²), but a vectorised
+        prefilter does that part in native code and only near pairs reach
+        the per-pair rules below.
         """
         thr = threshold if threshold is not None else self._conflict_threshold
-        if self.collection.count() == 0:
-            return []
 
         if memory_id is not None:
             mem = self.get(memory_id)
             if mem is None:
                 return []
-            return self._check_conflicts(mem, thr)
+            found = self._check_conflicts(mem, thr)
+            if limit is not None:
+                found = sorted(found, key=lambda c: -c.similarity)[:max(limit, 1)]
+            return found
 
         # Global pairwise scan
         res = self._get_with_vectors(
@@ -2306,14 +2543,20 @@ class MemoryStore(CurationMixin):
         raw   = res.get("embeddings")
         embs  = [] if raw is None else [list(e) for e in raw]
 
-        memories = [Memory.from_record(i, d, m) for i, d, m in zip(ids, docs, metas)]
+        memories = [self._record(i, d, m) for i, d, m in zip(ids, docs, metas)]
         seen: set[frozenset] = set()
         conflicts: list[Conflict] = []
+        heap: list[tuple[float, int, Conflict]] = []
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be >= 1")
 
+        cands = _similar_pair_candidates(embs[:len(memories)], thr)
+        norms = [_norm(e) for e in embs]
         for i, mem_a in enumerate(memories):
             if mem_a.superseded_by or i >= len(embs):
                 continue
-            for j in range(i + 1, len(memories)):
+            js = range(i + 1, len(memories)) if cands is None else cands.get(i, ())
+            for j in js:
                 mem_b = memories[j]
                 if mem_b.superseded_by or j >= len(embs):
                     continue
@@ -2322,7 +2565,7 @@ class MemoryStore(CurationMixin):
                 pair = frozenset([mem_a.id, mem_b.id])
                 if pair in seen:
                     continue
-                sim = _cosine_sim(embs[i], embs[j])
+                sim = _cosine_with_norms(embs[i], embs[j], norms[i], norms[j])
                 if sim < thr:
                     continue
                 # Tag overlap guard
@@ -2339,12 +2582,21 @@ class MemoryStore(CurationMixin):
                     kind, reason = "contradiction", "custom_fn"
                 else:
                     kind, reason = "duplicate", "similarity"
-                conflicts.append(Conflict(
-                    a=mem_a, b=mem_b,
-                    similarity=round(sim, 4),
-                    kind=kind, reason=reason,
-                ))
+                c = Conflict(a=mem_a, b=mem_b, similarity=round(sim, 4),
+                             kind=kind, reason=reason)
+                if limit is None:
+                    conflicts.append(c)
+                else:
+                    # Min-heap of the best `limit`; the counter breaks ties so
+                    # Conflict objects are never compared.
+                    item = (c.similarity, len(seen), c)
+                    if len(heap) < limit:
+                        heapq.heappush(heap, item)
+                    elif item[0] > heap[0][0]:
+                        heapq.heapreplace(heap, item)
 
+        if limit is not None:
+            return [c for _, _, c in sorted(heap, key=lambda t: (-t[0], t[1]))]
         return conflicts
 
     def supersede(self, old_id: str, new_id: str) -> None:
@@ -2357,10 +2609,26 @@ class MemoryStore(CurationMixin):
         new = self.get(new_id)
         if new is None:
             raise KeyError(f"new_id {new_id!r} not found")
-        if new.superseded_by == old_id:
-            raise ValueError(f"Cycle: {new_id!r} is already superseded by {old_id!r}")
         if old.superseded_by == new_id:
             return  # idempotent
+        if old.superseded_by:
+            # Re-pointing would leave the first head's `supersedes` edge (and a
+            # copied pin) behind: two live heads claiming one memory.
+            raise ValueError(
+                f"{old_id!r} is already superseded by {old.superseded_by!r} — "
+                f"restore it first")
+        # Walk the chain above *new*: reaching *old* means the write would close
+        # a cycle (A→B→C→A), which hides every member from the live view. Only a
+        # direct 2-cycle used to be caught.
+        seen: set[str] = set()
+        cur: Memory | None = new
+        while cur is not None and cur.superseded_by and cur.id not in seen:
+            if cur.superseded_by == old_id:
+                raise ValueError(
+                    f"Cycle: superseding {old_id!r} by {new_id!r} would close a "
+                    f"supersede chain")
+            seen.add(cur.id)
+            cur = self.get(cur.superseded_by)
 
         before = old.to_dict()
         old.superseded_by = new_id
@@ -2399,7 +2667,8 @@ class MemoryStore(CurationMixin):
         # Hand the pin back: supersede moved it to the superseder, so leaving it
         # there would put two rows of the same chain in the working set.
         superseder = self.get(superseder_id)
-        if mem.pinned and superseder is not None and superseder.pinned:
+        if (mem.pinned and superseder is not None and superseder.pinned
+                and self._pin_was_moved(memory_id, superseder_id)):
             sup_before = superseder.to_dict()
             superseder.pinned = False
             self.collection.update(ids=[superseder_id],
@@ -2415,6 +2684,23 @@ class MemoryStore(CurationMixin):
         )
         self._metric_calls["restore"] += 1
         return True
+
+    def _pin_was_moved(self, old_id: str, superseder_id: str) -> bool:
+        """Whether supersede() moved *old_id*'s pin onto *superseder_id* (as
+        opposed to the superseder having been pinned in its own right).
+        Without a journal there is no record, so keep the historical
+        behaviour of handing the pin back."""
+        if not self._journal_enabled:
+            return True
+        moved = False
+        for e in self.journal.read(op="edit", memory_id=superseder_id,
+                                   include_archives=True):
+            meta = e.meta or {}
+            if meta.get("pinned_from") == old_id:
+                moved = True
+            elif meta.get("pinned_back_to") == old_id:
+                moved = False
+        return moved
 
     def link(self, src_id: str, dst_id: str, rel: str = "related") -> None:
         """Add a directed link src → dst with the given relation (idempotent)."""
@@ -2608,6 +2894,7 @@ class MemoryStore(CurationMixin):
         ``created_at`` ascending order so two exports of the same store
         produce byte-identical files modulo the header timestamp.
         """
+        self.flush_touches()  # the file carries stored metadata, bumps included
         self._metric_calls["export"] += 1
         types_set = set(types) if types else None
         tags_set  = set(tags)  if tags  else None
@@ -2650,7 +2937,7 @@ class MemoryStore(CurationMixin):
         raw   = res.get("embeddings")
         embs  = [] if raw is None else [list(e) for e in raw]
 
-        memories = [Memory.from_record(i, d, m) for i, d, m in zip(ids, docs, metas)]
+        memories = [self._record(i, d, m) for i, d, m in zip(ids, docs, metas)]
         idx = sorted(range(len(memories)), key=lambda k: memories[k].created_at)
 
         # Filter
@@ -2673,7 +2960,7 @@ class MemoryStore(CurationMixin):
             "exported_at": t0,
             "source": {
                 "collection":      self.collection_name,
-                "embedding_model": self.embedding_model,
+                "embedding_model": self._embedding_identity(),
                 "embedding_dim":   (len(embs[0]) if embs else 0),
                 "count":           len(kept),
             },
@@ -2731,6 +3018,7 @@ class MemoryStore(CurationMixin):
         on the returned summary, so the text is never left with nowhere to be
         recovered from.
         """
+        self.flush_touches()  # rows are re-added from stored metadata
         t0 = time.time()
         rows = self.collection.get(include=["documents", "metadatas"])
         ids   = list(rows.get("ids") or [])
@@ -2739,6 +3027,17 @@ class MemoryStore(CurationMixin):
 
         bpath = Path(backup_path) if backup_path is not None else (
             Path(self.path).parent / f"{self.collection_name}.rebuild.ahkai")
+        if bpath.exists():
+            # A leftover archive is what a previous, FAILED rebuild kept as the
+            # only copy of the text. Exporting over it would replace that copy
+            # with the (now empty or partial) collection and then delete it on
+            # "success" — silently losing every memory the first run dropped.
+            raise VectorIndexError(
+                f"a rebuild backup archive already exists at {bpath}; it may be "
+                f"the only copy of memories a previous rebuild dropped. Restore "
+                f"it with import_({str(bpath)!r}, on_conflict='overwrite') or "
+                f"move it aside, then retry rebuild_vectors()"
+            )
         # include_vectors=False both keeps the archive readable when the
         # vectors are exactly what is unreadable, and makes import_ re-embed
         # if this archive is ever the thing a recovery has to fall back on.
@@ -2749,7 +3048,7 @@ class MemoryStore(CurationMixin):
             self.client.delete_collection(name)
             self.collection = self.client.get_or_create_collection(
                 name=name,
-                embedding_function=as_chroma_embedding_function(self._embed_fn),
+                embedding_function=self._chroma_ef,
                 metadata={"hnsw:space": "cosine"},
             )
             step = max(batch_size, 1)
@@ -2759,6 +3058,10 @@ class MemoryStore(CurationMixin):
                     documents=docs[start:start + step],
                     metadatas=metas[start:start + step],
                 )
+            rebuilt = self.collection.count()
+            if rebuilt != len(ids):
+                raise RuntimeError(
+                    f"rebuilt collection holds {rebuilt} rows, expected {len(ids)}")
         except Exception as exc:
             # The archive is now the only copy of anything the rebuild dropped.
             raise VectorIndexError(
@@ -2835,11 +3138,20 @@ class MemoryStore(CurationMixin):
             # matters when the file actually carries vectors.
             file_has_vectors = bool(opts.get("include_vectors", True)) and src_dim > 0
 
-            model_mismatch = src_model and src_model != self.embedding_model
+            store_model = self._embedding_identity()
+            model_mismatch = bool(src_model and src_model != store_model)
+            store_dim: int | None = None  # looked up at most once per import
+            if file_has_vectors and not model_mismatch and not regenerate_vectors:
+                # Same label is not proof of the same space (e.g. a renamed
+                # model); a dimension clash would make every later recall fail.
+                store_dim = self._store_embedding_dim()
+                if store_dim and store_dim != src_dim:
+                    model_mismatch = True
+                    store_model = f"{store_model} (dim {store_dim} vs file dim {src_dim})"
             if model_mismatch and file_has_vectors and not regenerate_vectors:
                 raise ImportError(
                     f"embedding model mismatch (file: {src_model!r}, "
-                    f"store: {self.embedding_model!r}) — pass "
+                    f"store: {store_model!r}) — pass "
                     f"regenerate_vectors=True to re-embed on import"
                 )
             use_vectors = not model_mismatch and file_has_vectors
@@ -2849,7 +3161,20 @@ class MemoryStore(CurationMixin):
             # import must leave the store untouched.
             rows: list[dict[str, Any]] = []
             try:
-                for lineno, line in enumerate(f, 2):
+                lineno = 1
+                while True:
+                    # Bounded reads: a file of a few MB can inflate to a single
+                    # gigabyte-long "line" (gzip bomb), which `for line in f`
+                    # would materialise whole.
+                    line = f.readline(IMPORT_MAX_LINE_CHARS + 1)
+                    if not line:
+                        break
+                    lineno += 1
+                    if len(line) > IMPORT_MAX_LINE_CHARS:
+                        raise ImportError(
+                            f"{in_path}: line {lineno} is longer than "
+                            f"{IMPORT_MAX_LINE_CHARS} characters — not an "
+                            f"ai-houkai export row")
                     line = line.strip()
                     if not line:
                         continue
@@ -2884,21 +3209,20 @@ class MemoryStore(CurationMixin):
 
         renames: dict[str, str] = {}
         written_ids: list[str] = []
+        # Every carried vector must match the store's space; one of the wrong
+        # length poisoned the collection (every later query raised).
+        if use_vectors:
+            if store_dim is None:
+                store_dim = self._store_embedding_dim()
+            vector_dim = store_dim or src_dim
+        else:
+            vector_dim = 0
         with self.as_actor("import"):
-            for row in rows:
-                try:
-                    self._import_one(
-                        row, on_conflict=on_conflict,
-                        use_vectors=use_vectors,
-                        dry_run=dry_run, summary=summary,
-                        collisions=collisions,
-                        renames=renames, written_ids=written_ids,
-                    )
-                except _ImportConflict:
-                    # Collected; raised below
-                    pass
-                except Exception as e:    # pragma: no cover — defensive
-                    summary.errors.append((row.get("id", "?"), str(e)))
+            self._import_rows(
+                rows, on_conflict=on_conflict, use_vectors=use_vectors,
+                vector_dim=vector_dim, dry_run=dry_run, summary=summary,
+                collisions=collisions, renames=renames, written_ids=written_ids,
+            )
             # A renamed row changes its id, but the rest of the file still
             # references the old one — which now resolves to the pre-existing
             # memory that caused the collision. Left alone, every such link
@@ -2919,56 +3243,169 @@ class MemoryStore(CurationMixin):
         summary.vectors_regenerated = not use_vectors and wrote > 0
         return summary
 
-    def _import_one(
+    _IMPORT_BATCH = 256
+
+    def _import_rows(
         self,
-        row: dict[str, Any],
+        rows: list[dict[str, Any]],
         *,
         on_conflict: str,
         use_vectors: bool,
+        vector_dim: int,
         dry_run: bool,
         summary: "ImportSummary",
         collisions: list[tuple[str, str]],
         renames: dict[str, str],
         written_ids: list[str],
     ) -> None:
+        """Import *rows* in chunks: one existence read per chunk and one write
+        per (add/upsert, with/without vectors) group, instead of a ``get`` and
+        an ``add`` per row — a 180-row restore made 360 vector-store calls and
+        took ~15 s. Outcomes match the old row-at-a-time import: rows are
+        decided in file order, a later duplicate id sees the earlier
+        row as existing, and a group whose batched write fails is retried row
+        by row so each failure is recorded against its own row."""
+        written_now: set[str] = set()  # ids this import has written so far
+        for start in range(0, len(rows), self._IMPORT_BATCH):
+            chunk = rows[start:start + self._IMPORT_BATCH]
+            prepared: list[tuple[str, Memory, list[float] | None]] = []
+            for row in chunk:
+                try:
+                    item = self._prepare_import_row(row, use_vectors, vector_dim, summary)
+                except Exception as e:  # pragma: no cover — defensive
+                    summary.errors.append((str(row.get("id", "?")), str(e)))
+                    continue
+                if item is not None:
+                    prepared.append((str(row.get("id", "?")), *item))
+            ids = list(dict.fromkeys(m.id for _, m, _ in prepared))
+            existing: dict[str, str] = {}
+            if ids:
+                got = self.collection.get(ids=ids, include=["documents"])
+                existing = dict(zip(got.get("ids") or [], got.get("documents") or []))
+
+            pending: list[tuple[str, Memory, list[float] | None, str]] = []
+            pending_ids: set[str] = set()
+
+            def flush() -> None:
+                if pending:
+                    written_ids.extend(self._write_imported(pending, summary))
+                    pending.clear()
+                    pending_ids.clear()
+
+            for label, mem, vector in prepared:
+                if mem.id not in existing and mem.id not in written_now:
+                    action = "add"
+                elif on_conflict == "skip":
+                    summary.skipped += 1
+                    continue
+                elif on_conflict == "error":
+                    collisions.append((mem.id, (existing.get(mem.id) or "")[:80]))
+                    summary.skipped += 1
+                    continue
+                elif on_conflict == "rename":
+                    old_id = mem.id
+                    mem.id = str(uuid.uuid4())
+                    renames[old_id] = mem.id
+                    action = "rename"
+                else:
+                    action = "overwrite"
+                if dry_run:
+                    if action == "add":
+                        summary.imported += 1
+                    elif action == "rename":
+                        summary.renamed += 1
+                    else:
+                        summary.overwritten += 1
+                    continue
+                if mem.id in pending_ids:
+                    flush()  # a single write call may not name an id twice
+                pending.append((action, mem, vector, label))
+                pending_ids.add(mem.id)
+                written_now.add(mem.id)
+            flush()
+
+    def _prepare_import_row(
+        self, row: dict[str, Any], use_vectors: bool, vector_dim: int,
+        summary: "ImportSummary",
+    ) -> tuple[Memory, list[float] | None] | None:
+        """Validate one row into (memory, vector), or record in *summary* why
+        it cannot be imported and return None."""
         meta = row.get("meta") or {}
-        # The export wrote `meta` as Memory.to_dict(); rebuild a Memory.
+        if not isinstance(meta, dict):
+            summary.errors.append((str(row.get("id", "?")), "meta is not an object"))
+            return None
+        problem = _import_row_problem(row, meta)
+        if problem:
+            summary.errors.append((str(row.get("id") or meta.get("id") or "?"), problem))
+            return None
         mem = Memory.from_dict({
             **meta,
             "id":   row.get("id") or meta.get("id"),
             "text": row.get("text") or meta.get("text", ""),
         })
+        mem.importance = min(max(mem.importance, 0.0), 1.0)
         vector = row.get("vector") if use_vectors else None
-        existing = self.get(mem.id)
+        if vector is not None and not _usable_vector(vector, vector_dim):
+            # Refused, not stored: in an empty collection the first vector
+            # fixes the dimension, so one of the wrong length poisoned every
+            # later write and query.
+            summary.errors.append((mem.id, f"vector is not {vector_dim} finite numbers "
+                                           f"(the store's dimension)"))
+            return None
+        return mem, vector
 
-        if existing is not None:
-            if on_conflict == "skip":
-                summary.skipped += 1
-                return
-            if on_conflict == "error":
-                collisions.append((mem.id, existing.text[:80]))
-                summary.skipped += 1
-                return
-            if on_conflict == "rename":
-                old_id = mem.id
-                mem.id = str(uuid.uuid4())
-                renames[old_id] = mem.id
-                if not dry_run:
-                    self._add_imported(mem, vector)
-                    written_ids.append(mem.id)
-                summary.renamed += 1
-                return
-            if on_conflict == "overwrite":
-                if not dry_run:
-                    self._add_imported(mem, vector, overwrite=True)
-                    written_ids.append(mem.id)
-                summary.overwritten += 1
-                return
+    def _write_imported(
+        self,
+        pending: list[tuple[str, Memory, list[float] | None, str]],
+        summary: "ImportSummary",
+    ) -> list[str]:
+        """Write decided rows: adds before upserts (an overwrite of an id added
+        earlier must land second), one call per (kind, has-vector) group; a
+        group whose call fails is retried row by row. Returns the ids written."""
+        groups: dict[tuple[str, bool], list[tuple[str, Memory, list[float] | None, str]]] = {}
+        for item in pending:
+            kind = "upsert" if item[0] == "overwrite" else "add"
+            groups.setdefault((kind, item[2] is not None), []).append(item)
+        written: list[str] = []
+        for kind in ("add", "upsert"):
+            write = self.collection.upsert if kind == "upsert" else self.collection.add
+            for has_vec in (True, False):
+                items = groups.get((kind, has_vec))
+                if not items:
+                    continue
 
-        if not dry_run:
-            self._add_imported(mem, vector)
-            written_ids.append(mem.id)
-        summary.imported += 1
+                def call(batch: list) -> None:
+                    kwargs: dict[str, Any] = {
+                        "ids":       [m.id for _, m, _, _ in batch],
+                        "documents": [m.text for _, m, _, _ in batch],
+                        "metadatas": [m.to_metadata() for _, m, _, _ in batch],
+                    }
+                    if has_vec:
+                        kwargs["embeddings"] = [v for _, _, v, _ in batch]
+                    write(**kwargs)
+
+                try:
+                    call(items)
+                    done = items
+                except Exception:  # noqa: BLE001 — find the row(s) that fail
+                    done = []
+                    for item in items:
+                        try:
+                            call([item])
+                            done.append(item)
+                        except Exception as e:  # noqa: BLE001
+                            summary.errors.append((item[3], str(e)))
+                for action, mem, vector, _ in done:
+                    self._journal("import", mem.id, after=mem.to_dict(),
+                                  meta={"vectors_preserved": vector is not None})
+                    if action == "add":
+                        summary.imported += 1
+                    elif action == "rename":
+                        summary.renamed += 1
+                    else:
+                        summary.overwritten += 1
+                    written.append(mem.id)
+        return written
 
     def _remap_imported_refs(
         self, written_ids: list[str], renames: dict[str, str],
@@ -2978,42 +3415,30 @@ class MemoryStore(CurationMixin):
         Journaled as edits so state reconstruction sees the corrected graph,
         not the pre-remap ids the ``import`` entries recorded.
         """
-        for mid in written_ids:
-            mem = self.get(mid)
-            if mem is None:
-                continue
-            before = mem.to_dict()
-            changed = False
-            new_links = []
-            for lnk in mem.links:
-                dst = renames.get(lnk.to, lnk.to)
-                changed = changed or dst != lnk.to
-                new_links.append(type(lnk)(to=dst, rel=lnk.rel))
-            if mem.superseded_by in renames:
-                mem.superseded_by = renames[mem.superseded_by]
-                changed = True
-            if not changed:
-                continue
-            mem.links = new_links
-            self.collection.update(ids=[mem.id], metadatas=[mem.to_metadata()])
-            self._journal("edit", mem.id, before=before, after=mem.to_dict(),
-                          meta={"import_remap": True})
+        for start in range(0, len(written_ids), self._IMPORT_BATCH):
+            got = self.collection.get(ids=written_ids[start:start + self._IMPORT_BATCH],
+                                      include=["documents", "metadatas"])
+            for mem in (self._record(i, d, m) for i, d, m in
+                        zip(got["ids"], got["documents"], got["metadatas"])):
+                self._remap_one(mem, renames)
 
-    def _add_imported(self, mem: Memory, vector: list[float] | None, *,
-                      overwrite: bool = False) -> None:
-        kwargs: dict[str, Any] = {
-            "ids":       [mem.id],
-            "documents": [mem.text],
-            "metadatas": [mem.to_metadata()],
-        }
-        if vector is not None:
-            kwargs["embeddings"] = [vector]
-        # Chroma embeds and validates before replacing the row. A delete/add
-        # pair loses the original if embedding or vector validation fails.
-        write = self.collection.upsert if overwrite else self.collection.add
-        write(**kwargs)
-        self._journal("import", mem.id, after=mem.to_dict(),
-                      meta={"vectors_preserved": vector is not None})
+    def _remap_one(self, mem: Memory, renames: dict[str, str]) -> None:
+        before = mem.to_dict()
+        changed = False
+        new_links = []
+        for lnk in mem.links:
+            dst = renames.get(lnk.to, lnk.to)
+            changed = changed or dst != lnk.to
+            new_links.append(type(lnk)(to=dst, rel=lnk.rel))
+        if mem.superseded_by in renames:
+            mem.superseded_by = renames[mem.superseded_by]
+            changed = True
+        if not changed:
+            return
+        mem.links = new_links
+        self.collection.update(ids=[mem.id], metadatas=[mem.to_metadata()])
+        self._journal("edit", mem.id, before=before, after=mem.to_dict(),
+                      meta={"import_remap": True})
 
     def undo(self, entry: JournalEntry) -> bool:
         """Reverse a single journal entry where possible.
@@ -3081,6 +3506,12 @@ class MemoryStore(CurationMixin):
             return True
 
         if entry.op == "supersede":
+            # Only reverse the supersession this entry made: a later
+            # supersede by a different row is newer state, not ours to undo.
+            current = self.get(entry.id)
+            new_id = (entry.meta or {}).get("new_id")
+            if current is None or (new_id and current.superseded_by != new_id):
+                return False
             ok = self.restore(entry.id)
             if ok:
                 self._journal("undo", entry.id,
@@ -3168,10 +3599,14 @@ class MemoryStore(CurationMixin):
                                   include=["documents", "metadatas"])
         now_ts = time.time()
         for mid, doc, meta in zip(res["ids"], res["documents"], res["metadatas"]):
-            mem = Memory.from_record(mid, doc, meta)
+            mem = self._record(mid, doc, meta)
             if mem.superseded_by:
                 continue
             if mem.expires_at and mem.expires_at <= now_ts:
+                continue
+            if not _is_valid_at(mem, now_ts):
+                # Its valid-time interval has ended (or not begun): matching
+                # it would swallow a re-assertion that recall cannot see.
                 continue
             return mem
         return None
@@ -3190,7 +3625,7 @@ class MemoryStore(CurationMixin):
         )
         if not res["ids"]:
             return None
-        return Memory.from_record(res["ids"][0], res["documents"][0], res["metadatas"][0])
+        return self._record(res["ids"][0], res["documents"][0], res["metadatas"][0])
 
     # Deprecated private alias for get(), kept one release for out-of-tree
     # callers (the CLI, the HTTP server and ai-houkai-service all used it
@@ -3200,18 +3635,58 @@ class MemoryStore(CurationMixin):
     _get_by_id = get
 
     def _get_all_memories(self) -> list[Memory]:
-        if self.collection.count() == 0:
-            return []
         res = self.collection.get(include=["documents", "metadatas"])
         return [
-            Memory.from_record(i, d, m)
+            self._record(i, d, m)
             for i, d, m in zip(res["ids"], res["documents"], res["metadatas"])
         ]
 
+    def _record(self, mid: str, text: str, meta: dict[str, Any]) -> Memory:
+        """[Memory.from_record] plus any access bump still waiting to be
+        flushed, so a deferred touch is invisible to every reader."""
+        mem = Memory.from_record(mid, text, meta)
+        if self._pending_touch:
+            pending = self._pending_touch.get(mid)
+            if pending is not None:
+                mem.last_accessed, mem.access_count = pending
+        return mem
+
+    def touch(self, memories: Iterable[Memory]) -> None:
+        """Record an access of *memories* (last_accessed = now, access_count + 1),
+        as a recall does for its hits. For callers that recall with
+        ``touch=False`` and only then know which hits were really used — e.g. a
+        search merged across collections, which keeps the global top-k: bumping
+        every collection's own top-k marked memories nobody was shown."""
+        self._touch_many(list(memories))
+
+    def flush_touches(self) -> int:
+        """Write every deferred access bump in ONE vector-store call. Returns
+        how many memories it wrote (0 when nothing was pending). On failure the
+        bumps are kept (newer ones win) and the error is raised."""
+        with self._touch_lock:
+            pending, self._pending_touch = self._pending_touch, {}
+            self._last_touch_flush = time.monotonic()
+        if not pending:
+            return 0
+        ids = list(pending)
+        try:
+            self.collection.update(ids=ids, metadatas=[
+                {"last_accessed": pending[i][0], "access_count": pending[i][1]}
+                for i in ids])
+        except Exception:
+            with self._touch_lock:
+                for i, v in pending.items():
+                    self._pending_touch.setdefault(i, v)
+            raise
+        return len(ids)
+
+    @property
+    def pending_touches(self) -> int:
+        """Access bumps recorded but not yet written (see touch_flush_interval)."""
+        return len(self._pending_touch)
+
     def _touch(self, mem: Memory) -> None:
-        mem.last_accessed = time.time()
-        mem.access_count += 1
-        self.collection.update(ids=[mem.id], metadatas=[mem.to_metadata()])
+        self._touch_many([mem])
 
     def _touch_many(self, mems: list[Memory]) -> None:
         """Bump access tracking for several memories in ONE Chroma write.
@@ -3223,6 +3698,16 @@ class MemoryStore(CurationMixin):
         if not mems:
             return
         now = time.time()
+        if self._touch_flush_interval > 0:
+            with self._touch_lock:
+                for mem in mems:
+                    mem.last_accessed = now
+                    mem.access_count += 1
+                    self._pending_touch[mem.id] = (now, mem.access_count)
+                due = time.monotonic() - self._last_touch_flush >= self._touch_flush_interval
+            if due:
+                self.flush_touches()
+            return
         ids: list[str] = []
         metas: list[dict[str, Any]] = []
         for mem in mems:
@@ -3260,6 +3745,39 @@ class MemoryStore(CurationMixin):
         """
         return not self._vector_index_lost()
 
+    # Messages Chroma raises (unwrapped) from a nearest-neighbour query when the
+    # vector segment on disk is missing or corrupted rather than merely empty.
+    _INDEX_FAILURE_MARKERS = ("hnsw segment", "Nothing found on disk",
+                              "Error finding id")
+
+    def _vector_query(self, **kwargs: Any) -> dict[str, Any]:
+        """``collection.query`` with an unreadable index reported as
+        :class:`VectorIndexError`, like the empty-result case below. A missing
+        segment ("Error creating hnsw segment reader: Nothing found on disk")
+        or a truncated one ("Error finding id") used to escape as Chroma's
+        internal error, which callers could only recognise by string-matching."""
+        texts = kwargs.get("query_texts")
+        if texts is not None and len(texts) == 1 and getattr(self, "_chroma_ef", None) is not None:
+            # Embed through the shared cache instead of letting Chroma embed
+            # the same text again for every collection (and every refetch).
+            kwargs = dict(kwargs)
+            kwargs.pop("query_texts")
+            kwargs["query_embeddings"] = [self._query_embedding(texts[0])]
+        try:
+            return self.collection.query(**kwargs)
+        except Exception as e:  # noqa: BLE001 — re-raised unless it is the index
+            if any(m in str(e) for m in self._INDEX_FAILURE_MARKERS):
+                raise VectorIndexError(
+                    f"collection {self.collection_name!r}: its vector index is "
+                    f"unreadable ({e}); call rebuild_vectors() to rebuild it "
+                    f"from the stored text") from e
+            raise
+
+    def _query_embedding(self, text: str) -> list[float]:
+        """The query-path embedding of *text*, cached across stores sharing
+        this store's embedder."""
+        return _cached_query_embedding(self._embed_fn, self._chroma_ef, text)
+
     def _vector_index_lost(self) -> bool:
         """True when the collection holds text but has no readable vectors —
         the signature of a vector segment that went missing.
@@ -3272,12 +3790,12 @@ class MemoryStore(CurationMixin):
         can no longer match anything (the read fails, or answers with no
         vector at all).
         """
-        if self.collection.count() == 0:
-            return False
         try:
             probe = self.collection.get(limit=1, include=["embeddings"])
         except Exception:  # noqa: BLE001 — an unreadable vector segment is the answer
             return True
+        if not probe.get("ids"):
+            return False  # an empty store, not a damaged one (no count() needed)
         embeddings = probe.get("embeddings")
         return embeddings is None or len(embeddings) == 0
 
@@ -3390,13 +3908,11 @@ class MemoryStore(CurationMixin):
         empty store is 0, and a store holding exactly one other memory must
         still be scanned rather than waved through.
         """
-        count = self.collection.count()
-        if count <= (1 if stored else 0):
-            return []
-        n_query = min(count, 12)
-        res = self.collection.query(
+        # No count() first: Chroma returns at most what exists, and a store
+        # holding only *mem* answers with just its self-match, skipped below.
+        res = self._vector_query(
             query_texts=[mem.text],
-            n_results=n_query,
+            n_results=12,
             include=["documents", "metadatas", "distances"],
         )
         conflicts: list[Conflict] = []
@@ -3406,7 +3922,7 @@ class MemoryStore(CurationMixin):
         ):
             if mid == mem.id:
                 continue
-            candidate = Memory.from_record(mid, doc, meta)
+            candidate = self._record(mid, doc, meta)
             if candidate.superseded_by:
                 continue
             # A lapsed row is hidden from recall/list and waiting for
@@ -3498,7 +4014,7 @@ class MemoryStore(CurationMixin):
             res["ids"][0], res["documents"][0],
             res["metadatas"][0], res["distances"][0],
         ):
-            mem = Memory.from_record(mid, doc, meta)
+            mem = self._record(mid, doc, meta)
             if tag and tag not in mem.tags:
                 continue
             if not include_superseded and mem.superseded_by:
@@ -3551,7 +4067,7 @@ class MemoryStore(CurationMixin):
             res["ids"][0], res["documents"][0],
             res["metadatas"][0], res["distances"][0],
         )):
-            mem = Memory.from_record(mid, doc, meta)
+            mem = self._record(mid, doc, meta)
             if tag and tag not in mem.tags:
                 continue
             if not include_superseded and mem.superseded_by:
@@ -3630,7 +4146,7 @@ class MemoryStore(CurationMixin):
 
         rows: list[dict[str, Any]] = []
         for i in range(len(ids)):
-            mem = Memory.from_record(ids[i], docs[i], metas[i])
+            mem = self._record(ids[i], docs[i], metas[i])
             if tag and tag not in mem.tags:
                 continue
             if not include_superseded and mem.superseded_by:

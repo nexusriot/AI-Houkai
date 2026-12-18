@@ -1,15 +1,19 @@
 package memory
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Curation operations: merge, versions, tag management, path-finding, trash.
@@ -87,6 +91,12 @@ type TrashEntry struct {
 // merging would silently strand every relationship that pointed at the
 // absorbed memory.
 func (s *MemoryStore) Merge(ctx context.Context, targetID, otherID, separator string) (Memory, error) {
+	// Merge is several writes; fail before the first on a cancelled context
+	// and never stop halfway (see doSupersede).
+	if err := ctx.Err(); err != nil {
+		return Memory{}, err
+	}
+	ctx = context.WithoutCancel(ctx)
 	target, err := s.GetByID(ctx, targetID)
 	if err != nil {
 		return Memory{}, fmt.Errorf("target: %w", err)
@@ -114,6 +124,9 @@ func (s *MemoryStore) Merge(ctx context.Context, targetID, otherID, separator st
 	// so a pin that does not travel is destroyed outright and the working set
 	// silently loses a standing instruction.
 	target.Pinned = target.Pinned || other.Pinned
+	// Tags are unioned too (target's first, order kept): other is deleted, so a
+	// tag only it carried vanished from the whole collection.
+	target.Tags = unionTags(target.Tags, other.Tags)
 
 	existing := map[string]bool{}
 	for _, l := range target.Links {
@@ -150,6 +163,13 @@ func (s *MemoryStore) Merge(ctx context.Context, targetID, otherID, separator st
 		map[string]any{"merged_from": other.ID})
 
 	if err := s.repointIncoming(ctx, other.ID, target.ID); err != nil {
+		return Memory{}, err
+	}
+	// Rows other superseded are now superseded by the merged memory (which
+	// inherited other's 'supersedes' edges above); Forget would otherwise
+	// release them as if their superseder had simply been deleted. A
+	// target that other superseded becomes live (it is the merge result).
+	if err := s.reassignSuperseded(ctx, other.ID, target.ID); err != nil {
 		return Memory{}, err
 	}
 	if _, err := s.Forget(ctx, other.ID); err != nil {
@@ -487,34 +507,77 @@ func (s *MemoryStore) trashVisible(e TrashEntry) bool {
 }
 
 // readTrash returns every entry in the shared trash file, all collections
-// included — mutation paths must write back what they do not own.
+// included — mutation paths must write back what they do not own (and use
+// readTrashChecked, so a damaged file is preserved before any rewrite).
 func (s *MemoryStore) readTrash() ([]TrashEntry, error) {
-	f, err := os.Open(s.TrashPath())
+	entries, _, err := s.readTrashChecked()
+	return entries, err
+}
+
+// readTrashChecked reads the trash file one gzip member at a time and reports
+// whether any part of it was undecodable (damaged).
+//
+// appendTrash adds one member per trashed memory, so a crash mid-append
+// leaves a truncated member that later appends then follow. A plain
+// multistream read stopped at that member and silently dropped every later
+// entry — and the next rewrite (restore/purge) then erased them for good.
+// Here each member is decoded on its own and, after a bad one, the scan
+// resynchronises on the next gzip header, so later members survive.
+func (s *MemoryStore) readTrashChecked() (entries []TrashEntry, damaged bool, err error) {
+	data, err := os.ReadFile(s.TrashPath())
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return nil, nil // an empty or truncated file is an empty trash
+	gzMagic := []byte{0x1f, 0x8b, 0x08}
+	off := 0
+	for off < len(data) {
+		br := bytes.NewReader(data[off:])
+		member, ok := readTrashMember(br)
+		entries = append(entries, member...)
+		if ok {
+			// bytes.Reader is an io.ByteReader, so the gzip reader consumed
+			// exactly this member and nothing of the next.
+			off = len(data) - br.Len()
+			continue
+		}
+		damaged = true
+		next := bytes.Index(data[off+1:], gzMagic)
+		if next < 0 {
+			break
+		}
+		off += 1 + next
 	}
-	defer gz.Close()
+	if damaged {
+		log.Printf("ai-houkai: trash file %s is partly unreadable; recovered %d entr(y/ies)",
+			s.TrashPath(), len(entries))
+	}
+	return entries, damaged, nil
+}
 
-	var out []TrashEntry
-	dec := json.NewDecoder(gz)
+// readTrashMember decodes one gzip member of JSON-lines trash entries. ok is
+// false when the member is truncated or corrupt; entries decoded before the
+// damage are still returned.
+func readTrashMember(r *bytes.Reader) (out []TrashEntry, ok bool) {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return nil, false
+	}
+	gz.Multistream(false)
+	// Read the whole member first: a truncated one must fail here (checksum /
+	// unexpected EOF), not after its intact prefix was half-trusted.
+	raw, rerr := io.ReadAll(gz)
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	for dec.More() {
 		var e TrashEntry
 		if err := dec.Decode(&e); err != nil {
-			// A truncated tail (crash mid-write) must not make the whole
-			// trash unreadable.
-			break
+			return out, false
 		}
 		out = append(out, e)
 	}
-	return out, nil
+	return out, rerr == nil
 }
 
 // TrashList returns this collection's trash, oldest first.
@@ -549,7 +612,7 @@ func (s *MemoryStore) TrashRestore(ctx context.Context, memoryID string) (Memory
 		return Memory{}, false, err
 	}
 	defer unlock()
-	entries, err := s.readTrash()
+	entries, damaged, err := s.readTrashChecked()
 	if err != nil {
 		return Memory{}, false, err
 	}
@@ -577,7 +640,7 @@ func (s *MemoryStore) TrashRestore(ctx context.Context, memoryID string) (Memory
 	s.journalEntry("restore", mem.ID, nil, mem.ToDict(),
 		map[string]any{"from": "trash"})
 	keep := append(entries[:found:found], entries[found+1:]...)
-	if err := s.writeTrash(keep); err != nil {
+	if err := s.writeTrash(keep, damaged); err != nil {
 		return mem, true, err
 	}
 	return mem, true, nil
@@ -593,7 +656,7 @@ func (s *MemoryStore) TrashPurge(memoryID string) (int, error) {
 		return 0, err
 	}
 	defer unlock()
-	entries, err := s.readTrash()
+	entries, damaged, err := s.readTrashChecked()
 	if err != nil {
 		return 0, err
 	}
@@ -608,7 +671,7 @@ func (s *MemoryStore) TrashPurge(memoryID string) (int, error) {
 	if purged == 0 {
 		return 0, nil
 	}
-	return purged, s.writeTrash(keep)
+	return purged, s.writeTrash(keep, damaged)
 }
 
 // TrashPurgeExpired drops trashed memories deleted more than ttlDays ago.
@@ -633,7 +696,7 @@ func (s *MemoryStore) TrashPurgeExpired(ttlDays float64, now float64) (int, erro
 		return 0, err
 	}
 	defer unlock()
-	entries, err := s.readTrash()
+	entries, damaged, err := s.readTrashChecked()
 	if err != nil {
 		return 0, err
 	}
@@ -648,7 +711,7 @@ func (s *MemoryStore) TrashPurgeExpired(ttlDays float64, now float64) (int, erro
 	if purged == 0 {
 		return 0, nil
 	}
-	return purged, s.writeTrash(keep)
+	return purged, s.writeTrash(keep, damaged)
 }
 
 // appendTrash adds one entry as a new gzip member.
@@ -677,36 +740,74 @@ func (s *MemoryStore) appendTrash(entry TrashEntry) error {
 		f.Close()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
 	return f.Close()
 }
 
-func (s *MemoryStore) writeTrash(entries []TrashEntry) error {
+// writeTrash atomically replaces the trash file with entries (temp file,
+// fsync, rename, fsync of the directory). When the file being replaced was
+// damaged, its original bytes are first preserved beside it as
+// <trash>.corrupt-<ns>, so a rewrite never erases what a better tool might
+// still recover; if they cannot be preserved, the rewrite is refused.
+func (s *MemoryStore) writeTrash(entries []TrashEntry, damaged bool) error {
 	path := s.TrashPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
+	}
+	if damaged {
+		keep := fmt.Sprintf("%s.corrupt-%d", path, time.Now().UnixNano())
+		if err := os.Link(path, keep); err != nil {
+			return fmt.Errorf("trash file %s is damaged and could not be preserved "+
+				"before rewriting it (%v); refusing to rewrite", path, err)
+		}
+		log.Printf("ai-houkai: damaged trash file preserved as %s", keep)
 	}
 	tmp := path + ".tmp"
 	f, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
+	fail := func(err error) error {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
 	gz := gzip.NewWriter(f)
 	enc := json.NewEncoder(gz)
 	for _, e := range entries {
 		if err := enc.Encode(e); err != nil {
-			gz.Close()
-			f.Close()
-			return err
+			return fail(err)
 		}
 	}
 	if err := gz.Close(); err != nil {
-		f.Close()
-		return err
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
 	}
 	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	syncDir(dir)
+	return nil
+}
+
+// syncDir fsyncs a directory so a rename into it survives a crash. Best
+// effort: not every platform/filesystem supports it.
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 }
 
 // validateTagName rejects a tag that would corrupt the comma-joined encoding.
@@ -787,4 +888,17 @@ func dictStrings(d map[string]any, key string) []string {
 		return out
 	}
 	return nil
+}
+
+// unionTags returns a's tags followed by b's that a lacks, without duplicates.
+func unionTags(a, b []string) []string {
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]bool, len(a)+len(b))
+	for _, t := range append(append([]string{}, a...), b...) {
+		if !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	return out
 }

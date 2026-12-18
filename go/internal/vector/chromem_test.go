@@ -3,6 +3,7 @@ package vector
 import (
 	"context"
 	"math"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -191,5 +192,166 @@ func TestContentScansSurviveAZeroDim(t *testing.T) {
 	if _, err := b.SearchMetadata(context.Background(),
 		map[string]string{"type": "semantic"}, 5); err != nil {
 		t.Errorf("SearchMetadata: unexpected error %v", err)
+	}
+}
+
+func item(id, text string) Item {
+	return Item{ID: id, Content: text, Embedding: []float32{1, 0, 0},
+		Metadata: map[string]string{"k": text}}
+}
+
+// Two backends on one directory model two processes: each must see the
+// other's writes instead of overwriting them from a stale in-memory copy.
+func TestBackendsShareStoreAcrossInstances(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store")
+	ctx := context.Background()
+	a, err := NewChromem(path, "c", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Add(ctx, []Item{item("x", "x"), item("z", "old")}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewChromem(path, "c", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Delete(ctx, []string{"x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Add(ctx, []Item{item("z", "new")}); err != nil {
+		t.Fatal(err)
+	}
+	// A patches metadata of z — must land on b's version, and must not
+	// resurrect x.
+	if err := a.UpdateMetadata(ctx, "z", map[string]string{"touched": "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.UpdateMetadata(ctx, "x", map[string]string{"touched": "1"}); err == nil {
+		t.Fatal("UpdateMetadata of a row deleted by another instance succeeded")
+	}
+	c, err := NewChromem(path, "c", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := c.Get(ctx, []string{"x", "z"})
+	if len(got) != 1 || got[0].ID != "z" || got[0].Content != "new" || got[0].Metadata["touched"] != "1" {
+		t.Fatalf("on disk: %+v", got)
+	}
+	if n, _ := a.Count(ctx); n != 1 {
+		t.Fatalf("a count = %d, want 1", n)
+	}
+}
+
+func TestCancelledContextWritesError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store")
+	b, err := NewChromem(path, "c", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bg := context.Background()
+	if err := b.Add(bg, []Item{item("a", "a")}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	cancel()
+	if err := b.Add(ctx, []Item{item("b", "b")}); err == nil {
+		t.Fatal("Add with cancelled ctx returned nil")
+	}
+	if err := b.UpdateMetadata(ctx, "a", map[string]string{"k": "v2"}); err == nil {
+		t.Fatal("UpdateMetadata with cancelled ctx returned nil")
+	}
+	if err := b.Delete(ctx, []string{"a"}); err == nil {
+		t.Fatal("Delete with cancelled ctx returned nil")
+	}
+	if n, _ := b.Count(bg); n != 1 {
+		t.Fatalf("count = %d, want 1", n)
+	}
+}
+
+// One truncated document file used to make the whole store unopenable.
+func TestTruncatedDocumentIsQuarantined(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store")
+	ctx := context.Background()
+	b, err := NewChromem(path, "c", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Add(ctx, []Item{item("good", "good"), item("bad", "bad")}); err != nil {
+		t.Fatal(err)
+	}
+	colDir := filepath.Join(path, hash2hex("c"))
+	badFile := filepath.Join(colDir, hash2hex("bad")+".gob")
+	raw, err := os.ReadFile(badFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badFile, raw[:len(raw)/2], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewChromem(path, "c", 3)
+	if err != nil {
+		t.Fatalf("store with one truncated document did not open: %v", err)
+	}
+	got, _ := r.Get(ctx, []string{"good", "bad"})
+	if len(got) != 1 || got[0].ID != "good" {
+		t.Fatalf("got %+v", got)
+	}
+	if _, err := os.Stat(filepath.Join(colDir, quarantineDir, hash2hex("bad")+".gob")); err != nil {
+		t.Fatalf("truncated file not quarantined: %v", err)
+	}
+}
+
+// A corrupt metadata file of our own collection is regenerated.
+func TestCorruptCollectionMetadataRegenerated(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store")
+	ctx := context.Background()
+	b, _ := NewChromem(path, "c", 3)
+	if err := b.Add(ctx, []Item{item("good", "good")}); err != nil {
+		t.Fatal(err)
+	}
+	meta := filepath.Join(path, hash2hex("c"), chromemMetadataFile)
+	if err := os.WriteFile(meta, []byte{0x01}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewChromem(path, "c", 3)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if n, _ := r.Count(ctx); n != 1 {
+		t.Fatalf("count = %d", n)
+	}
+}
+
+// Concurrent writers on separate instances must not lose each other's rows.
+func TestConcurrentInstancesNoLostWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store")
+	ctx := context.Background()
+	a, _ := NewChromem(path, "c", 3)
+	b, _ := NewChromem(path, "c", 3)
+	done := make(chan error, 2)
+	for w, be := range []*ChromemBackend{a, b} {
+		go func(w int, be *ChromemBackend) {
+			for i := 0; i < 50; i++ {
+				id := string(rune('a'+w)) + "-" + string(rune('0'+i/10)) + string(rune('0'+i%10))
+				if err := be.Add(ctx, []Item{item(id, id)}); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}(w, be)
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, _ := NewChromem(path, "c", 3)
+	if n, _ := c.Count(ctx); n != 100 {
+		t.Fatalf("count = %d, want 100", n)
+	}
+	if n, _ := a.Count(ctx); n != 100 {
+		t.Fatalf("a sees %d, want 100", n)
 	}
 }

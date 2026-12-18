@@ -12,6 +12,7 @@ import os
 import threading
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 import pytest
@@ -903,3 +904,113 @@ class TestSurfaceBoundaries:
                             {"query": "whole number", "k": k})
         assert status == 200
         assert len(body["results"]) == 2
+
+
+def _raw(base, method, path, body=None, headers=None):
+    """http.client request with full control over Host/Origin/Content-Type."""
+    u = urlsplit(base)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
+    hdrs = dict(headers or {})
+    skip_host = "Host" in hdrs
+    conn.putrequest(method, path, skip_host=skip_host, skip_accept_encoding=True)
+    for k, v in hdrs.items():
+        conn.putheader(k, v)
+    if data is not None:
+        conn.putheader("Content-Length", str(len(data)))
+    conn.endheaders(data)
+    resp = conn.getresponse()
+    out = resp.status, json.loads(resp.read() or b"{}")
+    conn.close()
+    return out
+
+
+class TestBrowserDriveByProtection:
+    """A tokenless loopback server must not be drivable by a web page: a
+    text/plain cross-origin POST needs no CORS preflight, and DNS rebinding
+    makes a hostile domain same-origin with 127.0.0.1."""
+
+    def test_cross_origin_nuke_is_refused(self, server, store):
+        store.remember("keep me")
+        status, body = _raw(server, "POST", "/nuke",
+                            b'{"confirm":"DELETE ALL"}',
+                            {"Content-Type": "text/plain",
+                             "Origin": "https://evil.example"})
+        assert status == 403 and "cross-origin" in body["error"]
+        assert store.count() == 1
+
+    def test_cross_origin_trash_purge_is_refused(self, server, store):
+        m = store.remember("trashed")
+        assert store.trash(m.id)
+        status, _ = _raw(server, "POST", "/trash/purge", b"{}",
+                         {"Origin": "http://localhost:3000"})
+        assert status == 403
+        assert len(store.trash_list()) == 1
+
+    def test_dns_rebinding_host_is_refused(self, server, store):
+        store.remember("secret")
+        status, body = _raw(server, "GET", "/memories",
+                            headers={"Host": "rebind.evil.example:8077"})
+        assert status == 403 and "DNS-rebinding" in body["error"]
+
+    @pytest.mark.parametrize("host", ["127.0.0.1:8077", "localhost:8077",
+                                      "[::1]:8077", "localhost", "10.0.0.5"])
+    def test_loopback_and_ip_hosts_are_allowed(self, server, host):
+        status, _ = _raw(server, "GET", "/health", headers={"Host": host})
+        assert status == 200
+
+    def test_named_host_allowed_when_token_configured(self, store):
+        httpd = make_server(host="127.0.0.1", port=0, store=store,
+                            auth_token="s3cret")
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            h, p = httpd.server_address
+            status, _ = _raw(f"http://{h}:{p}", "GET", "/memories",
+                             headers={"Host": "memory.internal:8077",
+                                      "Authorization": "Bearer s3cret"})
+            assert status == 200
+        finally:
+            httpd.shutdown(); httpd.server_close(); t.join(timeout=5)
+
+    def test_plain_api_client_still_works(self, server):
+        status, _ = _req(server, "POST", "/memories", {"text": "from curl"})
+        assert status == 201
+
+
+class TestBatchCarriesAllItemFields:
+    def test_trust_pinned_and_valid_time_survive_batch(self, server):
+        status, body = _req(server, "POST", "/memories/batch", {"items": [
+            {"text": "scraped page", "trust": "untrusted", "pinned": True,
+             "valid_from": 5, "valid_until": 1e12},
+        ]})
+        assert status == 201
+        got = body["memories"][0]
+        assert got["trust"] == "untrusted"
+        assert got["pinned"] is True
+        assert got["valid_from"] == 5.0
+        assert got["valid_until"] == 1e12
+
+
+class TestPackRoutesHonourTouch:
+    @pytest.mark.parametrize("path,key", [("/recall_pack", "query"),
+                                          ("/auto_context", "task")])
+    def test_touch_false_leaves_access_count(self, server, store, path, key):
+        m = store.remember("python packaging uses pyproject")
+        status, body = _req(server, "POST", path,
+                            {key: "python packaging", "touch": False})
+        assert status == 200 and body["items"]
+        assert store.get(m.id).access_count == 0
+        _req(server, "POST", path, {key: "python packaging"})
+        # auto_context fans out into several sub-queries, each a touch
+        assert store.get(m.id).access_count >= 1
+
+
+class TestDeleteTagDecodesPath:
+    @pytest.mark.parametrize("tag,enc", [("my tag", "my%20tag"),
+                                         ("café", "caf%C3%A9")])
+    def test_encoded_tag_is_deleted(self, server, store, tag, enc):
+        m = store.remember("tagged", tags=[tag, "other"])
+        status, body = _req(server, "DELETE", f"/tags/{enc}")
+        assert status == 200 and body["changed"] == 1 and body["tag"] == tag
+        assert store.get(m.id).tags == ["other"]

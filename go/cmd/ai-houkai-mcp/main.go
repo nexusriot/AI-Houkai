@@ -55,21 +55,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "warning: embed warmup failed: %v\n", err)
 	}
 
-	storeCfg := memory.DefaultStoreConfig(cfg.StorePath, cfg.Collection)
-	storeCfg.DefaultImportance = cfg.DefaultImportance.Value
-	if cfg.DefaultImportance.Auto || envBool("AI_HOUKAI_AUTO_IMPORTANCE") {
-		storeCfg.ImportanceFn = memory.ScoreImportance
-	}
-	storeCfg.Actor = "mcp"
-	switch cfg.EmbedProvider {
-	case embed.ProviderOpenAI:
-		storeCfg.EmbeddingModel = "openai:" + cfg.OpenAIModel
-	case embed.ProviderDigitalOcean:
-		storeCfg.EmbeddingModel = "digitalocean:" + cfg.DOModel
-	default:
-		storeCfg.EmbeddingModel = "ollama:" + cfg.OllamaModel
-	}
-	store := memory.NewMemoryStore(backend, embedder, storeCfg)
+	store := memory.NewMemoryStore(backend, embedder,
+		cli.StoreConfig(cfg, "mcp", envBool("AI_HOUKAI_AUTO_IMPORTANCE")))
 
 	s := mcpserver.New(store, cfg.StorePath, cfg.Collection)
 	mcpserver.SetSummarizerSpec(cfg.Summarizer)

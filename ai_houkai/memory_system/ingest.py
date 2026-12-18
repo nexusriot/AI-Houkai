@@ -24,6 +24,38 @@ _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _HEADING = re.compile(r"^#{1,6}\s+\S")
 
 
+# A "sentence" longer than this many times max_chars is not one a reader would
+# recognise (a minified blob, a base64 dump, 100k chars with no full stop) and
+# is broken at word boundaries instead of being kept whole.
+RUNAWAY_FACTOR = 4
+
+
+def _break_runaway(sent: str, max_chars: int) -> list[str]:
+    """*sent* unchanged unless it is over RUNAWAY_FACTOR × max_chars; then
+    pieces of at most max_chars, split at whitespace where possible (a single
+    word longer than max_chars is sliced)."""
+    if len(sent) <= max_chars * RUNAWAY_FACTOR:
+        return [sent]
+    pieces: list[str] = []
+    current = ""
+    for word in sent.split():
+        while len(word) > max_chars:
+            if current:
+                pieces.append(current)
+                current = ""
+            pieces.append(word[:max_chars])
+            word = word[max_chars:]
+        candidate = f"{current} {word}" if current else word
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            pieces.append(current)
+            current = word
+    if current:
+        pieces.append(current)
+    return pieces
+
+
 def _split_long(paragraph: str, max_chars: int, min_chars: int) -> list[str]:
     """Greedily pack sentences into chunks of at most max_chars.
 
@@ -34,7 +66,8 @@ def _split_long(paragraph: str, max_chars: int, min_chars: int) -> list[str]:
     already a soft target, since a single over-long sentence is kept whole, so
     growing a chunk is the lesser evil against silently losing text.
     """
-    sentences = _SENTENCE_SPLIT.split(paragraph)
+    sentences = [piece for sent in _SENTENCE_SPLIT.split(paragraph)
+                 for piece in _break_runaway(sent.strip(), max_chars)]
     chunks: list[str] = []
     current = ""
     for sent in sentences:

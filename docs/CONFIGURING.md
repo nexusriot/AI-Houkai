@@ -416,6 +416,13 @@ request must carry `Authorization: Bearer <secret>`; `/health` and `/ready`
 stay open for liveness/readiness probes. The server binds `127.0.0.1` by default — set `--host 0.0.0.0`
 (or `AI_HOUKAI_HTTP_HOST`) only behind a trusted network or reverse proxy.
 
+**Browser protection:** requests that carry an `Origin` header (i.e. come
+from a web page) are refused with 403, so a site you visit cannot drive a
+local server with a no-preflight cross-origin POST. Without a token, the
+`Host` header must also be an IP address or `localhost` (DNS-rebinding
+protection); behind a reverse proxy that forwards a named `Host`, configure a
+token. API clients (curl, SDKs, agents) are unaffected.
+
 The full endpoint list, validation rules and hardening notes are in
 [DESIGN.md §20](DESIGN.md#20-http--rest-api).
 
@@ -570,6 +577,7 @@ tick_interval = "5m"      # how often the loop wakes to check schedules
 purge_every   = "24h"     # TTL-expired purge + trash retention; "off" disables
 trash_ttl_days = 30       # drop trash entries older than N days (0 = keep all)
 log_path      = "~/.ai_houkai/maintenance.log"
+state_path    = "~/.ai_houkai/maintenance.state.json"   # template, see below
 
 [maintenance.decay]
 decay_rate       = 0.1
@@ -587,6 +595,14 @@ summarizer       = "ollama:llama3.1"   # optional; default extractive (no LLM)
 
 Supported duration units: `s` · `m` · `h` · `d` · `w`.
 Default `decay_every = "24h"`, `reflect_every = "7d"`, `tick_interval = "5m"`.
+
+> **Run history is per store.** `state_path` is a template: each store +
+> collection ticks against its own file, `<stem>.<key><suffix>` (e.g.
+> `maintenance.state.3b255b78e81f.json`, where the key hashes the resolved
+> store path and collection name). So the daemon ticking `ai_houkai` never
+> suppresses decay or purges for the per-client collections the installers
+> create (`claude_code`, `cursor`, `opencode`). `houkai maintenance status`
+> prints the file it read.
 
 > **enabled = false** turns every scheduled-maintenance surface into a clear
 > no-op: `houkai maintenance tick|run` print that maintenance is disabled,
@@ -961,6 +977,9 @@ houkai supersede old-id new-id
 houkai restore old-id
 ```
 
+Forgetting (or trashing) the *new* memory brings the old one back: a
+supersession only lasts as long as its superseder exists.
+
 ### Maintenance
 
 ```bash
@@ -1013,7 +1032,8 @@ houkai import dump.ahkai --yes
 # Other conflict policies: overwrite | rename | error
 houkai import dump.ahkai --on-conflict overwrite --yes
 
-# Re-embed text on the way in (required if the export's model differs)
+# Re-embed text on the way in (required if the export's embedder differs —
+# compared by the backend actually in use, plus the vector dimension)
 houkai import dump.ahkai --regenerate-vectors --yes
 
 # Preview without writing anything
@@ -1021,7 +1041,16 @@ houkai import dump.ahkai --dry-run
 
 # Snapshot the Chroma store directory itself
 houkai backup   # → ~/.ai_houkai/backups/<ISO timestamp>/
+
+# Re-embed every memory from its stored text (lost vector index, or a new
+# embedding model). Archives the collection first to
+# <store parent>/<collection>.rebuild.ahkai and deletes that only on success.
+houkai rebuild-vectors --yes
 ```
+
+If a rebuild fails part-way, its archive is kept and named in the error, and
+`rebuild-vectors` refuses to run again until you restore it
+(`houkai import <archive> --on-conflict overwrite --yes`) or move it aside.
 
 ### Audit journal
 
@@ -1049,7 +1078,9 @@ houkai journal tail --all          # include rotated archives
 # Pretty-print one entry by timestamp
 houkai journal show 1748284800.123
 
-# Reverse a single operation (remember/forget/edit/supersede/restore/link/unlink)
+# Reverse a single operation (remember/forget/edit/supersede/restore/link/unlink).
+# The timestamp selects the closest entry (within 1 ms); undoing a supersede is
+# refused if the memory was superseded again since.
 houkai journal undo 1748284800.123 --yes
 
 # Reverse the most recent mutation — the "undo my last change" shortcut

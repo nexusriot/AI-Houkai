@@ -67,7 +67,8 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qs, urlsplit
+import ipaddress
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from ai_houkai.memory_system import ExpandSpec, HybridWeights, MemoryStore, RememberItem
 from ai_houkai.memory_system.curation import MergeError
@@ -395,6 +396,10 @@ def _remember_many(store: MemoryStore, m, q, b):
             polarity=_body_int(it, "polarity", 0),
             expires_at=_body_float(it, "expires_at"),
             ttl_seconds=_body_float(it, "ttl_seconds"),
+            pinned=_body_bool(it, "pinned"),
+            trust=it.get("trust") or "trusted",
+            valid_from=_body_float(it, "valid_from"),
+            valid_until=_body_float(it, "valid_until"),
         ))
     started = time.time()
     try:
@@ -644,6 +649,7 @@ def _recall_pack(store: MemoryStore, m, q, b):
         compress=_body_bool(b, "compress"),
         compress_threshold=_compress_threshold(b),
         compress_min_group=_body_int(b, "compress_min_group", 2),
+        touch=_body_bool(b, "touch", True),
     )
     return 200, _pack_payload(res)
 
@@ -662,6 +668,7 @@ def _auto_context(store: MemoryStore, m, q, b):
         compress_min_group=_body_int(b, "compress_min_group", 2),
         lexical_index=b.get("lexical_index") or "pool",
         min_trust=b.get("min_trust") or None,
+        touch=_body_bool(b, "touch", True),
     )
     payload = _pack_payload(res)
     # The list the packer really searched — not a second derivation of it.
@@ -786,6 +793,48 @@ _ARCHIVE_DENIED = (
 )
 
 
+_BROWSER_DENIED = (
+    "cross-origin browser requests are refused; call the API from a "
+    "non-browser client (no Origin header)"
+)
+_HOST_DENIED = (
+    "Host header must be an IP address or localhost when no auth token is "
+    "configured (DNS-rebinding protection)"
+)
+
+
+def _origin_allowed(origin: str | None) -> bool:
+    """Browsers attach ``Origin`` to every cross-origin fetch/XHR and to every
+    non-GET request; API clients (curl, SDKs, agents) do not. A text/plain
+    "simple" POST needs no CORS preflight, so without this check any web page
+    the user visits could drive /nuke or /trash/purge on a loopback server.
+    """
+    return not origin
+
+
+def _host_allowed(host: str | None, auth_token: str | None) -> bool:
+    """Reject DNS-rebinding: a hostile domain re-resolved to 127.0.0.1 gives a
+    page same-origin access, but its ``Host`` header still carries the hostile
+    name. Tokenless servers only accept IP literals and ``localhost``; with a
+    token configured a rebinding page cannot authenticate anyway.
+    """
+    if auth_token or not host:
+        return True
+    name = host.strip()
+    if name.startswith("["):              # [::1]:8077
+        name = name[1:].split("]", 1)[0]
+    elif name.count(":") == 1:            # 127.0.0.1:8077 / localhost:8077
+        name = name.split(":", 1)[0]
+    name = name.rstrip(".").lower()
+    if name == "localhost" or name.endswith(".localhost"):
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
 def _archive_route_allowed(path: str, auth_token: str | None) -> bool:
     """Whether /export & /import may run for this caller.
 
@@ -880,7 +929,9 @@ def _merge_tags(store: MemoryStore, m, q, b):
 
 
 def _delete_tag(store: MemoryStore, m, q, b):
-    res = store.delete_tag(m.group("tag"))
+    # The route regex matches the raw (percent-encoded) path so an encoded
+    # "/" cannot change routing; decode the captured tag only after matching.
+    res = store.delete_tag(unquote(m.group("tag")))
     return 200, {"changed": res.changed, "tag": res.tag}
 
 
@@ -1085,6 +1136,14 @@ def build_handler(
             parts = urlsplit(self.path)
             path = parts.path.rstrip("/") or "/"
             query = parse_qs(parts.query)
+
+            if not _origin_allowed(self.headers.get("Origin")):
+                self._send(403, {"error": _BROWSER_DENIED})
+                return
+
+            if not _host_allowed(self.headers.get("Host"), auth_token):
+                self._send(403, {"error": _HOST_DENIED})
+                return
 
             if not self._authorized(path):
                 self._send(401, {"error": "unauthorized"})

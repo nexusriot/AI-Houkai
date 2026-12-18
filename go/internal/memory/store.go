@@ -1055,7 +1055,48 @@ func (s *MemoryStore) Forget(ctx context.Context, id string) (bool, error) {
 	}
 	s.recordCall("forget")
 	s.journalEntry("forget", id, before.ToDict(), nil, nil)
+	// Rows this memory superseded would otherwise keep superseded_by pointing
+	// at an id that no longer exists — hidden from every default read with no
+	// live head to show instead. Release them.
+	if err := s.reassignSuperseded(context.WithoutCancel(ctx), id, ""); err != nil {
+		return true, err
+	}
 	return true, nil
+}
+
+// reassignSuperseded re-points every row whose superseded_by is fromID at
+// toID, or clears the marker (making the row live again) when toID is "" or
+// is the row itself. Clearing is journaled as a "restore" (undoable once the
+// superseder exists again), re-pointing as an "edit".
+func (s *MemoryStore) reassignSuperseded(ctx context.Context, fromID, toID string) error {
+	items, err := s.backend.SearchMetadata(ctx, map[string]string{"superseded_by": fromID}, 0)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, it := range items {
+		m := MetadataToMemory(it.ID, it.Content, it.Metadata)
+		if m.ID == fromID || m.SupersededBy != fromID {
+			continue
+		}
+		before := m.ToDict()
+		op, meta := "edit", map[string]any{"superseded_by_moved_from": fromID}
+		if toID == "" || toID == m.ID {
+			m.SupersededBy, m.SupersededAt = "", 0
+			op, meta = "restore", map[string]any{"superseder_id": fromID,
+				"reason": "superseder_removed"}
+		} else {
+			m.SupersededBy = toID
+		}
+		if err := s.backend.UpdateMetadata(ctx, m.ID, MemoryToMetadata(m)); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		s.journalEntry(op, m.ID, before, m.ToDict(), meta)
+	}
+	return firstErr
 }
 
 // EditOpts selects the fields Edit changes. Nil pointers leave a field
@@ -1648,7 +1689,9 @@ func (s *MemoryStore) UpdateMemory(ctx context.Context, m Memory, textChanged bo
 		if err != nil {
 			return err
 		}
-		_ = s.backend.Delete(ctx, []string{m.ID})
+		// Backend.Add upserts on id, replacing the document (text, vector and
+		// the full metadata) in one write. No Delete first: a failed or
+		// cancelled Add after a successful Delete lost the memory outright.
 		return s.backend.Add(ctx, []vector.Item{{
 			ID:        m.ID,
 			Content:   m.Text,
@@ -1972,6 +2015,13 @@ func (s *MemoryStore) Supersede(ctx context.Context, oldID, newID string) error 
 }
 
 func (s *MemoryStore) doSupersede(ctx context.Context, oldID, newID string) error {
+	// Several writes follow; fail before the first if the caller is already
+	// gone, then finish the operation even if it goes away midway, so a
+	// supersede is never left half-applied (marker without edge/journal).
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx = context.WithoutCancel(ctx)
 	if oldID == newID {
 		return validationErrorf("cannot supersede a memory with itself")
 	}
@@ -1986,11 +2036,29 @@ func (s *MemoryStore) doSupersede(ctx context.Context, oldID, newID string) erro
 	if old.ID == newMem.ID {
 		return validationErrorf("cannot supersede a memory with itself")
 	}
-	if newMem.SupersededBy == old.ID {
-		return validationErrorf("cycle: %s is already superseded by %s", newMem.ID, old.ID)
-	}
 	if old.SupersededBy == newMem.ID {
 		return nil // idempotent
+	}
+	if old.SupersededBy != "" {
+		// Re-pointing would leave the first head's supersedes edge (and a
+		// copied pin) behind: two live heads claiming one memory.
+		return validationErrorf("%s is already superseded by %s — restore it first",
+			old.ID, old.SupersededBy)
+	}
+	// Walk the chain above newMem: reaching old means this write would close a
+	// cycle (A→B→C→A), hiding every member. Only a 2-cycle used to be caught.
+	seen := map[string]bool{}
+	for cur := newMem; cur.SupersededBy != "" && !seen[cur.ID]; {
+		if cur.SupersededBy == old.ID {
+			return validationErrorf("cycle: superseding %s by %s would close a supersede chain",
+				old.ID, newMem.ID)
+		}
+		seen[cur.ID] = true
+		next, err := s.GetByID(ctx, cur.SupersededBy)
+		if err != nil {
+			break
+		}
+		cur = next
 	}
 
 	before := old.ToDict()
@@ -2027,6 +2095,10 @@ func (s *MemoryStore) doSupersede(ctx context.Context, oldID, newID string) erro
 // removes the superseder's 'supersedes' edge. Returns false when the memory
 // does not exist or is not superseded (matching Python).
 func (s *MemoryStore) Restore(ctx context.Context, memID string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	ctx = context.WithoutCancel(ctx) // see doSupersede
 	m, err := s.GetByID(ctx, memID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -2078,7 +2150,15 @@ func (s *MemoryStore) touchMany(ctx context.Context, mems []*Memory) error {
 	for _, m := range mems {
 		m.LastAccessed = now
 		m.AccessCount++
-		if err := s.backend.UpdateMetadata(ctx, m.ID, MemoryToMetadata(*m)); err != nil && firstErr == nil {
+		// Patch only the access fields. The memory was read earlier in the
+		// caller; writing its full metadata back would revert any change
+		// another process made to the row in between (an edit, a supersede).
+		patch := MemoryToMetadata(*m)
+		patch = map[string]string{
+			"last_accessed": patch["last_accessed"],
+			"access_count":  patch["access_count"],
+		}
+		if err := s.backend.UpdateMetadata(ctx, m.ID, patch); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

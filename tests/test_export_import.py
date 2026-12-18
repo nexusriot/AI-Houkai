@@ -11,6 +11,7 @@ import pytest
 from ai_houkai.memory_system import EXPORT_FORMAT, EXPORT_VERSION, MemoryStore
 from ai_houkai.memory_system import ImportConflictError
 from ai_houkai.testing import FakeEmbedder
+import ai_houkai.memory_system.store as store_mod
 
 def _new_store(tmp_path: Path, name: str = "t") -> MemoryStore:
     return MemoryStore(path=str(tmp_path / name), collection=f"col_{name}")
@@ -565,3 +566,248 @@ def test_export_stamps_the_shared_format_constants(
         header = json.loads(f.readline())
     assert header["format"] == EXPORT_FORMAT
     assert header["version"] == EXPORT_VERSION
+
+
+# Import must notice vectors from a different embedder.
+
+def test_import_refuses_vectors_from_a_different_embedder(tmp_path):
+    src = MemoryStore(path=str(tmp_path / "a"), collection="src_a",
+                      embedding_function=FakeEmbedder(dim=32))
+    src.remember("thirty-two dims")
+    arc = tmp_path / "x.ahkai"
+    src.export(arc)
+    dst = MemoryStore(path=str(tmp_path / "b"), collection="dst_b",
+                      embedding_function=FakeEmbedder(dim=64))
+    with pytest.raises(ImportError, match="mismatch"):
+        dst.import_(arc)
+    # Re-embedding on the way in is the documented escape hatch.
+    assert dst.import_(arc, regenerate_vectors=True).imported == 1
+    assert dst.recall("thirty-two dims", k=1)
+
+
+def test_import_same_embedder_still_keeps_vectors(tmp_path):
+    src = MemoryStore(path=str(tmp_path / "a"), collection="src_a",
+                      embedding_function=FakeEmbedder(dim=32))
+    src.remember("same space")
+    arc = tmp_path / "x.ahkai"
+    src.export(arc)
+    dst = MemoryStore(path=str(tmp_path / "b"), collection="dst_b",
+                      embedding_function=FakeEmbedder(dim=32))
+    assert dst.import_(arc).imported == 1
+    assert dst.recall("same space", k=1)
+
+
+# Hostile archive rows: oversized lines, wrong-dimension vectors, malformed fields.
+
+def _archive(path, store, rows, *, with_vectors=True):
+    out = path / "src.ahkai"
+    store.export(str(out), include_vectors=with_vectors)
+    with gzip.open(out, "rt", encoding="utf-8") as f:
+        header = json.loads(f.readline())
+        exported = [json.loads(line) for line in f if line.strip()]
+    with gzip.open(out, "wt", encoding="utf-8") as f:
+        f.write(json.dumps(header) + "\n")
+        for r in rows(exported):
+            f.write((r if isinstance(r, str) else json.dumps(r)) + "\n")
+    return out
+
+
+def test_an_oversized_line_is_refused_before_parsing(store, tmp_path, monkeypatch):
+    store.remember("one row")
+    monkeypatch.setattr(store_mod, "IMPORT_MAX_LINE_CHARS", 1000)
+    arc = _archive(tmp_path, store, lambda rows: rows + [" " * 5000])
+    with pytest.raises(ImportError, match="longer than"):
+        store.import_(arc, on_conflict="skip")
+
+
+def test_a_wrong_dimension_vector_is_refused(store, tmp_path):
+    store.remember("platypuses lay eggs")
+
+    def mutate(rows):
+        rows[0]["id"] = "fresh-id-1"
+        rows[0]["meta"]["id"] = "fresh-id-1"
+        rows[0]["vector"] = [0.1] * 10
+        return rows
+    arc = _archive(tmp_path, store, mutate)
+    summary = store.import_(arc, on_conflict="skip")
+    assert summary.imported == 0
+    assert any("dimension" in why for _id, why in summary.errors), summary.errors
+    assert store.get("fresh-id-1") is None
+    assert store.recall("platypuses", k=5)  # the collection still answers
+
+
+def test_a_wrong_dimension_vector_cannot_poison_an_empty_store(store, tmp_path):
+    """Into an EMPTY collection the first vector used to fix the dimension."""
+    src = store_mod.MemoryStore(path=str(tmp_path / "src"), collection="src")
+    src.remember("platypuses lay eggs")
+
+    def mutate(rows):
+        rows[0]["vector"] = [0.1] * 10
+        return rows
+    arc = _archive(tmp_path, src, mutate)
+    summary = store.import_(arc, on_conflict="skip")
+    assert summary.imported == 0
+    store.remember("a fresh memory")
+    assert store.recall("fresh", k=1)
+
+
+@pytest.mark.parametrize("bad, why", [
+    ({"text": "   "}, "text"),
+    ({"meta_tags": "abc"}, "tags"),
+    ({"id": "../../etc/passwd"}, "slashes"),
+    ({"meta_importance": float("inf")}, "importance"),
+    ({"meta_created_at": -1e308}, "created_at"),
+])
+def test_malformed_rows_are_reported_not_stored(store, tmp_path, bad, why):
+    store.remember("template row")
+
+    def mutate(rows):
+        r = rows[0]
+        r["id"] = r["meta"]["id"] = "row-under-test"
+        for k, v in bad.items():
+            if k.startswith("meta_"):
+                r["meta"][k[5:]] = v
+            elif k == "id":
+                r["id"] = r["meta"]["id"] = v
+            else:
+                r[k] = v
+                r["meta"][k] = v
+        return rows
+    arc = _archive(tmp_path, store, mutate, with_vectors=False)
+    before = store.count()
+    summary = store.import_(arc, on_conflict="skip")
+    assert summary.imported == 0
+    assert any(why in reason for _id, reason in summary.errors), summary.errors
+    assert store.count() == before
+
+
+# Import batches its reads and writes without changing row-at-a-time outcomes.
+
+class CountingEmbedder(FakeEmbedder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.texts: list[str] = []
+
+    def __call__(self, input):  # noqa: A002 — Chroma's parameter name
+        self.texts.extend(input)
+        return super().__call__(input)
+
+
+def _export_rows(store, path, n=12, prefix="fact"):
+    for i in range(n):
+        store.remember(f"{prefix} {i} about the import path", tags=["imp"])
+    store.export(str(path), include_superseded=True)
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        header, *rows = [json.loads(line) for line in f if line.strip()]
+    return header, rows
+
+
+def _write_archive(path, header, rows):
+    with gzip.open(path, "wt", encoding="utf-8") as f:
+        for obj in (header, *rows):
+            f.write(json.dumps(obj) + "\n")
+
+
+def _count_collection_calls(store, monkeypatch, names=("get", "add", "upsert", "update")):
+    calls = {n: 0 for n in names}
+    col = store.collection
+    for name in names:
+        real = getattr(col, name)
+
+        def wrapped(*a, _real=real, _name=name, **k):
+            calls[_name] += 1
+            return _real(*a, **k)
+        monkeypatch.setattr(col, name, wrapped)
+    return calls
+
+
+def test_import_batches_reads_and_writes(tmp_path, monkeypatch):
+    src = MemoryStore(path=str(tmp_path / "a"), collection="src", embedding_function=FakeEmbedder())
+    _export_rows(src, tmp_path / "x.ahkai", n=40)
+    dst = MemoryStore(path=str(tmp_path / "b"), collection="dst", embedding_function=FakeEmbedder())
+    dst.remember("seed so the store has a vector to read its dimension from")
+    calls = _count_collection_calls(dst, monkeypatch)
+    out = dst.import_(str(tmp_path / "x.ahkai"))
+    assert out.imported == 40 and not out.errors
+    # dimension read + one existence read for the chunk; one add for all rows
+    assert calls["get"] <= 2 and calls["add"] == 1 and calls["upsert"] == 0
+    assert dst.count() == 41
+
+
+def test_import_overwrite_restore_is_two_calls_per_chunk(tmp_path, monkeypatch):
+    s = MemoryStore(path=str(tmp_path / "a"), collection="col", embedding_function=FakeEmbedder())
+    _export_rows(s, tmp_path / "x.ahkai", n=30)
+    monkeypatch.setattr(MemoryStore, "_IMPORT_BATCH", 8)  # 4 chunks
+    calls = _count_collection_calls(s, monkeypatch)
+    out = s.import_(str(tmp_path / "x.ahkai"), on_conflict="overwrite")
+    assert out.overwritten == 30 and out.imported == 0 and not out.errors
+    assert calls["upsert"] == 4 and calls["get"] <= 5 and calls["add"] == 0
+
+
+def test_import_into_an_empty_store_probes_the_embedder_once(tmp_path):
+    src = MemoryStore(path=str(tmp_path / "a"), collection="src", embedding_function=FakeEmbedder())
+    _export_rows(src, tmp_path / "x.ahkai", n=5)
+    emb = CountingEmbedder()
+    dst = MemoryStore(path=str(tmp_path / "b"), collection="dst", embedding_function=emb)
+    dst.import_(str(tmp_path / "x.ahkai"), on_conflict="overwrite")
+    dst.nuke()
+    dst.import_(str(tmp_path / "x.ahkai"), on_conflict="overwrite")
+    assert len(emb.texts) == 1  # one probe, remembered; the rows keep their vectors
+
+
+def test_import_outcomes_match_row_at_a_time_semantics(tmp_path, monkeypatch):
+    """Duplicate ids in one file, bad rows, renames with links and a chunk
+    boundary between the duplicates: the batched path must count and store
+    exactly what the per-row path did."""
+    s = MemoryStore(path=str(tmp_path / "a"), collection="col", embedding_function=FakeEmbedder())
+    header, rows = _export_rows(s, tmp_path / "x.ahkai", n=6)
+    a, b = rows[0], rows[1]
+    b["meta"]["links"] = [{"to": a["id"], "rel": "related"}]
+    dup = json.loads(json.dumps(a)); dup["text"] = dup["meta"]["text"] = "second copy wins"
+    bad = {"id": "bad-1", "meta": "not an object", "text": "x"}
+    short = json.loads(json.dumps(rows[2])); short["id"] = short["meta"]["id"] = "short-vec"
+    short["vector"] = short["vector"][:3]
+    _write_archive(tmp_path / "y.ahkai", header, [a, b, bad, short, *rows[2:], dup])
+    monkeypatch.setattr(MemoryStore, "_IMPORT_BATCH", 3)
+
+    fresh = MemoryStore(path=str(tmp_path / "f"), collection="fresh", embedding_function=FakeEmbedder())
+    out = fresh.import_(str(tmp_path / "y.ahkai"), on_conflict="overwrite")
+    assert (out.imported, out.overwritten) == (6, 1)
+    assert {e[0] for e in out.errors} == {"bad-1", "short-vec"}
+    assert fresh.get(a["id"]).text == "second copy wins"  # later row landed last
+
+    skip = MemoryStore(path=str(tmp_path / "g"), collection="skip", embedding_function=FakeEmbedder())
+    out = skip.import_(str(tmp_path / "y.ahkai"), on_conflict="skip")
+    assert (out.imported, out.skipped) == (6, 1)
+    assert skip.get(a["id"]).text == a["text"]
+
+    # rename into the store the rows came from: every id collides
+    out = s.import_(str(tmp_path / "y.ahkai"), on_conflict="rename")
+    assert out.renamed == 7 and out.imported == 0
+    renamed_b = [m for m in s.list_recent(50) if m.text == b["text"] and m.id != b["id"]]
+    assert len(renamed_b) == 1
+    target = renamed_b[0].links[0].to
+    assert target != a["id"] and s.get(target) is not None  # link remapped to a's new id
+
+    dry = MemoryStore(path=str(tmp_path / "h"), collection="dry", embedding_function=FakeEmbedder())
+    out = dry.import_(str(tmp_path / "y.ahkai"), dry_run=True)
+    assert (out.imported, out.skipped) == (7, 0) and dry.count() == 0
+
+
+def test_a_failing_batched_write_is_retried_row_by_row(tmp_path, monkeypatch):
+    src = MemoryStore(path=str(tmp_path / "a"), collection="src", embedding_function=FakeEmbedder())
+    _, rows = _export_rows(src, tmp_path / "x.ahkai", n=5)
+    poison = rows[2]["id"]
+    dst = MemoryStore(path=str(tmp_path / "b"), collection="dst", embedding_function=FakeEmbedder())
+    real_add = dst.collection.add
+
+    def add(**kw):
+        if poison in kw["ids"]:
+            raise ValueError("refused by the vector store")
+        return real_add(**kw)
+    monkeypatch.setattr(dst.collection, "add", add)
+    out = dst.import_(str(tmp_path / "x.ahkai"))
+    assert out.imported == 4 and out.errors == [(poison, "refused by the vector store")]
+    assert dst.count() == 4 and dst.get(poison) is None
+    journaled = [e.id for e in dst.journal.read() if e.op == "import"]
+    assert sorted(journaled) == sorted(r["id"] for r in rows if r["id"] != poison)

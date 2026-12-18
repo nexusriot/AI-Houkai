@@ -79,14 +79,7 @@ func NewRootCmd() *cobra.Command {
 				return fmt.Errorf("open store: %w", err)
 			}
 
-			storeCfg := memory.DefaultStoreConfig(cfg.StorePath, cfg.Collection)
-			storeCfg.DefaultImportance = cfg.DefaultImportance.Value
-			if cfg.DefaultImportance.Auto {
-				storeCfg.ImportanceFn = memory.ScoreImportance
-			}
-			storeCfg.Actor = "cli"
-			storeCfg.EmbeddingModel = embedModelName(cfg)
-			store := memory.NewMemoryStore(backend, embedder, storeCfg)
+			store := memory.NewMemoryStore(backend, embedder, StoreConfig(cfg, "cli", false))
 
 			// Inject into context.
 			ctx := context.WithValue(cmd.Context(), storeKey, store)
@@ -150,6 +143,24 @@ func NewRootCmd() *cobra.Command {
 	)
 
 	return root
+}
+
+// StoreConfig builds the MemoryStore config every binary (CLI, MCP, HTTP)
+// uses for cfg, so none of them can drift on the settings that affect stored
+// data. EmbeddingModel in particular is stamped into export headers and
+// checked on import: a front-end that left it empty wrote archives that any
+// store would accept vectors from, and skipped the mismatch check entirely.
+// autoImportance forces heuristic importance scoring on top of the config's
+// default_importance = "auto".
+func StoreConfig(cfg Config, actor string, autoImportance bool) memory.StoreConfig {
+	storeCfg := memory.DefaultStoreConfig(cfg.StorePath, cfg.Collection)
+	storeCfg.DefaultImportance = cfg.DefaultImportance.Value
+	if cfg.DefaultImportance.Auto || autoImportance {
+		storeCfg.ImportanceFn = memory.ScoreImportance
+	}
+	storeCfg.Actor = actor
+	storeCfg.EmbeddingModel = embedModelName(cfg)
+	return storeCfg
 }
 
 // embedModelName returns the embedding model name for the active provider

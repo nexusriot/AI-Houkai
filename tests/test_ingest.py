@@ -280,3 +280,22 @@ class TestSplittingNeverLosesText:
         text = "---\n\n" + "R" * 80 + "\n\n*\n"
         chunks = chunk_text(text, max_chars=500, min_chars=30)
         assert chunks == ["R" * 80]
+
+
+# A runaway sentence is split at words, an unbroken blob is sliced.
+
+def test_a_runaway_sentence_is_broken_at_words():
+    text = " ".join(["word"] * 20000)  # 100k chars, no full stop
+    chunks = chunk_text(text, max_chars=80, min_chars=0)
+    assert len(chunks) > 100
+    assert max(len(c) for c in chunks) <= 80
+
+
+def test_an_unbroken_blob_is_sliced():
+    chunks = chunk_text("x" * 1000, max_chars=80, min_chars=0)
+    assert max(len(c) for c in chunks) <= 80 and "".join(chunks) == "x" * 1000
+
+
+def test_a_normal_long_sentence_is_still_kept_whole():
+    sent = "This sentence is a little longer than the limit but not by much"
+    assert chunk_text(sent, max_chars=40, min_chars=0) == [sent]

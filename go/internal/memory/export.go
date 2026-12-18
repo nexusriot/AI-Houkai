@@ -151,17 +151,25 @@ func (s *MemoryStore) Export(ctx context.Context, path string, opts ExportOpts) 
 		},
 	}
 
-	f, err := os.Create(path)
+	// Write beside the target and rename into place only once the archive is
+	// complete and on disk: writing straight into path truncated an existing
+	// archive (often the user's only backup) the moment export started, so a
+	// failure midway — disk full, a bad row, a crash — destroyed it.
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
+		return ExportSummary{}, err
+	}
+	tmp := f.Name()
+	fail := func(err error) (ExportSummary, error) {
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return ExportSummary{}, err
 	}
 	gw := gzip.NewWriter(f)
 
 	enc := json.NewEncoder(gw)
 	if err := enc.Encode(header); err != nil {
-		_ = gw.Close()
-		_ = f.Close()
-		return ExportSummary{}, err
+		return fail(err)
 	}
 	for _, k := range kept {
 		m := mems[k]
@@ -174,18 +182,24 @@ func (s *MemoryStore) Export(ctx context.Context, path string, opts ExportOpts) 
 			row["vector"] = embs[k]
 		}
 		if err := enc.Encode(row); err != nil {
-			_ = gw.Close()
-			_ = f.Close()
-			return ExportSummary{}, err
+			return fail(err)
 		}
 	}
 	if err := gw.Close(); err != nil {
-		_ = f.Close()
-		return ExportSummary{}, err
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
 	}
 	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return ExportSummary{}, err
 	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return ExportSummary{}, err
+	}
+	syncDir(filepath.Dir(path))
 
 	st, _ := os.Stat(path)
 	size := int64(0)

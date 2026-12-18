@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -408,5 +409,29 @@ func TestImportJournalsVectorsPreserved(t *testing.T) {
 	last := entries[len(entries)-1]
 	if v, _ := last.Meta["vectors_preserved"].(bool); v {
 		t.Errorf("vectors_preserved = true, want false (row was re-embedded)")
+	}
+}
+
+// A failed export must not destroy the archive already at the target path.
+func TestExportFailureKeepsExistingArchive(t *testing.T) {
+	s, fb := newWrappedStore(t)
+	bg := context.Background()
+	s.Remember(bg, "first", RememberOpts{})
+	s.Remember(bg, "second", RememberOpts{})
+	path := filepath.Join(t.TempDir(), "backup.ahkai")
+	if _, err := s.Export(bg, path, ExportOpts{IncludeVectors: true}); err != nil {
+		t.Fatal(err)
+	}
+	good, _ := os.ReadFile(path)
+	fb.allNaN = true
+	if _, err := s.Export(bg, path, ExportOpts{IncludeVectors: true}); err == nil {
+		t.Fatal("export with an unencodable row returned nil")
+	}
+	now, _ := os.ReadFile(path)
+	if !bytes.Equal(good, now) {
+		t.Fatalf("failed export changed the existing archive (%d -> %d bytes)", len(good), len(now))
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".backup.ahkai.tmp-*")); len(left) != 0 {
+		t.Fatalf("temp files left behind: %v", left)
 	}
 }

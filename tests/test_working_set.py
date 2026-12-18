@@ -22,6 +22,7 @@ import pytest
 from ai_houkai.memory_system import DecayEngine, MemoryStore, ReflectionEngine
 from ai_houkai.memory_system.store import TRUST_LEVELS, content_hash
 from ai_houkai.testing import FakeEmbedder
+import time
 
 
 class TestContentHash:
@@ -652,3 +653,13 @@ class TestIdempotentWritesReportWhatHappened:
     def test_an_empty_query_never_matches(self, store):
         store.remember("some content")
         assert store.find_by_content_hash("   ") is None
+
+
+# Idempotent writes never match a row whose valid time has ended.
+
+def test_idempotent_write_ignores_ended_memory(store):
+    old = store.remember("office in Berlin", valid_until=time.time() - 60,
+                         valid_from=time.time() - 3600)
+    again = store.remember("office in Berlin", idempotent=True)
+    assert again.id != old.id
+    assert store.recall("office in Berlin", k=1)[0][0].id == again.id

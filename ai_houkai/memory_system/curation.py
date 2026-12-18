@@ -140,6 +140,9 @@ class CurationMixin:
         # merge, so a pin that does not travel is destroyed outright and the
         # working set silently loses a standing instruction.
         target.pinned = target.pinned or other.pinned
+        # Tags are unioned too (target's first, order kept): `other` is deleted,
+        # so a tag only it carried vanished from the whole collection.
+        target.tags = list(dict.fromkeys([*target.tags, *other.tags]))
 
         existing = {(lnk.to, lnk.rel) for lnk in target.links}
         for lnk in other.links:
@@ -169,6 +172,17 @@ class CurationMixin:
                       meta={"merged_from": other.id})
 
         self._repoint_incoming(other.id, target.id)
+        # Rows `other` superseded are now superseded by the merged row (its
+        # text contains other's). `target` itself is excluded: forget() below
+        # releases it, so a merge of A into its own superseder is live.
+        for sup in self._superseded_by_rows(other.id):
+            if sup.id == target.id:
+                continue
+            sup_before = sup.to_dict()
+            sup.superseded_by = target.id
+            self.collection.update(ids=[sup.id], metadatas=[sup.to_metadata()])
+            self._journal("edit", sup.id, before=sup_before, after=sup.to_dict(),
+                          meta={"superseded_by_merged_into": target.id})
         self.forget(other.id)
         return self.get(target.id)
 

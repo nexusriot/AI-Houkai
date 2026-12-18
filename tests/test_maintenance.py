@@ -12,8 +12,10 @@ import pytest
 from ai_houkai.maintenance.durations import format_duration, parse_duration
 import ai_houkai.maintenance.scheduler as sched_mod
 from ai_houkai.maintenance.scheduler import MaintenanceScheduler, TickResult
-from ai_houkai.maintenance.state import MaintenanceState
+from ai_houkai.maintenance.state import MaintenanceState, state_path_for
 from ai_houkai.maintenance.daemon import get_pid, remove_pid, write_pid, is_alive
+from ai_houkai.memory_system import MemoryStore
+from ai_houkai.testing import FakeEmbedder
 
 
 
@@ -670,3 +672,30 @@ class TestPurgeJob:
     def test_purge_summary_string(self):
         r = TickResult(ran_purge=True, purged=3)
         assert "purge removed 3" in r.summary()
+
+
+# Run history is per store + collection, not global.
+
+def test_maintenance_state_is_keyed_per_collection(tmp_path):
+
+    shared = str(tmp_path / "maintenance.state.json")
+    path = str(tmp_path / "chroma")
+    a = MemoryStore(path=path, collection="coll_a", embedding_function=FakeEmbedder())
+    b = MemoryStore(path=path, collection="coll_b", embedding_function=FakeEmbedder())
+    doomed = b.remember("expires soon", ttl_seconds=1)
+
+    def sched(store):
+        return MaintenanceScheduler(store=store, decay_every=None,
+                                    reflect_every=None, purge_every=3600,
+                                    state_path=state_path_for(shared, store))
+
+    now = time.time() + 10
+    assert sched(a).tick(now=now).ran_purge
+    # Store B's first tick must not be suppressed by store A's run.
+    res_b = sched(b).tick(now=now + 1)
+    assert res_b.ran_purge and res_b.purged == 1
+    assert b.get(doomed.id) is None
+    # …and B's own schedule is honoured afterwards.
+    assert not sched(b).tick(now=now + 2).ran_purge
+    assert state_path_for(shared, a) != state_path_for(shared, b)
+    assert state_path_for("", a) == ""

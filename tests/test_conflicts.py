@@ -7,7 +7,11 @@ import time
 import pytest
 
 from ai_houkai.memory_system import Conflict, ConflictError, MemoryStore
-from ai_houkai.memory_system.store import _negation_diff
+from ai_houkai.memory_system.store import _cosine_sim, _negation_diff, _norm
+import math
+import random
+import ai_houkai.memory_system.store as store_mod
+from ai_houkai.memory_system.store import _cosine_with_norms, _similar_pair_candidates
 
 
 class TestNegationDiff:
@@ -454,3 +458,177 @@ class TestRaiseRejectsBeforeWriting:
                 store.remember("third fact", type="semantic", on_conflict="warn")
         finally:
             store.client.close()
+
+
+# A deleted superseder must not hide its predecessors; restore only hands back a moved pin.
+
+@pytest.mark.parametrize("delete", ["forget", "trash"])
+def test_deleting_superseder_releases_superseded(store, delete):
+    x = store.remember("office is in Berlin")
+    y = store.remember("office is in Munich")
+    store.supersede(x.id, y.id)
+    assert x.id not in {m.id for m in store.list_recent(limit=10)}
+    getattr(store, delete)(y.id)
+    assert store.get(x.id).superseded_by == ""
+    assert x.id in {m.id for m in store.list_recent(limit=10)}
+
+
+def test_restore_keeps_superseders_own_pin(store):
+    a = store.remember("rule A", pinned=True)
+    b = store.remember("rule B", pinned=True)
+    store.supersede(a.id, b.id)
+    store.restore(a.id)
+    assert store.get(b.id).pinned is True
+
+
+def test_restore_hands_back_moved_pin(store):
+    a = store.remember("rule A", pinned=True)
+    b = store.remember("rule B")
+    store.supersede(a.id, b.id)
+    assert store.get(b.id).pinned is True
+    store.restore(a.id)
+    assert store.get(b.id).pinned is False
+    assert store.get(a.id).pinned is True
+
+
+# Supersede chains: no cycles of any length, one head at a time; find_conflicts(limit=).
+
+def test_a_three_long_supersede_cycle_is_refused(store):
+    a, b, c = (store.remember(t) for t in ("alpha one", "beta two", "gamma three"))
+    store.supersede(a.id, b.id)
+    store.supersede(b.id, c.id)
+    with pytest.raises(ValueError, match="[Cc]ycle"):
+        store.supersede(c.id, a.id)
+    assert not store.get(c.id).superseded_by  # the head stays live
+
+
+def test_resuperseding_to_another_head_is_refused(store):
+    a, b, c = (store.remember(t) for t in ("rule v1", "rule v2", "rule v3"))
+    store.supersede(a.id, b.id)
+    store.supersede(a.id, b.id)  # same pair: idempotent
+    with pytest.raises(ValueError, match="already superseded"):
+        store.supersede(a.id, c.id)
+    store.restore(a.id)
+    store.supersede(a.id, c.id)  # fine once restored
+    assert store.get(a.id).superseded_by == c.id
+
+
+def test_two_cycle_still_refused(store):
+    a, b = store.remember("x first"), store.remember("y second")
+    store.supersede(a.id, b.id)
+    with pytest.raises(ValueError):
+        store.supersede(b.id, a.id)
+
+
+def _similar(store, n=8):
+    for i in range(n):
+        store.remember(f"the deploy pipeline runs on node {i} every night",
+                       on_conflict="ignore")
+
+
+def test_find_conflicts_limit_keeps_the_strongest(store):
+    _similar(store)
+    full = store.find_conflicts(threshold=0.0)
+    assert len(full) > 3
+    top = store.find_conflicts(threshold=0.0, limit=3)
+    assert len(top) == 3
+    assert [c.similarity for c in top] == sorted((c.similarity for c in full),
+                                                  reverse=True)[:3]
+    assert store.find_conflicts(threshold=0.0) == full  # no limit: unchanged
+
+
+def test_find_conflicts_limit_validated(store):
+    _similar(store, 3)
+    with pytest.raises(ValueError):
+        store.find_conflicts(threshold=0.0, limit=0)
+
+
+# The whole-store conflict scan: a NumPy prefilter gives the same answers and spends per-pair work only on near pairs.
+
+def _rand(n, dim, seed=7):
+    rnd = random.Random(seed)
+    vecs = [[rnd.gauss(0, 1) for _ in range(dim)] for _ in range(n)]
+    for k in range(0, n - 1, 9):  # plant near-duplicates
+        vecs[k + 1] = [x + rnd.gauss(0, 0.01) for x in vecs[k]]
+    return vecs
+
+
+def test_candidates_cover_every_pair_at_or_above_the_threshold():
+    vecs = _rand(120, 16)
+    vecs[5] = [0.0] * 16  # a zero vector never qualifies (cosine 0.0)
+    for thr in (0.2, 0.5, 0.9, 0.999):
+        cands = _similar_pair_candidates(vecs, thr)
+        assert cands is not None
+        got = {(i, j) for i, js in cands.items() for j in js}
+        want = {(i, j) for i in range(len(vecs)) for j in range(i + 1, len(vecs))
+                if _cosine_sim(vecs[i], vecs[j]) >= thr}
+        assert want <= got, f"missed pairs at thr={thr}"
+        assert all(i < j for i, j in got)
+        assert all(cands[i] == sorted(cands[i]) for i in cands)  # scan order kept
+
+
+def test_exact_threshold_pair_is_not_lost_to_rounding():
+    a = [1.0, 2.0, 3.0]
+    b = [1.0, 2.0, 3.0000001]
+    thr = _cosine_sim(a, b)  # the pair sits exactly on the threshold
+    cands = _similar_pair_candidates([a, b], thr)
+    assert cands == {0: [1]}
+
+
+def test_no_fast_path_when_every_pair_qualifies_or_vectors_are_ragged():
+    assert _similar_pair_candidates([[1.0, 0.0], [0.0, 1.0]], 0.0) is None
+    assert _similar_pair_candidates([[1.0, 0.0], [0.0, 1.0, 2.0]], 0.5) is None
+    assert _similar_pair_candidates([[1.0, 0.0]], 0.5) is None
+
+
+def _summary(conflicts):
+    return [(c.a.id, c.b.id, c.similarity, c.kind, c.reason) for c in conflicts]
+
+
+def _seed(store):
+    for i in range(40):
+        store.remember(f"the deploy runbook step {i % 7} uses compose", tags=[f"t{i % 3}"])
+        store.remember(f"never deploy on friday {i % 5}")
+
+
+def test_find_conflicts_matches_the_unfiltered_scan(store, monkeypatch):
+    _seed(store)
+    fast_all = store.find_conflicts(threshold=0.3)
+    fast_top = store.find_conflicts(threshold=0.3, limit=7)
+    monkeypatch.setattr(store_mod, "_similar_pair_candidates", lambda embs, thr: None)
+    slow_all = store.find_conflicts(threshold=0.3)
+    slow_top = store.find_conflicts(threshold=0.3, limit=7)
+    assert fast_all, "the seed should produce conflicts"
+    assert _summary(fast_all) == _summary(slow_all)
+    assert _summary(fast_top) == _summary(slow_top)
+
+
+def test_per_pair_work_is_spent_only_on_near_pairs(store, monkeypatch):
+    _seed(store)
+    calls = {"n": 0}
+    real = store_mod._cosine_with_norms
+
+    def counting(a, b, na, nb):
+        calls["n"] += 1
+        return real(a, b, na, nb)
+    monkeypatch.setattr(store_mod, "_cosine_with_norms", counting)
+    store.find_conflicts(threshold=0.95)
+    n = store.collection.count()
+    assert calls["n"] < n * (n - 1) // 2 // 4, f"{calls['n']} exact cosines for {n} rows"
+
+
+def test_prefilter_scales_to_thousands_of_rows():
+    vecs = _rand(2000, 384, seed=3)
+    t = time.perf_counter()
+    cands = _similar_pair_candidates(vecs, 0.9)
+    elapsed = time.perf_counter() - t
+    assert elapsed < 10, f"prefilter took {elapsed:.1f}s for 2000×384"
+    assert sum(len(v) for v in cands.values()) >= 2000 // 9 - 1  # the planted pairs
+    assert not math.isnan(elapsed)
+
+
+def test_cached_norm_cosine_is_bit_identical():
+    vecs = _rand(60, 384, seed=11) + [[0.0] * 384]
+    for a in vecs[:20]:
+        for b in vecs:
+            assert _cosine_with_norms(a, b, _norm(a), _norm(b)) == _cosine_sim(a, b)

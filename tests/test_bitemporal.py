@@ -16,6 +16,7 @@ from __future__ import annotations
 import pytest
 
 from ai_houkai.memory_system import Memory, MemoryStore
+import time
 
 # A fixed timeline, well clear of "now", so the tests never race the clock.
 JAN = 1_700_000_000.0
@@ -262,3 +263,18 @@ class TestFastPathValidityShortfall:
             "solitary retired fact", k=1, mode="semantic",
             include_superseded=True, include_expired=True)
         assert hits == []
+
+
+# Include_pinned honours valid time (and as_of).
+
+def test_include_pinned_skips_ended_memory(store):
+    ended = store.remember("old standing rule", pinned=True,
+                           valid_from=time.time() - 3600, valid_until=time.time() - 60)
+    live = store.remember("current standing rule", pinned=True)
+    pack = store.recall_pack("standing rule", include_pinned=True)
+    ids = {p.memory.id for p in pack.items}
+    assert live.id in ids and ended.id not in ids
+    # …but as_of inside its validity window brings it back.
+    past = store.recall_pack("standing rule", include_pinned=True,
+                             as_of=time.time() - 1800)
+    assert ended.id in {p.memory.id for p in past.items}

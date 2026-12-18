@@ -242,3 +242,68 @@ def test_rebuild_works_on_a_healthy_store(store: MemoryStore) -> None:
     store.remember(text="second fact")
     assert store.rebuild_vectors().count == 2
     assert len(store.recall("fact", k=2)) == 2
+
+
+# Rebuild_vectors must never clobber the backup a failed run kept.
+
+def test_second_rebuild_after_failure_keeps_the_backup(store, monkeypatch):
+    for i in range(5):
+        store.remember(f"memory number {i}")
+    calls = {"n": 0}
+
+    orig_get_or_create = store.client.get_or_create_collection
+
+    def flaky_get_or_create(*a, **k):
+        coll = orig_get_or_create(*a, **k)
+
+        def boom(*_a, **_k):
+            calls["n"] += 1
+            raise RuntimeError("embedder down")
+        coll.add = boom
+        return coll
+
+    monkeypatch.setattr(store.client, "get_or_create_collection", flaky_get_or_create)
+    with pytest.raises(VectorIndexError, match="archive was kept"):
+        store.rebuild_vectors()
+    monkeypatch.undo()
+    assert calls["n"] == 1
+    assert store.count() == 0          # the failed rebuild left it empty
+    backup = Path(store.path).parent / f"{store.collection_name}.rebuild.ahkai"
+    assert backup.exists()
+
+    # The second run must refuse rather than export the empty collection
+    # over the only copy of the five memories.
+    # Reopen: the failed run left a collection object with the broken add.
+    store = MemoryStore(path=store.path, collection=store.collection_name,
+                        embedding_function=store._embed_fn)
+    with pytest.raises(VectorIndexError, match="already exists"):
+        store.rebuild_vectors()
+    assert backup.exists()
+    summary = store.import_(backup, on_conflict="overwrite")
+    assert summary.imported == 5
+
+
+# Chroma's unreadable-index errors surface as VectorIndexError; others pass through.
+
+@pytest.mark.parametrize("msg", [
+    "Error creating hnsw segment reader: Nothing found on disk",
+    "Error executing plan: Internal error: Error finding id",
+])
+def test_unreadable_index_raises_vector_index_error(store, monkeypatch, msg):
+    store.remember("a memory to find")
+
+    def boom(**_kw):
+        raise RuntimeError(msg)
+    monkeypatch.setattr(store.collection, "query", boom)
+    with pytest.raises(VectorIndexError):
+        store.recall("memory")
+
+
+def test_other_query_errors_pass_through(store, monkeypatch):
+    store.remember("a memory to find")
+
+    def boom(**_kw):
+        raise RuntimeError("something else entirely")
+    monkeypatch.setattr(store.collection, "query", boom)
+    with pytest.raises(RuntimeError, match="something else"):
+        store.recall("memory")

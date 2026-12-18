@@ -330,3 +330,21 @@ func TestFmtTS(t *testing.T) {
 		t.Errorf("fmtTS(ts) = %q, want 2024-03-04 05:06:07", got)
 	}
 }
+
+// MaintPaths (used by maintenance tick/run/status and the MCP server) keys
+// the state file per store + collection, like Python's state_path_for.
+func TestMaintPathsPerCollection(t *testing.T) {
+	a := Config{StorePath: "/data/store/.chroma", Collection: "a"}
+	b := Config{StorePath: "/data/store/.chroma", Collection: "b"}
+	sa, pidA, _ := a.MaintPaths()
+	sb, pidB, _ := b.MaintPaths()
+	if sa == sb {
+		t.Fatalf("collections share state file %q", sa)
+	}
+	if !strings.HasPrefix(sa, "/data/store/maintenance_state.") || !strings.HasSuffix(sa, ".json") {
+		t.Fatalf("state = %q", sa)
+	}
+	if pidA != pidB {
+		t.Fatalf("pid path should stay shared: %q %q", pidA, pidB)
+	}
+}

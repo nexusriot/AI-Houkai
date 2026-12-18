@@ -19,6 +19,7 @@ package ingest
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -51,10 +52,58 @@ func splitSentences(paragraph string) []string {
 // head) of a real paragraph — content, not a separator. maxChars is already a
 // soft target, since a single over-long sentence is kept whole, so growing a
 // chunk is the lesser evil against silently losing text.
+// runawayFactor: a "sentence" longer than this many times maxChars (a minified
+// blob, 100k chars with no full stop) is broken at word boundaries instead of
+// being kept whole.
+const runawayFactor = 4
+
+// breakRunaway returns sent unchanged unless it is over runawayFactor×maxChars;
+// then pieces of at most maxChars, split at whitespace where possible (a word
+// longer than maxChars is sliced).
+func breakRunaway(sent string, maxChars int) []string {
+	if maxChars <= 0 || len(sent) <= maxChars*runawayFactor {
+		return []string{sent}
+	}
+	var pieces []string
+	current := ""
+	for _, word := range strings.Fields(sent) {
+		for len(word) > maxChars {
+			if current != "" {
+				pieces = append(pieces, current)
+				current = ""
+			}
+			cut := maxChars // never split a UTF-8 sequence
+			for cut > 1 && !utf8.RuneStart(word[cut]) {
+				cut--
+			}
+			pieces = append(pieces, word[:cut])
+			word = word[cut:]
+		}
+		candidate := word
+		if current != "" {
+			candidate = current + " " + word
+		}
+		if len(candidate) <= maxChars {
+			current = candidate
+		} else {
+			pieces = append(pieces, current)
+			current = word
+		}
+	}
+	if current != "" {
+		pieces = append(pieces, current)
+	}
+	return pieces
+}
+
 func splitLong(paragraph string, maxChars, minChars int) []string {
 	var chunks []string
 	current := ""
+	var sentences []string
 	for _, sent := range splitSentences(paragraph) {
+		sentences = append(sentences, breakRunaway(strings.TrimSpace(sent), maxChars)...)
+	}
+	for _, sent := range sentences {
 		sent = strings.TrimSpace(sent)
 		if sent == "" {
 			continue

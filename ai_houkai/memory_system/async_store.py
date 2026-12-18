@@ -69,6 +69,10 @@ class AsyncMemoryStore:
         collection: str = "ai_houkai",
         embedding_model: str = "all-MiniLM-L6-v2",
         *,
+        # The sync store's embedder/reranker knobs. They were missing here, so an
+        # async caller could not plug in its own (or a hosted) embedder at all.
+        embedding_function: "Callable[[list[str]], list[list[float]]] | None" = None,
+        reranker: Reranker | None = None,
         conflict_policy: Literal["ignore", "warn", "supersede", "raise"] = "ignore",
         conflict_threshold: float = 0.80,
         contradiction_fn: ConflictFn | None = None,
@@ -79,11 +83,14 @@ class AsyncMemoryStore:
         journal_path: str | None = None,
         journal_rotate_mb: int = 64,
         journal_keep_days: int = 90,
+        touch_flush_interval: float = 0.0,
     ) -> None:
         self.sync = MemoryStore(
             path=path,
             collection=collection,
             embedding_model=embedding_model,
+            embedding_function=embedding_function,
+            reranker=reranker,
             conflict_policy=conflict_policy,
             conflict_threshold=conflict_threshold,
             contradiction_fn=contradiction_fn,
@@ -94,6 +101,7 @@ class AsyncMemoryStore:
             journal_path=journal_path,
             journal_rotate_mb=journal_rotate_mb,
             journal_keep_days=journal_keep_days,
+            touch_flush_interval=touch_flush_interval,
         )
         # Single thread: ChromaDB (SQLite) is not thread-safe under writes.
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="houkai")
@@ -101,6 +109,7 @@ class AsyncMemoryStore:
     async def aclose(self) -> None:
         """Flush pending work and release resources."""
         loop = asyncio.get_running_loop()
+        await loop.run_in_executor(self._executor, self.sync.flush_touches)
         await loop.run_in_executor(self._executor, self.sync.client.close)
         self._executor.shutdown(wait=True)
 
@@ -111,6 +120,7 @@ class AsyncMemoryStore:
         otherwise run against a closed ChromaDB connection. (aclose() gets
         the same ordering for free — its close runs FIFO in the executor.)"""
         self._executor.shutdown(wait=True)
+        self.sync.flush_touches()  # deferred access bumps are not lost on close
         self.sync.client.close()
 
     async def __aenter__(self) -> "AsyncMemoryStore":
@@ -428,6 +438,12 @@ class AsyncMemoryStore:
     async def count(self) -> int:
         return await self.run(self.sync.count)
 
+    async def touch(self, memories: Iterable[Memory]) -> None:
+        return await self.run(self.sync.touch, list(memories))
+
+    async def flush_touches(self) -> int:
+        return await self.run(self.sync.flush_touches)
+
     async def probe_embedding(
         self, text: str = "ai-houkai health probe"
     ) -> dict[str, Any]:
@@ -471,11 +487,13 @@ class AsyncMemoryStore:
         memory_id: str | None = None,
         *,
         threshold: float | None = None,
+        limit: int | None = None,
     ) -> list[Conflict]:
         return await self.run(
             self.sync.find_conflicts,
             memory_id,
             threshold=threshold,
+            limit=limit,
         )
 
     async def supersede(self, old_id: str, new_id: str) -> None:

@@ -348,7 +348,11 @@ func (j *Journal) Read(opts ReadOpts) ([]JournalEntry, error) {
 	return out, nil
 }
 
-// FindByTS returns the entry whose timestamp matches ts within tol (seconds).
+// FindByTS returns the entry whose timestamp is closest to ts within tol
+// (seconds): an exact match wins, otherwise the nearest entry, the earliest on
+// a tie. Batch operations (RememberMany, supersede, merge) write several
+// entries microseconds apart, so "first entry inside the window" picked a
+// sibling and an undo-by-ts reversed the wrong operation.
 func (j *Journal) FindByTS(ts, tol float64) (*JournalEntry, error) {
 	if tol <= 0 {
 		tol = 1e-3
@@ -359,10 +363,18 @@ func (j *Journal) FindByTS(ts, tol float64) (*JournalEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, e := range entries {
-		if math.Abs(e.TS-ts) <= tol {
-			return &e, nil
+	best, bestD := -1, math.Inf(1)
+	for i, e := range entries {
+		d := math.Abs(e.TS - ts)
+		if d <= tol && d < bestD {
+			best, bestD = i, d
+			if d == 0 {
+				break
+			}
 		}
 	}
-	return nil, nil
+	if best < 0 {
+		return nil, nil
+	}
+	return &entries[best], nil
 }

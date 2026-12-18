@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/BurntSushi/toml"
+	"github.com/nexusriot/ai-houkai/internal/maintenance"
 )
 
 // ImportanceDefault is a default_importance config value: either a float or
@@ -79,7 +80,7 @@ type MaintenanceConfig struct {
 	TrashTTLDays float64 `toml:"trash_ttl_days"`
 }
 
-// MaintPaths returns the resolved state/pid/log paths, defaulting to files
+// MaintPaths returns the resolved (per-store) state, pid and log paths, defaulting to files
 // alongside the store directory.
 func (c Config) MaintPaths() (statePath, pidPath, logPath string) {
 	dir := filepath.Dir(c.StorePath)
@@ -87,6 +88,10 @@ func (c Config) MaintPaths() (statePath, pidPath, logPath string) {
 	if statePath == "" {
 		statePath = filepath.Join(dir, "maintenance_state.json")
 	}
+	// Run history is per store + collection (same derivation as Python's
+	// state_path_for), so tickers of different collections never suppress
+	// each other and Python/Go tickers of one store share a file.
+	statePath = maintenance.StatePathFor(statePath, c.StorePath, c.Collection)
 	pidPath = c.Maintenance.PidPath
 	if pidPath == "" {
 		pidPath = filepath.Join(dir, "maintenance.pid")

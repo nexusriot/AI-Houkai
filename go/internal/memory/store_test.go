@@ -676,3 +676,103 @@ func TestEditJournaledAndUndoable(t *testing.T) {
 		t.Errorf("undo importance = %v, want the original 0.5", got.Importance)
 	}
 }
+
+func strp(s string) *string { return &s }
+
+// openOn opens a store on dir as a separate "process" would: its own backend
+// (and so its own in-memory chromem copy) over the shared directory.
+func openOn(t *testing.T, dir string) *MemoryStore {
+	t.Helper()
+	b, err := vector.NewChromem(filepath.Join(dir, "s"), "test", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewMemoryStore(b, &stubEmbedder{dim: 16}, DefaultStoreConfig(dir, "test"))
+}
+
+// Several processes share one store (an MCP server per session, the HTTP
+// server, the maintenance daemon). A process writing from its stale in-memory
+// copy used to resurrect forgotten rows and revert edits made elsewhere.
+func TestMultiProcessNoStaleOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	bg := context.Background()
+	seed := openOn(t, dir)
+	x, _, _, err := seed.Remember(bg, "x fact to forget", RememberOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, _, _, _ := seed.Remember(bg, "z original text", RememberOpts{})
+
+	daemon := openOn(t, dir) // long-lived: loaded before the writes below
+	mcp := openOn(t, dir)
+	if ok, err := mcp.Forget(bg, x.ID); !ok || err != nil {
+		t.Fatalf("forget: %v %v", ok, err)
+	}
+	if _, err := mcp.Edit(bg, z.ID, EditOpts{Text: strp("z corrected text")}); err != nil {
+		t.Fatal(err)
+	}
+	// The daemon recalls (touching access counts) and writes something new.
+	if _, err := daemon.Recall(bg, "fact text", 10, RecallOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := daemon.Remember(bg, "daemon note", RememberOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	// The daemon itself must see the other process's changes...
+	if _, err := daemon.GetByID(bg, x.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("daemon still sees forgotten x: err=%v", err)
+	}
+	// ...and a fresh open must see them on disk.
+	fresh := openOn(t, dir)
+	if _, err := fresh.GetByID(bg, x.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("forgotten memory resurrected: err=%v", err)
+	}
+	got, err := fresh.GetByID(bg, z.ID)
+	if err != nil || got.Text != "z corrected text" {
+		t.Fatalf("edit reverted: text=%q err=%v", got.Text, err)
+	}
+	if n, _ := fresh.Count(bg); n != 2 {
+		t.Fatalf("count = %d, want 2 (z + daemon note)", n)
+	}
+	// And the first process sees the daemon's write.
+	if n, _ := mcp.Count(bg); n != 2 {
+		t.Fatalf("mcp count = %d, want 2", n)
+	}
+}
+
+// chromem-go's AddDocuments returns nil WITHOUT writing on a cancelled
+// context, so writes used to report success while persisting nothing — and
+// Edit's Delete-then-Add deleted the memory outright.
+func TestCancelledContextWritesFailLoudly(t *testing.T) {
+	s := newTestStore(t)
+	bg := context.Background()
+	a, _, _, _ := s.Remember(bg, "alpha fact one", RememberOpts{})
+	b, _, _, _ := s.Remember(bg, "beta fact two totally different", RememberOpts{})
+	ctx, cancel := context.WithCancel(bg)
+	cancel()
+
+	if err := s.Supersede(ctx, a.ID, b.ID); err == nil {
+		t.Fatal("Supersede with cancelled ctx returned nil")
+	}
+	if got, _ := s.GetByID(bg, a.ID); got.SupersededBy != "" {
+		t.Fatalf("supersede half-applied: %q", got.SupersededBy)
+	}
+	if m, _, _, err := s.Remember(ctx, "gamma", RememberOpts{}); err == nil {
+		if _, gerr := s.GetByID(bg, m.ID); gerr != nil {
+			t.Fatalf("Remember reported success but stored nothing (id %s)", m.ID)
+		}
+	}
+	if _, err := s.Edit(ctx, b.ID, EditOpts{Text: strp("beta edited")}); err == nil {
+		t.Fatal("Edit with cancelled ctx returned nil")
+	}
+	got, err := s.GetByID(bg, b.ID)
+	if err != nil {
+		t.Fatalf("Edit with cancelled ctx lost the memory: %v", err)
+	}
+	if got.Text != "beta fact two totally different" {
+		t.Fatalf("text = %q", got.Text)
+	}
+	if n, _ := s.Count(bg); n != 2 {
+		t.Fatalf("count = %d, want 2", n)
+	}
+}

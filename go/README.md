@@ -429,7 +429,8 @@ houkai import dump.ahkai --yes
 # other conflict policies: overwrite | rename | error
 houkai import dump.ahkai --on-conflict overwrite --yes
 
-# re-embed text on import (required if the export's embedding model differs)
+# re-embed text on import (required if the export's embedding model differs;
+# the label is provider:model, e.g. ollama:nomic-embed-text)
 houkai import dump.ahkai --regenerate-vectors --yes
 
 # preview without writing anything
@@ -466,6 +467,8 @@ houkai journal show 1748284800.123456
 
 # reverse a single operation
 #   undoable ops: remember | forget | supersede | restore | link | unlink
+#   the timestamp selects the closest entry; undoing a supersede is refused
+#   if the memory was superseded again since
 houkai journal undo 1748284800.123456 --yes
 ```
 
@@ -525,6 +528,15 @@ liveness probes. The server binds `127.0.0.1` by default — set `--host 0.0.0.0
 Request bodies are capped at 4 MiB, and any handler error is rendered as a JSON
 `{"error": …}` envelope so a single bad request never takes the server down.
 
+**Browser protection:** requests that carry an `Origin` header (i.e. come from
+a web page) are refused with 403, so a site you visit cannot drive a local
+server with a no-preflight cross-origin POST. Without a token, the `Host`
+header must also be an IP address or `localhost` (DNS-rebinding protection);
+behind a reverse proxy that forwards a named `Host`, configure a token. API
+clients (curl, SDKs, agents) are unaffected. A client that stalls mid-request
+cannot block others: bodies are read before the store lock, and the server
+enforces read/write/idle timeouts.
+
 ### Multiple stores / projects
 
 ```bash
@@ -535,6 +547,14 @@ houkai --store /srv/team-memory --collection backend list
 AI_HOUKAI_PATH="$PWD/.ai_houkai" AI_HOUKAI_COLLECTION=this-project \
     houkai remember "TODO: drop legacy v1 endpoint"
 ```
+
+Several processes can share one store — an MCP server per agent session,
+`ai-houkai-serve` and the maintenance daemon at once. Access is serialised
+through `<store>/.houkai-store.lock`, and a process reloads the store when
+another has written, so none of them can resurrect a memory another forgot or
+revert its edits. Maintenance run history is kept per store + collection
+(`maintenance_state.<key>.json` beside the store by default), so ticking one
+collection never postpones another's decay or purge.
 
 A handy shell function for per-project memory:
 

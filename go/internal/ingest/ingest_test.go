@@ -127,3 +127,27 @@ func TestChunkTextStillDropsNoiseBlocks(t *testing.T) {
 		t.Errorf("noise blocks should still be dropped; got %q", chunks)
 	}
 }
+
+// A 100k-char "sentence" was kept as one chunk whatever maxChars said.
+func TestRunawaySentenceIsBrokenAtWords(t *testing.T) {
+	text := strings.TrimSpace(strings.Repeat("word ", 20000))
+	chunks := ChunkText(text, 80, 0)
+	if len(chunks) < 100 {
+		t.Fatalf("got %d chunks", len(chunks))
+	}
+	for _, c := range chunks {
+		if len(c) > 80 {
+			t.Fatalf("chunk of %d chars", len(c))
+		}
+	}
+	if got := ChunkText(strings.Repeat("é", 500), 81, 0); strings.Join(got, "") != strings.Repeat("é", 500) {
+		t.Fatal("slicing a long word lost or broke runes")
+	}
+}
+
+func TestNormalLongSentenceKeptWhole(t *testing.T) {
+	sent := "This sentence is a little longer than the limit but not by much"
+	if got := ChunkText(sent, 40, 0); len(got) != 1 || got[0] != sent {
+		t.Fatalf("got %q", got)
+	}
+}

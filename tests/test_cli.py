@@ -18,6 +18,7 @@ from ai_houkai.cli import config as cfg_mod
 from ai_houkai.cli.config import MaintenanceConfig
 from ai_houkai.cli.main import app
 from ai_houkai.memory_system import MemoryStore
+from ai_houkai.maintenance.scheduler import TickResult
 
 runner = CliRunner()
 
@@ -914,3 +915,20 @@ class TestCountsThatSliceLocally:
         res = _invoke(["eval", str(gold), "-k", "-1"], path)
         assert res.exit_code != 0
         assert "must be >= 0" in res.output
+
+
+# `maintenance tick` fails loudly when the purge job fails.
+
+def test_cli_tick_exits_nonzero_on_purge_error(tmp_path, monkeypatch):
+
+    class FakeSched:
+        def tick(self):
+            return TickResult(ran_purge=True, purge_error="disk full")
+
+    class Cfg:
+        enabled = True
+    monkeypatch.setattr(maint_mod, "load_maintenance", lambda: Cfg())
+    monkeypatch.setattr(maint_mod, "_make_scheduler", lambda s, m: FakeSched())
+    res = CliRunner().invoke(app, ["--store", str(tmp_path / "c"), "maintenance", "tick"])
+    assert res.exit_code == 1
+    assert "disk full" in res.output

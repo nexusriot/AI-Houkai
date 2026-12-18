@@ -432,6 +432,17 @@ func (s *MemoryStore) Undo(ctx context.Context, e JournalEntry) (bool, error) {
 		return true, nil
 
 	case "supersede":
+		// Only reverse THIS supersede: if the memory has since been restored
+		// and superseded by something else, Restore would undo that newer,
+		// unrelated supersede instead.
+		newID, _ := e.Meta["new_id"].(string)
+		if newID == "" && e.After != nil {
+			newID, _ = e.After["superseded_by"].(string)
+		}
+		cur, err := s.GetByID(ctx, e.ID)
+		if err != nil || newID == "" || cur.SupersededBy != newID {
+			return false, nil
+		}
 		ok, err := s.Restore(ctx, e.ID)
 		if err != nil || !ok {
 			return false, err

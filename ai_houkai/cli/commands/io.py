@@ -20,6 +20,7 @@ from ai_houkai.memory_system.store import (
     EXPORT_FORMAT,
     EXPORT_VERSION,
     ImportConflictError,
+    VectorIndexError,
 )
 
 
@@ -43,7 +44,11 @@ def rebuild_vectors_cmd(
             f"The collection is replaced (its memories are archived first)",
             abort=True,
         )
-    summary = store.rebuild_vectors()
+    try:
+        summary = store.rebuild_vectors()
+    except VectorIndexError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
     typer.echo(
         f"Rebuilt the vector index of {store.collection_name!r}: "
         f"{summary.count} memories re-embedded in {summary.elapsed:.2f}s"

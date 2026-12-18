@@ -114,7 +114,17 @@ for explicit recovery. Changing the store path changes its history scope.
 `store.Undo(entry)` reverses one entry where the semantics are well-defined
 — `remember` ↔ `forget`, `supersede` ↔ `restore`, `link` ↔ `unlink`.
 `reflect` / `decay` / `import` / `export` / `undo` themselves are not
-undoable; the function returns `(false, nil)` for those.
+undoable; the function returns `(false, nil)` for those. Undoing a
+`supersede` is refused when the memory has since been superseded by a
+different row. `Journal.FindByTS` (behind undo/show by timestamp) returns the
+entry **closest** to the requested time within the tolerance — an exact match
+wins, the earliest on a tie — because batch operations write several entries
+microseconds apart.
+
+A supersession lives only as long as its superseder: `Forget` of the
+superseding memory clears `superseded_by` on the rows it superseded (journaled
+as `restore`), and `Merge` re-points them at the merge target, leaving the
+target live if the absorbed memory had superseded it. Same rules as Python.
 
 ### `internal/memory` — portable .ahkai export/import
 
@@ -131,13 +141,18 @@ line 2..N  : {"id":…,"text":…,"meta":{full ToDict()},"vector":[…]?}
 
 `Export(ctx, path, opts)` streams everything via `encoding/json.Encoder`
 straight into a `gzip.Writer`, with type / tag / since / superseded
-filters applied client-side. `Import(ctx, path, opts)` reads back the
+filters applied client-side. It writes to a temp file beside the target,
+fsyncs, then renames, so a failed export never destroys an existing archive
+at that path. `Import(ctx, path, opts)` reads back the
 header, validates `format` and `version ≤ 1`, then decodes rows one at a
 time. Four `OnConflict` policies — `skip` (default), `overwrite`,
 `rename` (assigns a fresh UUID), `error` (collects collisions and raises
 `ImportConflictError`). On embedding-model mismatch, the importer
 refuses unless `RegenerateVectors=true`, in which case `addImported`
-re-embeds text on the way in.
+re-embeds text on the way in. The model label is `provider:model` (e.g.
+`ollama:nomic-embed-text`), stamped by `cli.StoreConfig`, which all three
+binaries use to build their store config. A row whose vector length differs
+from the embedder's dimension is rejected per row.
 
 `PeekExportHeader(path)` is used by `houkai info` to inspect a file
 without instantiating a store.
@@ -162,12 +177,42 @@ without instantiating a store.
 configured with a no-op embedding function — the caller is expected to supply
 pre-computed vectors. Two quirks worth knowing:
 
-- **`UpdateMetadata` is delete-then-add** because chromem-go has no in-place
-  mutation API. Cheap because there's no rebuild step.
+- **`UpdateMetadata` is read-patch-upsert**: chromem-go has no in-place
+  mutation API, but `AddDocuments` replaces an existing id, so there is no
+  Delete first (a Delete+Add pair lost the document on a crash or failed Add,
+  and this path runs on every recall touch).
 - **`All()` queries with a zero vector** of the configured dimension to pull
   every document. Works because chromem-go's cosine query degenerates to "all
   docs" when the query is the origin. If `dim` is set wrong the call returns
   garbage scores but correct documents — and we throw the scores away.
+
+**Several processes, one store.** chromem-go loads a store into memory once
+and writes each document from that in-memory copy, while real deployments run
+several processes on one store (an MCP server per agent session,
+`ai-houkai-serve`, the maintenance daemon). Without coordination a recall in
+one process rewrote stale rows over another's forgets and edits. So every
+backend operation runs under an in-process mutex plus an exclusive flock on
+`<store>/.houkai-store.lock`, and every write stamps a fresh token into
+`<store>/.houkai-store.gen`; an operation that finds a token other than the
+one it last loaded or wrote reloads the store from disk first. Atomicity is
+per backend call (like Chroma's per-call transactions); a Store-level
+read-then-write sequence can still interleave with another process between
+its calls. On non-Unix platforms only the in-process mutex applies.
+
+**Crash safety.**
+- A write method returns `ctx.Err()` before changing anything; once started,
+  the chromem call runs on a detached context, because chromem silently skips
+  documents on a cancelled context — a client that hung up mid-request used
+  to leave a journaled write that never happened.
+- chromem-go refuses to open a store when any one `.gob` file fails to decode
+  (a document truncated by a crash is enough). On open failure the
+  undecodable files are moved to a `quarantine/` folder inside their
+  collection directory, with a logged warning, and the open is retried; a
+  damaged collection metadata file for our own collection is regenerated.
+- The trash file is read one gzip member at a time, so a truncated member
+  loses only itself; before such a file is rewritten its original bytes are
+  preserved as `trash.jsonl.gz.corrupt-<ns>` (the rewrite is refused if that
+  fails). Trash appends and rewrites fsync before close/rename.
 
 Swapping backends (sqlite-vec, qdrant, etc.) means implementing the 8 methods
 and changing one constructor call in `cmd/*/main.go`.
@@ -274,7 +319,12 @@ persists `State` (last-run timestamps + totals, incl. `LastPurgeAt` /
 recorded run — mirroring Python's `MaintenanceScheduler`), and the
 whole load→run→save cycle holds an exclusive **flock on `<state>.lock`** so a
 daemon loop, a cron `houkai maintenance tick`, and the MCP `maintenance_tick`
-tool can all target the same state file without double-running jobs. The CLI
+tool can all target the same state file without double-running jobs. The
+configured state path is a template: `maintenance.StatePathFor` derives the
+per-store file `<stem>.<key><ext>` (key: first 12 hex of
+`sha256(realpath(store) + "\n" + collection)`, identical to Python's
+`state_path_for`), so tickers of different collections never suppress each
+other's schedules and the lock file follows the state file. The CLI
 drives it via `houkai maintenance` (`tick`/`run`/`start`/`stop`/`status`) and
 `ai-houkai-mcp` wires the same config through `mcpserver.SetMaintenance`.
 
@@ -337,9 +387,22 @@ registers routes on a `http.ServeMux` using Go 1.22+ method+path patterns
 `func(*http.Request) (status int, payload any, error)`; the `wrap` adapter
 renders an `*httpError` with its status and any other error as a `500`, so a
 single bad request never takes the server down. A middleware layer adds optional
-bearer-token auth (every route except `/health`), `panic`→`500` recovery, and a
+bearer-token auth (every route except `/health`, compared with
+`crypto/subtle.ConstantTimeCompare`), `panic`→`500` recovery, and a
 buffering `captureWriter` that re-renders ServeMux's plain-text `404`/`405`
-pages as the same `{"error": …}` JSON envelope. Bodies are capped at 4 MiB.
+pages as the same `{"error": …}` JSON envelope. Bodies are capped at 4 MiB
+and read in full **before** the store mutex is taken, so a client that stalls
+mid-body cannot block every other request; the `http.Server` sets
+`ReadHeaderTimeout` 10 s, `ReadTimeout` 60 s, `WriteTimeout` 10 min (it
+covers handler time, and large imports/exports run long) and `IdleTimeout`
+120 s.
+
+Browser drive-by protection runs before auth, mirroring Python: any request
+carrying an `Origin` header is refused with `403` (browsers add it to
+cross-origin fetches and non-GET requests; API clients do not), and a
+tokenless server refuses a `Host` that is not an IP literal, `localhost` or
+`*.localhost` (`403`, DNS-rebinding protection). With a token configured any
+`Host` is accepted.
 `since`/`until` query and body values flow through `internal/timeparse`.
 
 Exposed two ways, symmetric with the MCP server: `houkai serve` (reuses the
@@ -415,8 +478,9 @@ table. There is a `[maintenance]` section (`interval_secs`, `reflect`,
 sub-table (`decay_rate`, `min_score`, `protect_types`, `frequency_weight`) that
 `houkai prune`, `stats --health`, and the `maintenance` command group read.
 
-The same resolver is used by both `houkai` and `ai-houkai-mcp` so the two
-binaries see identical settings.
+The same resolver is used by `houkai`, `ai-houkai-mcp` and `ai-houkai-serve`,
+and all three build their store config through `cli.StoreConfig`, so they see
+identical settings and stamp the same embedding-model label into archives.
 
 ## Packaging
 
@@ -464,7 +528,7 @@ install or Homebrew tap distribution:
 
 ## Testing strategy
 
-62 test files / 641 test functions across 15 packages, all offline
+63 test files / 672 test functions across 15 packages, all offline
 (`go test ./...` needs no network and no Ollama). The highlights below are a
 guide to where each concern is covered, not an inventory — `ls
 internal/*/*_test.go` is the inventory:

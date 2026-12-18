@@ -29,6 +29,7 @@ from ai_houkai.embed import (
 from ai_houkai.memory_system import MemoryStore
 from ai_houkai.memory_system.store import _get_embed_fn
 from ai_houkai.testing import FakeEmbedder, make_store
+import ai_houkai.memory_system.store as store_mod
 
 
 class _StubHandler(BaseHTTPRequestHandler):
@@ -314,3 +315,83 @@ class TestPytestFixtures:
 
     def test_fake_embedder_fixture(self, fake_embedder):
         assert len(fake_embedder(["x"])[0]) == 32
+
+
+# The query-embedding cache: one embed per query text, as Chroma would, bounded and per embedder.
+
+class CountingEmbedder(FakeEmbedder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.texts: list[str] = []
+
+    def __call__(self, input):  # noqa: A002 — Chroma's parameter name
+        self.texts.extend(input)
+        return super().__call__(input)
+
+
+def test_one_query_embedding_for_many_collections(tmp_path):
+    emb = CountingEmbedder()
+    stores = [MemoryStore(path=str(tmp_path), collection=f"col{i}", embedding_function=emb)
+              for i in range(4)]
+    for i, s in enumerate(stores):
+        s.remember(f"runbook {i} for deploys")
+    emb.texts.clear()
+    for s in stores:
+        s.recall("how do we deploy", k=2)
+    assert emb.texts.count("how do we deploy") == 1, emb.texts
+
+
+def test_hybrid_corpus_recall_embeds_the_query_once(tmp_path):
+    emb = CountingEmbedder()
+    s = MemoryStore(path=str(tmp_path), collection="hyb", embedding_function=emb)
+    for i in range(30):
+        s.remember(f"note {i}: zebra-{i} sightings in the north")
+    emb.texts.clear()
+    s.recall("zebra-7 sightings", k=3, mode="hybrid", lexical_index="corpus")
+    assert emb.texts.count("zebra-7 sightings") == 1, emb.texts
+
+
+class AsymmetricEmbedder(FakeEmbedder):
+    """Queries embed differently from documents (instruction-tuned models)."""
+
+    def embed_query(self, input):  # noqa: A002
+        return [self._vector("query: " + t) for t in input]
+
+    def get_config(self):
+        return {}
+
+    def is_legacy(self):
+        return False
+
+    @staticmethod
+    def build_from_config(config):
+        return AsymmetricEmbedder()
+
+
+def test_cache_embeds_queries_like_chroma_does(tmp_path, monkeypatch):
+    emb = AsymmetricEmbedder()
+    s = MemoryStore(path=str(tmp_path), collection="asym", embedding_function=emb)
+    s.remember("deploy runbook")
+    seen = {}
+    real = s.collection.query
+
+    def spy(**kw):
+        seen.update(kw)
+        return real(**kw)
+    monkeypatch.setattr(s.collection, "query", spy)
+    s.recall("deploy", k=1)
+    assert "query_texts" not in seen
+    assert seen["query_embeddings"] == [emb.embed_query(["deploy"])[0]]
+
+
+def test_cache_is_bounded_and_per_embedder(tmp_path, monkeypatch):
+    monkeypatch.setattr(store_mod, "_QUERY_EMB_MAX", 3)
+    store_mod._query_emb_cache.clear()
+    a, b = CountingEmbedder(), CountingEmbedder()
+    for i in range(5):
+        store_mod._cached_query_embedding(a, a, f"q{i}")
+    assert len(store_mod._query_emb_cache) == 3
+    store_mod._cached_query_embedding(a, a, "q4")
+    assert a.texts.count("q4") == 1  # served from the cache
+    store_mod._cached_query_embedding(b, b, "q4")
+    assert b.texts == ["q4"]  # another embedder never gets a's vector

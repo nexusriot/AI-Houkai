@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
@@ -462,7 +465,7 @@ func agedTrash(t *testing.T, store *MemoryStore, text string, daysAgo float64) M
 			entries[i].DeletedAt = nowFloat() - daysAgo*86400
 		}
 	}
-	if err := store.writeTrash(entries); err != nil {
+	if err := store.writeTrash(entries, false); err != nil {
 		t.Fatal(err)
 	}
 	return m
@@ -1052,5 +1055,158 @@ func TestConcurrentTrashMutationsLoseNothing(t *testing.T) {
 	if len(entriesA) != n || len(entriesB) != n {
 		t.Fatalf("lost trash entries under concurrency: colA=%d colB=%d, want %d each",
 			len(entriesA), len(entriesB), n)
+	}
+}
+
+// failingAddBackend fails every Add (and All, when allNaN is set, returns a
+// NaN vector so an export fails midway).
+type failingAddBackend struct {
+	vector.Backend
+	failAdd bool
+	allNaN  bool
+}
+
+func (f *failingAddBackend) Add(ctx context.Context, items []vector.Item) error {
+	if f.failAdd {
+		return errors.New("injected add failure")
+	}
+	return f.Backend.Add(ctx, items)
+}
+
+func (f *failingAddBackend) All(ctx context.Context) ([]vector.Item, error) {
+	items, err := f.Backend.All(ctx)
+	if f.allNaN && len(items) > 0 {
+		items[len(items)-1].Embedding = []float32{float32(math.NaN())}
+	}
+	return items, err
+}
+
+func newWrappedStore(t *testing.T) (*MemoryStore, *failingAddBackend) {
+	t.Helper()
+	dir := t.TempDir()
+	b, err := vector.NewChromem(filepath.Join(dir, "s"), "test", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb := &failingAddBackend{Backend: b}
+	return NewMemoryStore(fb, &stubEmbedder{dim: 16}, DefaultStoreConfig(dir, "test")), fb
+}
+
+// A failed Add during a text edit (or merge / trash-restore / undo-of-edit,
+// which share UpdateMemory) must leave the original memory in place.
+func TestFailedAddDuringEditKeepsMemory(t *testing.T) {
+	s, fb := newWrappedStore(t)
+	bg := context.Background()
+	m, _, _, _ := s.Remember(bg, "keep me around", RememberOpts{})
+	other, _, _, _ := s.Remember(bg, "the other half", RememberOpts{})
+	fb.failAdd = true
+	if _, err := s.Edit(bg, m.ID, EditOpts{Text: strp("new text")}); err == nil {
+		t.Fatal("Edit with failing Add returned nil")
+	}
+	if got, err := s.GetByID(bg, m.ID); err != nil || got.Text != "keep me around" {
+		t.Fatalf("after failed edit: %q %v", got.Text, err)
+	}
+	if _, err := s.Merge(bg, m.ID, other.ID, ""); err == nil {
+		t.Fatal("Merge with failing Add returned nil")
+	}
+	for _, id := range []string{m.ID, other.ID} {
+		if _, err := s.GetByID(bg, id); err != nil {
+			t.Fatalf("failed merge lost %s: %v", id, err)
+		}
+	}
+	// And an upsert really replaces: a successful edit leaves one row.
+	fb.failAdd = false
+	if _, err := s.Edit(bg, m.ID, EditOpts{Text: strp("new text")}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetByID(bg, m.ID)
+	if n, _ := s.Count(bg); n != 2 || got.Text != "new text" {
+		t.Fatalf("after edit: count=%d text=%q", n, got.Text)
+	}
+}
+
+// A truncated gzip member (crash mid-append) used to hide every later trash
+// entry, and the next rewrite erased them.
+func TestTrashSurvivesTruncatedMember(t *testing.T) {
+	s := newTestStore(t)
+	bg := context.Background()
+	x, _, _, _ := s.Remember(bg, "x goes to trash", RememberOpts{})
+	y, _, _, _ := s.Remember(bg, "y goes to trash later", RememberOpts{})
+	w, _, _, _ := s.Remember(bg, "w goes to trash last", RememberOpts{})
+	if ok, err := s.Trash(bg, x.ID); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	// Simulate a crash mid-append: half a gzip member.
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	gz.Write([]byte(strings.Repeat(`{"memory_id":"lost"}`+"\n", 50)))
+	gz.Close()
+	f, _ := os.OpenFile(s.TrashPath(), os.O_APPEND|os.O_WRONLY, 0)
+	f.Write(buf.Bytes()[:buf.Len()/2])
+	f.Close()
+	if ok, err := s.Trash(bg, y.ID); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, err := s.Trash(bg, w.ID); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	ids := func() map[string]bool {
+		list, err := s.TrashList()
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for _, e := range list {
+			out[e.MemoryID] = true
+		}
+		return out
+	}
+	if got := ids(); !got[x.ID] || !got[y.ID] || !got[w.ID] {
+		t.Fatalf("trash entries after the damaged member were dropped: %v", got)
+	}
+	// A rewrite (restore) must keep the others and preserve the damaged file.
+	if _, ok, err := s.TrashRestore(bg, x.ID); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if got := ids(); got[x.ID] || !got[y.ID] || !got[w.ID] {
+		t.Fatalf("after restore: %v", got)
+	}
+	if kept, _ := filepath.Glob(s.TrashPath() + ".corrupt-*"); len(kept) != 1 {
+		t.Fatalf("damaged trash file not preserved: %v", kept)
+	}
+}
+
+// Merging a superseder into another memory moves the supersede marker to
+// the merge result instead of dangling.
+func TestMergeSupersederRepointsSuperseded(t *testing.T) {
+	s := newTestStore(t)
+	bg := context.Background()
+	old, _, _, _ := s.Remember(bg, "the old fact", RememberOpts{})
+	nw, _, _, _ := s.Remember(bg, "the new fact", RememberOpts{})
+	tgt, _, _, _ := s.Remember(bg, "merge target", RememberOpts{})
+	if err := s.Supersede(bg, old.ID, nw.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Merge(bg, tgt.ID, nw.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetByID(bg, old.ID)
+	if got.SupersededBy != tgt.ID {
+		t.Fatalf("superseded_by = %q, want merge target %q", got.SupersededBy, tgt.ID)
+	}
+}
+
+// Merge dropped the absorbed memory's tags.
+func TestMergeUnionsTags(t *testing.T) {
+	ctx := context.Background()
+	store := newJournaledMemStore(t)
+	a, _, _, _ := store.Remember(ctx, "the surviving half", RememberOpts{Tags: []string{"x", "shared"}})
+	b, _, _, _ := store.Remember(ctx, "the merged-away half", RememberOpts{Tags: []string{"shared", "y"}})
+	merged, err := store.Merge(ctx, a.ID, b.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"x", "shared", "y"}; !reflect.DeepEqual(merged.Tags, want) {
+		t.Errorf("tags = %v, want %v", merged.Tags, want)
 	}
 }
