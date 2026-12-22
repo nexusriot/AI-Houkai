@@ -227,9 +227,7 @@ class TestIdempotentRememberReportsNoNewRow:
     """`stored: true` means "I created a row". An idempotent repeat creates
     nothing — it finds the existing memory and bumps its access count — so an
     agent re-asserting known facts every session was told each one was newly
-    stored. The Go port reported `{stored: false, conflicts: []}`, which reads
-    as a rejected write with no reason given; both now return the row with
-    `stored: false`."""
+    stored. The surfaces now return the row with `stored: false`."""
 
     def test_first_write_is_stored(self, mcp_store):
         out = srv.remember(text="repeat me", idempotent=True)

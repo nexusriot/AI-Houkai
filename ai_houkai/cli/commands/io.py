@@ -1,7 +1,7 @@
 """Export, import, and backup commands.
 
 Uses the portable ``.ahkai`` format — gzipped JSONL with a header line
-on line 1. See PROPOSALS.md §2 for the schema.
+on line 1. See docs/DESIGN.md §19 for the schema.
 """
 
 from __future__ import annotations

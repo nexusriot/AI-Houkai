@@ -56,8 +56,7 @@ class TestWorstTrust:
         """An unreachable edge, pinned so it stops being a silent one.
 
         Every caller passes at least one level — a cluster's members, or the two
-        sides of a merge. The Go port asserts the same value, so the two stay
-        interchangeable.
+        sides of a merge.
         """
         assert worst_trust(()) == "trusted"
 

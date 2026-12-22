@@ -805,7 +805,7 @@ def test_cli_info_opens_no_store(tmp_path):
 def test_cli_list_limit_zero_returns_nothing(tmp_path):
     """A supplied zero means zero, through the installed CLI.
 
-    The Go port read the same zero as "unset" and returned the whole store;
+    Read as "unset" it would return the whole store;
     this pins the answer a paging caller gets from the deployed command.
     """
     store = str(tmp_path / "chroma")

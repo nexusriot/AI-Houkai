@@ -541,8 +541,7 @@ def _recall_params(q, b):
             "include_expired": _body_bool(b, "include_expired"),
             "explain": _body_bool(b, "explain"),
             # Advanced retrieval tuning is POST-body-only (nested/typed values
-            # don't map cleanly onto a query string), matching the Go port's
-            # POST surface: fusion, MMR diversity, dedup, the min_cosine gate,
+            # don't map cleanly onto a query string): fusion, MMR diversity, dedup, the min_cosine gate,
             # the graph-proximity weight, and graph-walk expansion (incl.
             # rerank gating).
             "fusion": get("fusion") or "weighted",
@@ -976,8 +975,8 @@ def _trash_purge(store: MemoryStore, m, q, b):
     ``older_than_days`` is honoured here rather than ignored: read as a plain
     "no memory_id" request it would fall through to emptying the *whole* trash,
     so a client asking to reclaim month-old entries would irreversibly destroy
-    every recoverable memory instead. The Go port and the MCP tool both take
-    the two arguments, and both refuse them together.
+    every recoverable memory instead. The MCP tool takes the same two
+    arguments, and refuses them together.
     """
     memory_id = b.get("memory_id") or None
     older_than = _body_float(b, "older_than_days")

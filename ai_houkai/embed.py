@@ -7,7 +7,7 @@ small SBC, or against a hosted embedding service — and it forces every test to
 load a real model.
 
 This module supplies stdlib-only alternatives that speak the OpenAI
-``/v1/embeddings`` protocol, mirroring ``go/internal/embed``. They are plain
+``/v1/embeddings`` protocol. They are plain
 callables matching ChromaDB's embedding-function protocol
 (``fn(list[str]) -> list[list[float]]``) and go straight into
 ``MemoryStore(embedding_function=...)``::

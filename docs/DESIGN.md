@@ -1,11 +1,8 @@
 # AI-Houkai — Architecture & Design
 
-> This document covers the **Python** implementation (`ai_houkai/`). The Go
-> port under `go/` has the same remote surface (41 MCP tools, 41 HTTP routes,
-> identical `.ahkai` format and journal line format) but its own internals — see
-> [go/DESIGN.md](../go/DESIGN.md). Parity is not a claim, it is asserted:
-> [`parity.json`](../parity.json) is the single source of truth and both ports
-> check themselves against it (§23).
+> The remote surface (41 MCP tools, 41 HTTP routes) is not a claim, it is
+> asserted: [`parity.json`](../parity.json) is the single source of truth and
+> the test suite checks the servers against it (§23).
 
 ## Table of Contents
 
@@ -31,7 +28,7 @@
 20. [HTTP / REST API](#20-http--rest-api)
 21. [Memory Expiry (TTL)](#21-memory-expiry-ttl)
 22. [Runtime Metrics](#22-runtime-metrics)
-23. [Port Parity](#23-port-parity)
+23. [Surface Manifest](#23-surface-manifest)
 24. [Pluggable Embedding Backends](#24-pluggable-embedding-backends)
 25. [Full-Corpus Lexical Recall](#25-full-corpus-lexical-recall)
 26. [Curation & Trash](#26-curation--trash)
@@ -122,10 +119,13 @@ ai_houkai/                        pip package name: ai-houkai
 │   │                             ImportConflictError, Journal, JournalEntry,
 │   │                             DecayEngine, ReflectionEngine, build_summarizer,
 │   │                             AsyncMemoryStore, CompressedGroup, Reranker,
-│   │                             extract_key_phrases, score_importance,
+│   │                             extract_key_phrases, fanout_queries,
+│   │                             score_importance, RememberItem,
+│   │                             RebuildSummary, VectorIndexError,
 │   │                             MEMORY_TYPES, LINK_RELS, RECALL_MODES,
-│   │                             FUSIONS, CONFLICT_POLICIES,
-│   │                             IMPORT_POLICIES, DIRECTIONS
+│   │                             FUSIONS, LEXICAL_INDEXES, CONFLICT_POLICIES,
+│   │                             IMPORT_POLICIES, DIRECTIONS,
+│   │                             EXPORT_FORMAT, EXPORT_VERSION
 │   ├── store.py                  MemoryStore + dataclasses + BM25 + conflict
 │   ├── async_store.py            AsyncMemoryStore — coroutine wrapper, single-threaded executor
 │   ├── journal.py                Journal — append-only JSONL audit log
@@ -171,8 +171,8 @@ ai_houkai/                        pip package name: ai-houkai
 │       ├── decay.py              houkai prune / purge  (DecayEngine + TTL)
 │       ├── reflect.py            houkai reflect (wraps ReflectionEngine)
 │       ├── maintenance.py        houkai maintenance tick/run/start/stop/status
-│       ├── journal.py            houkai journal tail/show/undo
-│       ├── io.py                 houkai export / import / info / backup
+│       ├── journal.py            houkai journal tail/show/undo/undo-last
+│       ├── io.py                 houkai export / import / rebuild-vectors / info / backup
 │       ├── ingest.py             houkai ingest
 │       ├── serve.py              houkai serve  (HTTP/REST front-end)
 │       ├── stats.py              houkai stats
@@ -226,6 +226,13 @@ class Memory:
     polarity:      int          # -1 / 0 / +1
     # expiry (TTL)
     expires_at:    float        # epoch after which the memory is expired; 0 = never
+    # working set (§27)
+    pinned:        bool         # always-in-context standing instruction
+    trust:         TrustLevel   # trusted | reported | untrusted
+    content_hash:  str          # sha256 of the normalised text, 32 hex chars
+    # validity window (§27)
+    valid_from:    float        # epoch the fact became true; 0 = unbounded
+    valid_until:   float        # epoch the fact stopped being true; 0 = unbounded
 ```
 
 `polarity` plays two roles. Beyond driving `polarity_diff` conflict detection
@@ -318,23 +325,15 @@ room left. Every one of those reaches zero on the step where the correct
 answer is "nothing", and the failure mode of reading it as "unset" is to
 return *everything* instead.
 
-Two things made this easy to get wrong, and both were found by probing the
-two ports' HTTP servers side by side with the same requests:
-
-* **Go cannot tell an unset struct field from an explicit zero**, so
-  `PackOpts{TokenBudget: 0}` meant "use 800" and `?token_budget=0` packed a
-  full context block. The default now lives at the surfaces
-  (`memory.DefaultTokenBudget`), not inside the store, so an explicit 0 stays
-  a request to pack nothing.
-* **Python's slices are quietly wrong for a negative count.** `xs[:-1]` drops
-  the *last* item and `xs[-(-1):]` drops the *first*, so neither errors;
-  `xs[-0:]` is the whole list, which is why `houkai journal tail -n 0` used to
-  print the entire journal. `MemoryStore.list_recent` guards against this, and
-  `cli.output.non_negative()` now carries the same guard for the commands that
-  slice locally.
+One thing made this easy to get wrong: **Python's slices are quietly wrong
+for a negative count.** `xs[:-1]` drops the *last* item and `xs[-(-1):]` drops
+the *first*, so neither errors; `xs[-0:]` is the whole list, which is why
+`houkai journal tail -n 0` used to print the entire journal.
+`MemoryStore.list_recent` guards against this, and `cli.output.non_negative()`
+now carries the same guard for the commands that slice locally.
 
 Integer parameters are also **not rounded**: JSON has one number type, so
-`{"k": 2.7}` arrives as a float, and both ports answer 400 rather than
+`{"k": 2.7}` arrives as a float, and the servers answer 400 rather than
 truncating to 2 and hiding the caller's bug.
 
 ### Metadata serialisation
@@ -367,7 +366,8 @@ expires_at = float(meta.get("expires_at", 0.0))   # 0 = never expires
 ```
 
 Every field added over the project's life (`links`, `superseded_by`,
-`superseded_at`, `polarity`, `expires_at`) is read with a safe default, so a
+`superseded_at`, `polarity`, `expires_at`, `pinned`, `trust`, `content_hash`,
+`valid_from`, `valid_until`) is read with a safe default, so a
 `.chroma` written by an older version loads unchanged — no migration step.
 
 ---
@@ -398,8 +398,9 @@ similarity at query time: `similarity = 1.0 − distance`.
 
 `SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")`
 produces 384-dimensional vectors.  The model runs fully offline once
-downloaded.  To swap to a different provider pass a custom
-`chromadb.EmbeddingFunction` to the collection.
+downloaded.  It is the default only when the `[local]` extra is installed; to
+use a different provider pass `MemoryStore(embedding_function=…)` or set
+`AI_HOUKAI_EMBEDDER` (§24).
 
 ### HNSW index
 
@@ -531,8 +532,7 @@ off-topic task injects nothing rather than weak padding) but deliberately
 omits `fusion="rrf"`, whose pool-relative scores are not comparable across the
 different fan-out pools (see §14).
 
-The query list itself comes from `fanout_queries()` (`FanoutQueries` in Go),
-which is the task followed by its phrases **with duplicates dropped**, compared
+The query list itself comes from `fanout_queries()`, which is the task followed by its phrases **with duplicates dropped**, compared
 case-insensitively over collapsed whitespace. A short task is frequently
 identical to its own top phrase — a one-word task always is, and
 `"android client"` tokenizes to exactly that bigram — so the plain
@@ -806,50 +806,74 @@ embs = [] if raw is None else raw   # safe for numpy arrays
 
 ## 8. MCP Server
 
-`ai_houkai/mcp_server/server.py` uses **FastMCP** to expose twenty-three tools:
+`ai_houkai/mcp_server/server.py` uses **FastMCP** to expose 41 tools. Parameters marked `?` are optional; the
+lists below are the live tool schemas.
 
 **Core tools**
 
-| Tool | Key parameters | Returns |
+| Tool | Parameters | Purpose |
 |---|---|---|
-| `remember` | `text`, `type?`, `tags?`, `importance?`, `source?`, `on_conflict?`, `polarity?`, `expires_at?`, `ttl_seconds?` | `{id, stored, importance, expires_at}` or `{stored:false, conflicts:[…]}` |
-| `remember_many` | `items` (each `{text, type?, tags?, importance?, source?, polarity?, expires_at?, ttl_seconds?}`), `batch_size?`, `on_conflict?` | `{stored, ids}` — batched bulk write (`ceil(N/batch)` encodes); `on_conflict="raise"` unsupported |
-| `edit` | `memory_id`, `text?`, `type?`, `tags?`, `importance?`, `polarity?`, `source?`, `expires_at?` | `{ok, id, text, type, tags, importance, polarity, source, expires_at}` or `{ok:false, error}` — in-place, journaled, undoable |
-| `recall` | `query`, `k?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `overfetch?`, `include_superseded?`, `include_expired?`, `explain?` | `list[{id,text,type,tags,importance,score,created_at,superseded_by,expires_at,explain?}]` |
-| `recall_pack` | `query`, `token_budget?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `max_items?`, `include_superseded?`, `compress?`, `compress_threshold?`, `compress_min_group?` | `{text, used_tokens, budget, truncated, items:[{id,text,type,tags,importance,score,tokens}], compressed_groups:[{ids,text,tokens,count}]}` |
-| `auto_context` | `task`, `token_budget?`, `max_phrases?`, `mode?` | `{text, queries, used_tokens, budget, truncated, items:[{id,text,type,tags,importance,score,tokens}]}` |
-| `forget` | `memory_id` | `{deleted}` |
-| `purge_expired` | `dry_run?` | `{purged, dry_run, ids}` — hard-delete TTL-expired memories (§21) |
-| `list_recent` | `limit?`, `include_superseded?`, `include_expired?` | `list[{…,superseded_by,expires_at}]` |
+| `remember` | `text`, `type?`, `tags?`, `importance?`, `source?`, `on_conflict?`, `polarity?`, `expires_at?`, `ttl_seconds?`, `pinned?`, `trust?`, `idempotent?`, `valid_from?`, `valid_until?` | Store a memory → `{id, stored, importance, expires_at}`, or `{stored:false, conflicts:[…]}`; an idempotent repeat returns the existing row with `stored:false` |
+| `remember_many` | `items`, `batch_size?`, `on_conflict?`, `idempotent?` | Batched bulk write (`ceil(N/batch)` encodes) → `{stored, ids}`; `on_conflict=raise` unsupported |
+| `get` | `memory_id` | Fetch one memory by exact id |
+| `edit` | `memory_id`, `text?`, `type?`, `tags?`, `importance?`, `polarity?`, `source?`, `clear_source?`, `expires_at?`, `pinned?`, `trust?`, `valid_from?`, `valid_until?` | Update fields in place, keeping the id; journaled and undoable |
+| `recall` | `query`, `k?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `overfetch?`, `include_superseded?`, `include_expired?`, `explain?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `lexical_index?`, `min_trust?`, `as_of?` | Semantic or hybrid search → list of memories with `score` (and `explain` when asked) |
+| `recall_pack` | `query`, `token_budget?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `max_items?`, `include_superseded?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `header?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `lexical_index?`, `min_trust?`, `include_pinned?`, `as_of?` | Token-budgeted context block → `{text, used_tokens, budget, truncated, items, compressed_groups}` |
+| `auto_context` | `task`, `token_budget?`, `max_phrases?`, `mode?`, `min_cosine?`, `touch?`, `header?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `lexical_index?`, `min_trust?` | Context block from a task description, fanned out over several recall angles |
+| `forget` | `memory_id` | Permanently delete one memory |
+| `list_recent` | `limit?`, `include_superseded?`, `include_expired?` | Most recently created memories |
 | `stats` | — | `{count, path, collection}` |
-| `metrics` | — | `{uptime_seconds, count, calls, recall_latency_ms}` — runtime counters (§22) |
+| `metrics` | — | Runtime counters and recall latency (§22) |
+| `ready` | — | Readiness probe: store reachable, embedder working |
 
 **Linking tools**
 
-| Tool | Key parameters | Returns |
+| Tool | Parameters | Purpose |
 |---|---|---|
-| `link`      | `src_id`, `dst_id`, `rel?` | `{ok, src_id, dst_id, rel}` |
-| `unlink`    | `src_id`, `dst_id`, `rel?` | `{removed}` |
-| `neighbors` | `memory_id`, `rel?`, `direction?`, `depth?` | `list[{id,text,type,tags,importance,rel}]` |
+| `link` | `src_id`, `dst_id`, `rel?` | Add a directed link |
+| `unlink` | `src_id`, `dst_id`, `rel?` | Remove link(s); all rels when `rel` is omitted |
+| `neighbors` | `memory_id`, `rel?`, `direction?`, `depth?` | Memories reachable over links |
+| `subgraph` | `memory_ids`, `depth?` | Link graph around the given ids |
+| `find_path` | `from_id`, `to_id`, `max_depth?` | Shortest undirected link path between two memories |
 
-**Conflict tools**
+**Conflict and curation tools**
 
-| Tool | Key parameters | Returns |
+| Tool | Parameters | Purpose |
 |---|---|---|
-| `find_conflicts` | `memory_id?`, `threshold?` | `list[{kind,reason,similarity,a,b}]` |
-| `supersede`      | `old_id`, `new_id`         | `{ok, old_id, new_id}` |
+| `find_conflicts` | `memory_id?`, `threshold?` | Duplicates and contradictions, for one memory or the whole store |
+| `supersede` | `old_id`, `new_id` | Soft-delete `old_id` in favour of `new_id` |
+| `restore` | `memory_id` | Undo a supersede |
+| `merge` | `target_id`, `other_id`, `separator?` | Fold one memory into another, re-pointing incoming links (§26) |
+| `versions` | `memory_id` | Past text states of a memory |
+| `list_tags` | `include_superseded?` | Every tag with its usage count |
+| `rename_tag` | `old`, `new` | Rename a tag across the collection |
+| `merge_tags` | `sources`, `into` | Fold several tags into one |
+| `delete_tag` | `tag` | Strip a tag from every memory |
 
-**Maintenance & audit tools**
+**Trash tools (§26)**
 
-| Tool | Key parameters | Returns |
+| Tool | Parameters | Purpose |
 |---|---|---|
-| `maintenance_tick` | `reflect_apply?` (omit → config `[maintenance.reflect] apply`) | `{summary, ran_decay, ran_reflect, ran_purge, decayed, reflected, purged, trash_purged, reflect_applied, decay_error, reflect_error, purge_error}` |
-| `journal_tail` | `n?`, `op?`, `since_seconds?` | `list[{ts,op,actor,id,summary,meta}]` (newest first) |
-| `history` | `memory_id` | `list[{ts,op,actor,id,before,after,meta,summary}]` — full timeline, oldest first (§18) |
-| `state_at` | `ts` | `{ts, count, memories:[…]}` — store reconstructed as of `ts` (§18) |
-| `get_at` | `memory_id`, `ts` | `{ok, ts, …}` — one memory as of `ts`, or `{ok:false, error}` (§18) |
-| `export` | `path`, `include_vectors?`, `include_superseded?`, `type?`, `tag?`, `since?` | `{path, count, bytes, elapsed}` |
-| `import` | `path`, `on_conflict?`, `regenerate_vectors?`, `dry_run?` | `{ok, imported, skipped, overwritten, renamed, errors, vectors_regenerated}` |
+| `trash` | `memory_id` | Recoverable delete |
+| `trash_list` | — | Everything in the trash |
+| `trash_restore` | `memory_id` | Bring a trashed memory back with id, tags and links |
+| `trash_purge` | `memory_id?`, `older_than_days?` | Permanently drop trashed memories |
+
+**Maintenance and audit tools**
+
+| Tool | Parameters | Purpose |
+|---|---|---|
+| `maintenance_tick` | `reflect_apply?` | Run one scheduled tick; `reflect_apply` omitted → config `[maintenance.reflect] apply` |
+| `purge_expired` | `dry_run?` | Hard-delete TTL-expired memories (§21) |
+| `journal_tail` | `n?`, `op?`, `since_seconds?` | Recent journal entries, newest first |
+| `history` | `memory_id` | Full journaled timeline of one memory (§18) |
+| `state_at` | `ts` | Store reconstructed as of `ts` (§18) |
+| `get_at` | `memory_id`, `ts` | One memory as of `ts` (§18) |
+| `undo` | `ts?`, `memory_id?` | Reverse a journaled mutation, the newest by default |
+| `nuke` | `confirm?` | Delete every memory in the collection; requires the confirm string |
+| `eval_recall` | `cases`, `k?`, `mode?`, `fusion?`, `graph?`, `diversity?`, `dedup_threshold?`, `min_cosine?` | Score retrieval against a gold set, read-only (§28) |
+| `export` | `path`, `include_vectors?`, `include_superseded?`, `type?`, `tag?`, `since?` | Write a `.ahkai` archive |
+| `import` | `path`, `on_conflict?`, `regenerate_vectors?`, `dry_run?` | Read a `.ahkai` archive |
 
 `maintenance_tick` honours the `[maintenance]` schedule from
 `~/.config/ai_houkai/config.toml` — jobs only run when their interval has
@@ -927,7 +951,7 @@ python examples/06_claude_code.py --install
 from ai_houkai.installers import ClaudeCodeInstaller
 
 inst = ClaudeCodeInstaller(
-    memory_path = "~/.ai_houkai",
+    memory_path = "~/.ai_houkai/.chroma",
     collection  = "my_project",          # per-project namespace
 )
 inst.install()                   # `claude mcp add --scope user`, or ~/.claude.json
@@ -1004,7 +1028,7 @@ module means:
 ```python
 @dataclass
 class ClaudeCodeInstaller:
-    memory_path: str = "~/.ai_houkai"
+    memory_path: str = "~/.ai_houkai/.chroma"
     collection:  str = "claude_code"
     config_path: str = "~/.claude.json"   # direct-write fallback (user scope)
     server_name: str = "ai-houkai"
@@ -1097,10 +1121,9 @@ Each installer wraps it in its client's instruction-file format — a
 `CLAUDE.md` section — and adds nothing else.
 
 It is shared because it did not used to be, and the copies drifted: the
-Claude Code snippet had lost the `edit()` bullet and its two table rows,
-and the Go port's `MemoryGuide` had lost them too. Both are now derived
-from the one source, and `test_memory_guide_is_shared_not_copied` (Python)
-and `TestSnippetsShareOneGuide` (Go) assert it.
+Claude Code snippet had lost the `edit()` bullet and its two table rows.
+Every snippet is now derived from the one source, and
+`test_memory_guide_is_shared_not_copied` asserts it.
 
 ### Console script wiring (`pyproject.toml`)
 
@@ -1176,7 +1199,7 @@ LLM API  ──►  assistant reply to user
 | File | Tests | What it covers |
 |---|---|---|
 | `test_maintenance.py` | 75 | Maintenance scheduler/daemon: tick, run-forever, duration parsing, state history, PID files, dry-run reflect schedule gating, **TTL purge job** (gating, state persistence, disabled); run history keyed per store + collection |
-| `test_http_server.py` | 113 | HTTP/REST API: all endpoints, auth token, 404/405/400/413 handling, keep-alive body-drain, `/health` topology-leak guard, plus `/metrics`, `/purge_expired`, `history`, `state_at`, `get_at`, TTL + `include_expired` + `explain`, POST-`/recall` advanced knobs (`graph` weight + `expand` rerank gating), and `POST /memories/batch` bulk write (`remember_many`), plus the **surface boundaries** a cross-port probe turned up: a supplied 0 means zero on every count/depth/budget, a non-integer where an integer is required is 400 rather than truncated, and an empty batch is 200 (it created nothing), plus **browser drive-by protection** (any `Origin` → 403; tokenless servers refuse non-IP/non-localhost `Host`), batch items keeping `trust`/`pinned`/valid-time, `touch` on `/recall_pack` + `/auto_context`, and percent-decoded `DELETE /tags/{tag}` |
+| `test_http_server.py` | 113 | HTTP/REST API: all endpoints, auth token, 404/405/400/413 handling, keep-alive body-drain, `/health` topology-leak guard, plus `/metrics`, `/purge_expired`, `history`, `state_at`, `get_at`, TTL + `include_expired` + `explain`, POST-`/recall` advanced knobs (`graph` weight + `expand` rerank gating), and `POST /memories/batch` bulk write (`remember_many`), plus the **surface boundaries**: a supplied 0 means zero on every count/depth/budget, a non-integer where an integer is required is 400 rather than truncated, and an empty batch is 200 (it created nothing), plus **browser drive-by protection** (any `Origin` → 403; tokenless servers refuse non-IP/non-localhost `Host`), batch items keeping `trust`/`pinned`/valid-time, `touch` on `/recall_pack` + `/auto_context`, and percent-decoded `DELETE /tags/{tag}` |
 | `test_hybrid.py` | 55 | Hybrid retrieval: BM25 pool scoring, `HybridWeights`, blended ranking, link expansion, RRF fusion, MMR diversity & near-duplicate dedup, `min_cosine` gate, `explain` breakdowns, `recency_basis`, multi-hop expansion decay, CJK tokenization |
 | `test_graph_fusion.py` | 19 | Graph-proximity fusion (`HybridWeights.graph`): PPR-lite spread math, weighted/RRF no-op at `graph=0`, hub lift, `explain` graph term; gated expansion (`ExpandSpec.rerank`): respects `k`, dedups, RRF scale-remap doesn't bury primaries, drops un-embeddable nodes, `seen_ids` shielding |
 | `test_pack.py` | 70 | `recall_pack` / `auto_context_pack`: token-budget packing, truncation, custom counter, filters, rank-order preservation, near-duplicate compression, `min_cosine`, and `fanout_queries` (no duplicate fan-out query; a negative `max_phrases` is rejected, not reinterpreted) |
@@ -1214,15 +1237,15 @@ LLM API  ──►  assistant reply to user
 | `test_metrics.py` | 7 | **Runtime metrics**: op counters (incl. link/unlink/restore/purge mutators), recall-latency recording + p50/p95/p99 percentiles, empty-recall counting, backend count |
 | `test_curation.py` | 71 | **Curation**: `merge` (text join, outgoing-link transfer, **incoming-link re-pointing**, self-merge + missing-id errors, journaling), `versions` from the journal incl. archives, tag list/rename/merge/delete, `find_path` (undirected, depth cap, no-path, trivial), **trash** put/list/restore/purge and the decay-prune routing; merge keeps supersede chains live (a merge into its own superseder is live; rows the absorbed memory superseded re-point at the merged row); merge unions both sides' tags |
 | `test_corpus_lexical.py` | 17 | **Full-corpus lexical recall**: reaches a candidate outside the vector pool, real-cosine (not fabricated) distance for unioned hits, no duplication of a pool member, metadata/superseded/expired filters still applied, short-token skip + probe cap, punctuation safety, the merged pool keeping its embeddings so MMR/dedup still apply, and the Chroma-native `purge_expired` range query |
-| `test_working_set.py` | 70 | **Pinned** tier (packing order, budget interaction, decay/eviction exemption), **trust** tier (default, filtering, packer annotation, ingest boundaries), **idempotent** writes (normalised-text content hash, `remember_many`); idempotent writes never match a row whose valid time has ended |
+| `test_working_set.py` | 70 | **Pinned** tier (packing order, budget interaction, decay exemption), **trust** tier (default, filtering, packer annotation, ingest boundaries), **idempotent** writes (normalised-text content hash, `remember_many`); idempotent writes never match a row whose valid time has ended |
 | `test_mcp_retrieval_knobs.py` | 39 | Every ranking knob reaches MCP `recall`/`recall_pack`/`auto_context` and forwards correctly; omitting them is byte-for-byte the previous behaviour; actual recall/pack results respect trust, expiry and valid time during graph expansion |
 | `test_embed.py` | 35 | **Pluggable embedder**: OpenAI-compatible + Ollama backends against a stub server (auth, batching, out-of-order reindexing, count mismatch, wrapped errors), `build_embedder` spec grammar, credentials never from the spec, the store seam + env var + precedence, `FakeEmbedder` determinism/normalisation, and a full store round-trip with no model; query-embedding cache: one query-path embed per text across collections and for the hybrid corpus pass, via `embed_query` like Chroma, bounded and keyed per embedder |
 | `test_eval_wiring.py` | 23 | Gold-set parsing (comments, malformed lines, id-prefix resolution, unresolvable id is an error not a zero score), `houkai eval` scores + recorded config + read-only guarantee, the `eval_recall` MCP tool |
 | `test_surface_coverage.py` | 37 | Store capabilities that had no remote surface: MCP + HTTP `undo` (newest / by ts / by memory), `restore`, `subgraph`, guarded `nuke`, `journal`, `export`/`import`, and the CLI `history`/`state-at`/`get-at`/`metrics` commands; collection-scoped HTTP/CLI undo, HTTP graph eligibility in packed context, and import failure atomicity |
-| `test_code_style.py` | 31 | House rules enforced mechanically: no banner comments (trailing rules **and** dash-bookended labels, across .py/.go/.sh/.yml/.toml/Makefile/Dockerfile), no import below module top, plus the detectors' own discrimination cases |
-| `test_docs.py` | 7 | Documented numbers match what they describe: every test module has a row in the table above, every count in it is current, the headline totals and the `needs_model` figure agree with pytest's own collection, and neither **Python** doc quotes a tool or route count that disagrees with `parity.json`. The Go docs are checked by the same rule in `go/internal/parity/docs_test.go` — parity.json's own contract is that each port asserts against it in that port's suite, and the hermetic Python image has no `go/` tree to read |
+| `test_code_style.py` | 31 | House rules enforced mechanically: no banner comments (trailing rules **and** dash-bookended labels, across .py/.sh/.yml/.toml/Makefile/Dockerfile), no import below module top, plus the detectors' own discrimination cases |
+| `test_docs.py` | 7 | Documented numbers match what they describe: every test module has a row in the table above, every count in it is current, the headline totals and the `needs_model` figure agree with pytest's own collection, and no doc quotes a tool or route count that disagrees with `parity.json` |
 | `test_public_get.py` | 9 | `MemoryStore.get()` as public API: plain read (no touch, no journal), returns superseded/expired, async wrapper, deprecated `_get_by_id` alias, MCP `get` tool |
-| `test_parity.py` | 9 | The Python surface matches `parity.json` — MCP tool list, HTTP routes, recall knobs — and every tool/route appears in its module docstring |
+| `test_parity.py` | 9 | The remote surface matches `parity.json` — MCP tool list, HTTP routes, recall knobs — and every tool/route appears in its module docstring |
 | `test_fd_hygiene.py` | 1 | ChromaDB file-descriptor reclamation across many store open/close cycles |
 
 ### The embedder seam and the fast suite
@@ -1246,14 +1269,13 @@ marker.
 ```bash
 pytest tests/ -q                       # whole unit suite
 pytest tests/ -q -m "not needs_model"  # the fast subset — no torch, no download
-pytest functional_tests -v             # 16 black-box e2e tests (needs an install)
+pytest functional_tests -v             # 19 black-box e2e tests (needs an install)
 ./functional_tests/run.sh              # hermetic container: unit + functional
-cd go && go test ./...                 # Go port (add -race for concurrent packages)
 ```
 
 The functional suite drives the installed `houkai` / `ai-houkai-serve` console
 scripts as subprocesses; running it in the container is the only thing that
-exercises a genuinely clean install. CI runs both ports plus a port-parity job
+exercises a genuinely clean install. CI runs the unit and functional suites plus a surface-manifest job
 — see [.github/workflows/ci.yml](../.github/workflows/ci.yml).
 
 This is what makes CI viable: the fast job installs the `[test]` extra, which
@@ -1488,7 +1510,7 @@ when the pool has no internal edges.
 > `expand` object), and the MCP `recall` / `recall_pack` tools (a `graph`
 > number plus flat `expand_*` parameters — MCP tool schemas are flat, so the
 > nested object is spelled one parameter per field). `parity.json` asserts the
-> full knob list against both ports (§23).
+> full knob list (§23).
 
 #### Gated graph expansion (`ExpandSpec.rerank`)
 
@@ -1701,7 +1723,7 @@ relative span like `"7d"` / `"24h"` (→ now minus that span).
 
 ## 15. Extension Points
 
-> The designs in [PROPOSALS.md](https://raw.githubusercontent.com/nexusriot/AI-Houkai/main/PROPOSALS.md) are now implemented (§12–14).
+> The designs in [PROPOSALS.md](PROPOSALS.md) are now implemented (§12–14).
 > Hybrid retrieval scoring is built in (§14, `mode="hybrid"`), and scheduled
 > maintenance shipped as the `ai_houkai.maintenance` subsystem (§17) — no
 > hand-rolled threads needed.  The sketches below remain valid as quick
@@ -1721,18 +1743,10 @@ bob   = MemoryStore(path=".chroma", collection="agent_bob")
 
 ### Pluggable embeddings
 
-```python
-from chromadb.utils.embedding_functions import OpenAIEmbeddingFunction
-
-store.collection = store.client.get_or_create_collection(
-    name="ai_houkai",
-    embedding_function=OpenAIEmbeddingFunction(
-        api_key=os.environ["OPENAI_API_KEY"],
-        model_name="text-embedding-3-small",
-    ),
-    metadata={"hnsw:space": "cosine"},
-)
-```
+Pass `MemoryStore(embedding_function=…)` or set
+`AI_HOUKAI_EMBEDDER=provider:model`; see §24. Do not reassign
+`store.collection`: vectors already stored were produced by the previous
+model and are not comparable (`houkai rebuild-vectors` re-embeds them).
 
 ### LLM reflection summarizer
 
@@ -1869,20 +1883,31 @@ rejected before a collection is opened, not after.
 | `conflicts` | `conflicts.py` | `store.find_conflicts()` |
 | `supersede` | `conflicts.py` | `store.supersede()` |
 | `restore` | `conflicts.py` | `store.restore()` |
+| `merge` | `curation.py` | `store.merge()` — fold one memory into another |
+| `versions` | `curation.py` | `store.versions()` — past text states of a memory |
+| `path` | `curation.py` | `store.find_path()` — shortest link path |
 | `prune` | `decay.py` | `DecayEngine.prune()` |
 | `purge` | `decay.py` | `store.purge_expired()` — hard-delete TTL-expired memories (dry-run by default, `--apply`) |
 | `reflect` | `reflect.py` | `ReflectionEngine.reflect()` |
-| `export` | `io.py` | `store.list_recent()` → JSONL |
-| `import` | `io.py` | JSONL → `store.remember()` |
+| `export` | `io.py` | `store.export()` → `.ahkai` archive |
+| `import` | `io.py` | `store.import_()` ← `.ahkai` archive |
+| `rebuild-vectors` | `io.py` | `store.rebuild_vectors()` — re-embed every memory after an embedder change or index damage |
 | `info` | `io.py` | inspect a `.ahkai` archive without importing |
 | `backup` | `io.py` | `shutil.copytree(.chroma → backups/<ts>/)` |
 | `stats` | `stats.py` | `store.list_recent()` + Counter; `--health` reuses the engine decay formula (incl. frequency reinforcement) with `decay_rate` / `min_score` / `protect_types` / `frequency_weight` loaded from `[maintenance.decay]` config (overridable via `--decay-rate` / `--frequency-weight`) so its at-risk count matches `prune()` |
+| `metrics` | `timetravel.py` | `store.metrics()` |
+| `history` | `timetravel.py` | `store.history()` — journaled timeline of one memory |
+| `state-at` | `timetravel.py` | `store.state_at()` — every live memory as of a past time |
+| `get-at` | `timetravel.py` | `store.get_at()` — one memory as of a past time |
+| `eval` | `eval_cmd.py` | `ai_houkai.eval.evaluate()` against a JSONL gold set (§28) |
 | `doctor` | `doctor.py` | `store.readiness()` + config/embed-dim/journal checks — active embedder probe (latency + dim), embed-dim guardrail; `--json`; exits non-zero on failure |
 | `ingest` | `ingest.py` | `chunk_text()` → one `store.remember()` per chunk |
 | `serve` | `serve.py` | `http_server.serve()` — starts JSON HTTP API on `--host`/`--port`, optional `--token` |
 | `tui` | `tui_cmd.py` | `HoukaiTui` (Textual; needs the `tui` extra) |
 | `maintenance` (group) | `maintenance.py` | `MaintenanceScheduler` — tick/run/start/stop/status |
-| `journal` (group) | `journal.py` | `Journal` — tail/show/undo |
+| `journal` (group) | `journal.py` | `Journal` — tail/show/undo/undo-last |
+| `tags` (group) | `curation.py` | list/rename/merge/delete across the collection |
+| `trash` (group) | `curation.py` | put/list/restore/purge — recoverable deletes (§26) |
 | `collections` (group) | `collections.py` | Chroma client — list/create/delete/copy (embeddings copied verbatim) |
 
 ### Output system
@@ -1922,7 +1947,7 @@ raises `ValueError` on ambiguous or missing prefixes.
 
 ### Config file
 
-`~/.config/ai_houkai/config.toml` (read with `tomllib`, stdlib ≥ 3.11):
+`~/.config/ai_houkai/config.toml` (read with `tomllib`; on Python 3.10 the `tomli` backport):
 
 ```toml
 store_path         = "~/.ai_houkai/.chroma"
@@ -1985,9 +2010,8 @@ whose TTL has already passed.
 `trash_purge_expired(trash_ttl_days)` (§26, default 30; `<= 0` disables it) and
 accumulates `total_trash_purged`. This matters more now that decay pruning
 routes into the trash — without retention the file would grow with every prune.
-Both ports report the sweep as `trash_purged` on the tick result and in the
-one-line summary; the Go port reads it from `trash_ttl_days` in
-`[maintenance]`.
+The sweep is reported as `trash_purged` on the tick result and in the
+one-line summary.
 
 **Concurrent tickers serialise.** The whole load→run→save cycle holds an
 exclusive `flock` on `<state file>.lock`, so the daemon loop, a cron tick,
@@ -2002,9 +2026,8 @@ hex chars of `sha256("<realpath of store path>\n<collection>")`. A single
 global file let whichever ticker ran first (say the daemon on `ai_houkai`)
 stamp the schedule for every other collection, so the per-client
 collections the installers create never got decay, TTL purge or trash
-retention. Both ports derive the same key, so a Python and a Go ticker
-configured with the same `state_path` on the same store share (and lock) one
-file.
+retention. The key is deterministic, so two tickers configured with the same
+`state_path` on the same store share (and lock) one file.
 
 **The schedule gates the work, not the writes.** A reflection run stamps
 `last_reflect_at` even in dry-run mode: clustering is O(n²) and the
@@ -2053,9 +2076,10 @@ One compact JSON object per line:
 ```
 
 - **op** — `remember | forget | edit | supersede | restore | link | unlink |
-  reflect | decay | import | export | undo`
+  import | export | undo | nuke | rebuild_vectors`. Reflection and decay are
+  not ops: their work appears as ordinary entries under their actor
 - **actor** — who performed it: `cli` / `mcp` / `http` / `reflection` /
-  `decay` / `import` / `lib`
+  `decay` / `curation` / `trash` / `purge` / `ingest` / `import` / `lib`
 - **scope** — SHA-256 of the canonical absolute store path, a NUL separator,
   and collection name (UTF-8). Store-bound journal reads filter ownership
   before timestamp lookup or limits; undo also rejects foreign entries.
@@ -2237,7 +2261,7 @@ core memory layer, mirroring the project's lean-deps stance (cf. the stdlib
 | `GET /memories` | `list_recent(limit, include_superseded, include_expired)` |
 | `POST /memories` | `remember(...)` incl. `ttl_seconds` / `expires_at` → 201, or 409 on `ConflictError` |
 | `POST /memories/batch` | `remember_many(items, batch_size?, on_conflict?, idempotent?)` → 201 `{stored, memories}`; 400 on a bad item or `on_conflict="raise"`. Each item carries the same fields as `POST /memories` (`text`, `type`, `tags`, `importance`, `source`, `polarity`, `expires_at`/`ttl_seconds`, `pinned`, `trust`, `valid_from`, `valid_until`) |
-| `GET /memories/{id}` | `_get_by_id` → 404 if absent |
+| `GET /memories/{id}` | `get` → 404 if absent |
 | `PATCH /memories/{id}` | `edit(...)` incl. `expires_at` — in-place, journaled; 404 if absent, 400 on bad field |
 | `DELETE /memories/{id}` | `forget` → 404 if absent |
 | `GET /memories/{id}/neighbors` | `neighbors(rel, direction, depth)` |
@@ -2307,7 +2331,7 @@ existing one, and `409` only for a real conflict rejection.
   `request_id` is, so a failure can be correlated to a server-side log.
   Request bodies are capped at 4 MiB and parsed as a JSON object.
 - **Auth.** Optional bearer token (`auth_token` arg / `AI_HOUKAI_HTTP_TOKEN`).
-  When set, every route except `/health` requires
+  When set, every route except `/health` and `/ready` requires
   `Authorization: Bearer <token>`, compared with `hmac.compare_digest` over
   UTF-8 **bytes** (constant-time, so a wrong token can't be recovered by
   timing; the str overload would raise on a non-ASCII header and kill the
@@ -2422,71 +2446,42 @@ store.metrics()
 # }
 ```
 
-Counters are bumped inside every mutating op — `remember` / `recall` / `forget`
+Counters are bumped inside the core ops — `remember` / `recall` / `forget`
 / `edit` / `supersede` plus `link` / `unlink` / `restore` / `purge_expired` /
-`export` / `import`. Recall wraps its body to record wall-clock latency (the
+`export` / `import` (curation, trash, tag and `nuke` calls have no counter of
+their own). Recall wraps its body to record wall-clock latency (the
 empty-store early return still counts, so the numbers match call volume) and
 keeps a bounded ring of the last 1024 samples to derive **p50/p95/p99**
 percentiles (exact over the window) alongside `avg`/`max`. The registry is
 **in-memory and per-instance** — not persisted, reset on restart, and not
 shared across processes — so it is a cheap liveness/throughput signal for a
-long-running server, not a durable analytics store. In the Go port it is
-guarded by a mutex since handlers run concurrently; in Python the HTTP server's
+long-running server, not a durable analytics store. The HTTP server's
 `store_lock` already serialises access. Exposed as the `metrics` MCP tool and
 `GET /metrics`.
 
 ---
 
-## 23. Port Parity
+## 23. Surface Manifest
 
-The Python and Go ports are expected to expose the same remote surface. That
-was previously an aspiration checked by hand, and it drifted: the Python MCP
-`recall` silently fell five ranking knobs behind the Go one (`fusion`,
-`diversity`, `dedup_threshold`, `min_cosine`, `touch`) and nothing noticed,
-because nothing compared them.
+The MCP tool list, the HTTP routes and the recall knobs are a declared
+contract. That was previously checked by hand, and it drifted: the MCP `recall` silently lacked five ranking
+knobs (`fusion`, `diversity`, `dedup_threshold`, `min_cosine`, `touch`) and
+nothing noticed, because nothing compared it against a declared surface.
 
 [`parity.json`](../parity.json) at the repo root is now the single source of
-truth for the MCP tool list, the HTTP routes and the recall knobs. Each port
-asserts against it **in its own suite**:
-
-| Port | Assertion |
-|---|---|
-| Python | `tests/test_parity.py` — introspects `mcp.list_tools()` and the `_ROUTES` table |
-| Go | `go/internal/parity/` — calls `tools/list` over the real JSON-RPC handler, and probes each route through `httptest` |
-
-Neither CI job needs the other toolchain, so a surface added to one side fails
-that side's build. The manifest lists are kept sorted and unique (itself
+truth for the MCP tool list, the HTTP routes and the recall knobs.
+`tests/test_parity.py` asserts against it by introspecting `mcp.list_tools()`
+and the `_ROUTES` table, so a surface added without updating the manifest
+fails the build. The manifest lists are kept sorted and unique (itself
 asserted), which keeps diffs readable and duplicates impossible.
 
-The Python test additionally checks that every tool and route appears in its
+The test additionally checks that every tool and route appears in its
 module's docstring inventory — the docstring is the thing agents and readers
 actually see, and it had already drifted (`POST /memories/batch` was missing).
 
-### What the Go port covers
-
-The Go port (`go/`) ships two static binaries (`houkai` CLI + `ai-houkai-mcp`
-MCP server) with no Python runtime, packaged as a Debian `.deb` and macOS
-tarballs. Beyond the asserted remote surface it also ports hybrid retrieval
-with the full ranking suite (RRF, MMR diversity/dedup, `min_cosine`,
-read-only/`explain` recall, created-based recency, multi-hop link decay, CJK
-tokenization), graph-proximity fusion and gated expansion, context packing
-with compression, reranking, TTL, point-in-time history, runtime metrics, the
-curation set, trash, pinned/trust/idempotent writes, tiered reflection, the
-retrieval-eval harness (metric-for-metric with Python, same gold-set format),
-decay/reflection with LLM summarizers, bulk ingest, collections, importance
-auto-assignment, installers for Claude Code / Cursor / OpenCode, a Bubble Tea
-TUI, and diagnostics (`houkai doctor` + `GET /ready`).
-
-Embeddings are delegated to Ollama (default), OpenAI or DigitalOcean rather
-than bundled sentence-transformers. The store is
-[chromem-go](https://github.com/philippgille/chromem-go) — not
-binary-compatible with ChromaDB, but the portable `.ahkai` format (§19)
-bridges the two.
-
-**CLI commands are deliberately not asserted.** The two CLIs legitimately
-differ — Python ships installers as console scripts, Go has `houkai install`
-and `houkai config` — so an equality assertion there would encode a false
-claim. Parity is asserted exactly where it is real.
+**CLI commands are deliberately not asserted.** The CLI is a convenience
+layer over the library, not a remote contract, so it is free to differ from
+the tool list.
 
 ---
 
@@ -2496,8 +2491,7 @@ claim. Parity is asserted exactly where it is real.
 no override, which made `sentence-transformers` (and therefore torch, ~2 GB
 installed) a mandatory dependency. That cost more than disk: no hosted
 embedder was reachable from Python at all, and every test had to load a real
-model — the Go port's suite ran in under a second because its embedder was
-injectable, while Python's took nearly six minutes.
+model, so the suite took nearly six minutes.
 
 Resolution order, most explicit first:
 
@@ -2643,9 +2637,8 @@ mis-tuned `min_score` is no longer unrecoverable.
 
 Entries are **appended** one gzip member at a time rather than rewritten, so
 binning N memories costs O(N) — the read-all-rewrite-all version made a
-400-memory prune take 2.16 s against 0.12 s. Both ports' readers (and Python's
-`gzip` module) consume concatenated members transparently, so a file written by
-either is readable by the other. A member truncated by a crash mid-append is
+400-memory prune take 2.16 s against 0.12 s. Python's `gzip` module consumes
+concatenated members transparently. A member truncated by a crash mid-append is
 skipped on read (it surfaces at the gzip layer, not as bad JSON), keeping the
 rest of the trash recoverable.
 
@@ -2657,7 +2650,7 @@ own (entries written before the field existed stay visible everywhere).
 resurrect one — restoring over it would be silently ignored by the backend
 while the snapshot was destroyed), and with several entries for one id it
 restores the newest snapshot, leaving older ones recoverable. Mutations are
-serialized (both ports) by a process-wide mutex plus, on POSIX, an exclusive
+serialized by a process-wide mutex plus, on POSIX, an exclusive
 flock on a lock file beside the trash: the file is shared read-modify-write
 state, and two stores rewriting it concurrently would lose whichever rewrite
 landed first. A failure to take the flock fails the mutation rather than
@@ -2736,11 +2729,9 @@ prepends, evaluated at `as_of` when given.
 The surfaces have to **say which happened**. A dedupe hit creates nothing, so
 `POST /memories` answers `200` with `stored: false` and the existing row (a new
 write stays `201`/`stored: true`), and the `remember` MCP tool returns the row
-with `stored: false`. Both ports reported every idempotent repeat as a fresh
+with `stored: false`. Every idempotent repeat used to be reported as a fresh
 write, so a client replaying its batch each session was told it had stored N new
-rows when it had stored none — and the Go REST port went further and answered
-`409` with an *empty* conflict list, turning the feature into a hard error
-against a store that already knew the fact. `409` is now reserved for an actual
+rows when it had stored none. `409` is reserved for an actual
 conflict rejection, which always carries its conflicts.
 `MemoryStore.find_by_content_hash(text)` is the public form of the lookup, so a
 caller can also ask before writing.
@@ -2751,12 +2742,33 @@ answers `200`), and intra-batch duplicates count once because they collapse to
 one row. Every input still maps to an entry in `ids` / `memories`, with
 duplicates sharing an id.
 
+### Validity window
+
+`valid_from` and `valid_until` record when a fact was true in the world, which
+is a different question from when the store learned it. Both default to `0`
+(unbounded on that end), so rows written before the fields existed are valid
+at every time. The interval is half-open, `[valid_from, valid_until)`: two
+facts that succeed one another can share a boundary instant without both
+being true at it. `valid_until` must be greater than `valid_from` when both
+are set.
+
+`recall`, `recall_pack` and the pinned prepend filter on it. Without `as_of`
+they return what is valid now. With `recall(as_of=T)` they return what was
+valid at `T`, and superseded memories are admitted to the pool first, because
+a superseded fact is exactly what "what was true then" should return.
+`state_at(T)` answers the other question, what the store contained at `T`,
+by replaying the journal (§18).
+
+The fields are set through `remember` and `edit` in the library, the MCP
+tools and the HTTP API; `as_of` is a recall knob on all three. The CLI has no
+flags for them yet.
+
 ---
 
 ## 28. Retrieval Evaluation
 
 `ai_houkai/eval.py` could score a ranking for months but was reachable from
-nothing — no CLI command, no MCP tool, no HTTP route, no Go port. The
+nothing — no CLI command, no MCP tool, no HTTP route. The
 consequence was that every ranking constant in the project (graph damping 0.5
 and 3 iterations, the β=0.20 lexical weight, the MMR defaults, the `graph`
 weight itself) was set by intuition, with no way to tell whether a change
@@ -2768,7 +2780,6 @@ Now wired to:
 |---|---|
 | CLI | `houkai eval <goldset.jsonl>` with ranking flags + `--json` |
 | MCP | the read-only `eval_recall` tool |
-| Go | `go/internal/eval` + `houkai eval`, metric-for-metric with Python |
 
 Gold sets are JSONL — one case per line, `#` comments and blank lines skipped —
 to preserve the stdlib-only ethos. `relevant_ids` accepts 8-char prefixes so a
@@ -2776,7 +2787,7 @@ set can be written by eye from `houkai list`; an **unresolvable id is an error,
 not a zero score**, because a typo would otherwise look exactly like a ranking
 regression.
 
-Recall runs with `touch=False` throughout (the Go adapter forces it), so
+Recall runs with `touch=False` throughout, so
 evaluating never perturbs access-count or recency — otherwise a second run of
 the same gold set would score against a mutated store. The `--json` output
 records the configuration under test alongside the scores, so numbers from two
@@ -2808,14 +2819,15 @@ One line per shipped capability; the numbered sections above explain the interna
 | **Graph-proximity fusion** | Opt-in `HybridWeights.graph` — PPR-lite spread over the link graph lifts candidates connected to strong hits; gated expansion (`ExpandSpec.rerank`) routes expanded nodes through the same dedup/MMR/top-k as primary hits |
 | **Reranking** | Pluggable second-stage `reranker` (e.g. a cross-encoder) rescores the candidate pool before the top-k cut |
 | **TTL / expiry** | Per-memory `ttl_seconds`/`expires_at` — expired memories hidden from recall, reclaimed by `purge_expired` |
+| **Validity window** | `valid_from`/`valid_until` on a memory + `recall(as_of=T)` — "what was true at T", separate from the journal's "what did we know at T" |
 | **History / point-in-time** | `history()` timeline per memory + `state_at()`/`get_at()` journal replay ("what did I know as of T?") |
-| **Runtime metrics** | `metrics()` — op counters (all mutators) + recall latency (avg/max + p50/p95/p99), via `GET /metrics` and the `metrics` MCP tool |
-| **Retrieval eval** | `houkai eval <goldset.jsonl>` + the `eval_recall` MCP tool — stdlib-only harness scoring recall/precision/MRR/MAP/nDCG against a gold set, in both ports |
+| **Runtime metrics** | `metrics()` — op counters (the core ops) + recall latency (avg/max + p50/p95/p99), via `GET /metrics` and the `metrics` MCP tool |
+| **Retrieval eval** | `houkai eval <goldset.jsonl>` + the `eval_recall` MCP tool — stdlib-only harness scoring recall/precision/MRR/MAP/nDCG against a gold set |
 | **Pluggable embedder** | `MemoryStore(embedding_function=…)` or `AI_HOUKAI_EMBEDDER=provider:model` — stdlib OpenAI-compatible / Ollama backends in `ai_houkai.embed`; the local sentence-transformers model is now the `[local]` extra, so the core install needs no torch |
 | **Full-corpus lexical recall** | Opt-in `lexical_index="corpus"` — pulls candidates whose text contains the query's tokens into the pool via Chroma's own `where_document`, so an exact-token match with a weak embedding is reachable at all. No second database |
 | **Curation** | `merge` (re-points incoming links) · `versions` · tag rename/merge/delete · `find_path` — graduated out of ai-houkai-service, which had been reaching through the library's private API |
 | **Trash** | Recoverable delete between `supersede` and `forget` — `trash` / `trash_list` / `trash_restore` / `trash_purge`; decay pruning routes here instead of hard-deleting |
-| **Pinned working set** | `pinned` memories lead `recall_pack`/`auto_context` inside the budget and are exempt from decay and eviction — a standing-instruction slot, so `importance` stops doing three jobs |
+| **Pinned working set** | `pinned` memories lead `recall_pack`/`auto_context` inside the budget and are exempt from decay — a standing-instruction slot, so `importance` stops doing three jobs |
 | **Idempotent writes** | `remember(idempotent=True)` dedupes by normalised-text content hash instead of writing a near-duplicate every session |
 | **Provenance trust** | `trust` = `trusted` / `reported` / `untrusted`, set at ingest boundaries; `recall(min_trust=…)` filters and the packer annotates untrusted lines |
 | **Tiered reflection** | `ReflectionEngine(types=…)` instead of episodic-only, with a `level` tag so reflections-of-reflections form a hierarchy under a `max_level` guard |
@@ -2834,12 +2846,10 @@ One line per shipped capability; the numbered sections above explain the interna
 | **HTTP/REST API** | `houkai serve` — stdlib JSON server (remember/recall/pack/links/history/metrics), `/health` + `/ready` probes, optional bearer-token auth |
 | **Diagnostics** | `houkai doctor` — active embedder probe (latency + dim), embed-dim guardrail, store/journal checks; `GET /ready` readiness endpoint (200/503, auth-exempt, minimal body, ~5 s cached) |
 | **CLI (`houkai`)** | 39 commands + 5 sub-groups — CRUD, graph, curation, trash, tags, maintenance, diagnostics, eval, I/O |
-| **Port parity, enforced** | `parity.json` is the single source of truth for the MCP tool list, HTTP routes and recall knobs; both ports assert against it in their own suites, so drift fails a build instead of going unnoticed |
+| **Surface manifest, enforced** | `parity.json` is the single source of truth for the MCP tool list, HTTP routes and recall knobs; the suite asserts the servers against it, so drift fails a build instead of going unnoticed |
 | **Multi-provider** | Claude · OpenAI · Ollama (local) agent examples |
 
 Related documents: the original proposals for hybrid retrieval, conflict
 detection and memory linking (all shipped) are archived in
-[PROPOSALS.md](../PROPOSALS.md); forward-looking recommendations live in
-[ROADMAP.md](ROADMAP.md); the Go port's internals are in
-[go/DESIGN.md](../go/DESIGN.md), and the original porting feasibility study in
-[GO_PORT_DESIGN.md](../GO_PORT_DESIGN.md).
+[PROPOSALS.md](PROPOSALS.md); forward-looking recommendations live in
+[ROADMAP.md](ROADMAP.md).

@@ -8,11 +8,8 @@ thirteen of them stale, two modules missing from the table entirely, and a
 without re-running the suite.
 
 The same went for the size of the remote surface: `parity.json` is the source
-of truth and both ports assert against it, but nothing checked the counts
-*written about* it, and three of `go/README.md`'s had sat at 22 tools through
-the growth to 41. This module covers the Python docs;
-`go/internal/parity/docs_test.go` covers the Go ones, because parity.json's
-rule is that each port asserts against the manifest in its own suite.
+of truth and the suite asserts against it, but nothing checked the counts
+*written about* it, and some had sat at 22 tools through the growth to 41.
 
 The prose is the part worth writing by hand; the counts are not. These tests
 hold the counts, so a new test module, a new case or a new tool fails here —
@@ -124,15 +121,9 @@ _ROUTE_CLAIM = re.compile(r"(?:(\d+)\s*HTTP\s+routes?\b|HTTP\s+routes?\s*\((\d+)
 def test_documented_surface_sizes_match_parity(doc: Path) -> None:
     """Prose quotes the size of the remote surface in a dozen places.
 
-    `parity.json` is the source of truth for the surface itself and both ports
-    assert against it — but nothing checked the counts *written about* it, and
-    three of go/README.md's had been left at 22 through the growth to 41.
-
-    Only this port's docs. parity.json states the rule for itself: each port
-    asserts against the manifest "in their own test suites, so neither CI job
-    needs the other toolchain". The Go docs are covered by the same check in
-    `go/internal/parity/docs_test.go`; reaching across from here also broke
-    concretely, because the hermetic Python image excludes the whole Go tree.
+    `parity.json` is the source of truth for the surface itself and the suite
+    asserts against it — but nothing checked the counts *written about* it,
+    and some had been left at 22 through the growth to 41.
     """
     parity = json.loads(_PARITY.read_text())
     text = doc.read_text()

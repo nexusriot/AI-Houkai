@@ -59,7 +59,7 @@ jobs:
         run: pytest -q -m "not needs_model"
 
   python-model:
-    # The ~29 tests whose assertions depend on real semantic similarity
+    # The 30 tests whose assertions depend on real semantic similarity
     # (conflict thresholds, reflection clustering, ranking quality). Split out
     # because it needs torch + a model download; the fast job above covers
     # everything else on every push.
@@ -121,42 +121,8 @@ jobs:
       - name: Test
         run: pytest -q functional_tests
 
-  go:
-    name: Go
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: go
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
-
-      - name: gofmt
-        run: |
-          unformatted=$(gofmt -l . | grep -v '^vendor/' || true)
-          if [ -n "$unformatted" ]; then
-            echo "::error::gofmt needs to run on:"
-            echo "$unformatted"
-            exit 1
-          fi
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Build
-        run: go build ./...
-
-      - name: Test
-        run: go test -race ./...
-
   parity:
-    name: Port parity
+    name: Surface manifest
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -168,24 +134,15 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
-
       - name: Install Python deps
         run: pip install -e ".[test]"
 
-      # Both ports assert their MCP tool list, HTTP routes and recall knobs
-      # against the shared parity.json. The per-port jobs above already run
-      # these; this job exists so a surface change shows up as a single
-      # unmistakable "Port parity" failure rather than two unrelated ones.
-      - name: Python surface vs parity.json
+      # The MCP tool list, HTTP routes and recall knobs are asserted against
+      # parity.json. The unit job above already runs this; the job exists so a
+      # surface change shows up as a single unmistakable "Surface manifest"
+      # failure.
+      - name: Surface vs parity.json
         run: pytest -q tests/test_parity.py
-
-      - name: Go surface vs parity.json
-        working-directory: go
-        run: go test ./internal/parity/ -v
 
       # The documentation quotes those same counts — and the test inventory —
       # in prose. tests/test_docs.py re-derives every one of them, so a

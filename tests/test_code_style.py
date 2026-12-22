@@ -17,9 +17,9 @@ should hold them:
 Scope notes, both learned from banners that slipped through an earlier pass:
 
   * The banner check reads every hand-maintained file with ``#``/``//``
-    comments, not just ``.py`` and ``.go``. The packaged
+    comments, not just ``.py``. The packaged
     ``etc/ai-houkai/config.toml`` grew eight banner blocks precisely because
-    it sat outside the old ``.py``/``.go`` net, and the ignore files and
+    it sat outside the old ``.py`` net, and the ignore files and
     ``requirements.txt`` were the next candidates for the same reason: they
     are hand-maintained, sectioned, and were outside it too. Markdown is
     deliberately excluded: there ``---`` is front matter or a real
@@ -67,7 +67,7 @@ _SKIP_DIRS = {".venv", "__pycache__", "build", "dist", ".git", "node_modules",
 # net — the packaged config.toml first, then the ignore files and the pinned
 # requirements, which are hand-maintained and sectioned exactly like the
 # config that grew eight banners.
-_COMMENTED = (".py", ".go", ".sh", ".yml", ".yaml", ".toml",
+_COMMENTED = (".py", ".sh", ".yml", ".yaml", ".toml",
               ".gitignore", ".dockerignore", "requirements.txt",
               "Makefile", "Dockerfile")
 

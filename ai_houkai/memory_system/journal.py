@@ -21,7 +21,7 @@ log = logging.getLogger(__name__)
 
 
 JournalOp = str  # "remember"|"forget"|"edit"|"supersede"|"restore"|"link"
-                 # |"unlink"|"reflect"|"decay"|"import"|"export"|"undo"
+                 # |"unlink"|"import"|"export"|"undo"|"nuke"|"rebuild_vectors"
 
 
 @dataclass(frozen=True)

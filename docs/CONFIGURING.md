@@ -67,7 +67,7 @@ curl -Lsf https://astral.sh/uv/install.sh | sh   # one-time install
 
 uv venv && uv pip install "ai-houkai[local]"      # project venv
 # or run a script without a persistent install:
-uv run --with ai-houkai python examples/pip_package_example.py
+uv run --with "ai-houkai[local]" python examples/pip_package_example.py
 ```
 
 ### Extras
@@ -151,7 +151,7 @@ summarizer = "ollama:llama3.1"   # optional; default extractive (no LLM)
 
 | Variable | Used by | Default / meaning |
 |---|---|---|
-| `AI_HOUKAI_PATH` | CLI, MCP, HTTP, examples | store directory (`./.chroma`) |
+| `AI_HOUKAI_PATH` | CLI, MCP, HTTP, examples | store directory. Unset: `./.chroma` for the MCP/HTTP servers and the library, `~/.ai_houkai/.chroma` (or `store_path` in config.toml) for the CLI |
 | `AI_HOUKAI_COLLECTION` | CLI, MCP, HTTP | collection name (`ai_houkai`) |
 | `AI_HOUKAI_EMBEDDER` | store | `provider:model` embedder spec (`local:all-MiniLM-L6-v2`) |
 | `AI_HOUKAI_EMBED_API_KEY` | store | embedder API key (falls back to `OPENAI_API_KEY` / `DIGITALOCEAN_API_KEY`) |
@@ -189,8 +189,9 @@ library- and HTTP-only until recently: an MCP client could not reach RRF, MMR,
 dedup, the relevance gate or graph fusion at all, which is the drift
 `parity.json` now guards against.)
 
-`remember`/`edit` accept a TTL (`ttl_seconds`/`expires_at`), and `remember`
-also takes `pinned`, `trust` and `idempotent`.
+`remember` accepts a TTL (`ttl_seconds`/`expires_at`) and `edit` accepts
+`expires_at`. Both take `pinned`, `trust`, `valid_from` and `valid_until`;
+`remember` also takes `idempotent`, and `recall`/`recall_pack` take `as_of`.
 `history`/`state_at`/`get_at` replay the audit journal for point-in-time
 queries; `metrics` reports op counters + recall latency percentiles;
 `eval_recall` scores a gold set read-only; `nuke` is guarded behind
@@ -463,7 +464,7 @@ engine = ReflectionEngine(store, similarity_threshold=0.75)
 
 engine.clusters()                    # inspect clusters
 engine.reflect(dry_run=True)         # preview
-engine.reflect(consolidate=True)     # create summaries + delete sources
+engine.reflect(consolidate=True)     # create summaries + supersede sources ("hard" deletes them)
 ```
 
 By default an extractive summarizer is used (no LLM — most-important
@@ -798,7 +799,7 @@ houkai --help
 
 All commands accept `--store PATH` / `--collection NAME` (or env vars
 `AI_HOUKAI_PATH` / `AI_HOUKAI_COLLECTION`) to target any store.
-IDs can be abbreviated to any unique 8-character prefix.
+IDs can be abbreviated to any unique prefix (listings show 8 characters).
 
 ### Core commands
 
@@ -894,7 +895,7 @@ houkai versions 72be7903
 # Tag curation across the whole collection
 houkai tags list
 houkai tags rename ops operations
-houkai tags merge infra platform --into infrastructure
+houkai tags merge infrastructure infra platform    # <into> <sources...>
 houkai tags delete stale
 
 # Shortest undirected link path between two memories
@@ -930,7 +931,7 @@ houkai trash purge --older-than 30 --yes
 houkai remember "ALWAYS run make lint before pushing" --pin --type procedural
 
 # Trust: provenance tier for anything that did not come from the user.
-houkai ingest notes.md --trust reported
+houkai remember "The API is versioned at /api/v1/" --trust reported
 houkai recall "deploy" --min-trust trusted
 
 # Idempotent: dedupe by normalised-text content hash instead of writing a
@@ -1055,11 +1056,11 @@ If a rebuild fails part-way, its archive is kept and named in the error, and
 ### Audit journal
 
 Every mutation (`remember`, `forget`, `edit`, `supersede`, `restore`,
-`link`, `unlink`, `import`, `export`, `reflect`, `decay`, `undo`) is
+`link`, `unlink`, `import`, `export`, `undo`, `nuke`, `rebuild_vectors`) is
 appended to an append-only JSONL journal next to the store (`journal.log`,
 rotated and gzipped at 64 MB, 90-day retention by default). Entries
 carry the actor (`cli` / `mcp` / `http` / `reflection` / `decay` /
-`import` / `lib`) plus `before`/`after` snapshots where applicable.
+`curation` / `trash` / `purge` / `ingest` / `import` / `lib`) plus `before`/`after` snapshots where applicable.
 
 Journal entries carry a `scope` derived from the canonical absolute store
 path and collection name. History, replay, journal commands and undo only
@@ -1151,7 +1152,11 @@ this report; they do not mutate the store.
 
 ### Output formats
 
-Every listing command accepts `--format auto|rich|tsv|json`.
+`recall`, `list`, `neighbors`, `stats` and `collections list` accept
+`--format auto|rich|tsv|json`. `pack` and `auto-context` take
+`--format text|json`, `graph` takes `--format ascii|dot|json`, and the
+inspection commands (`history`, `versions`, `tags list`, `trash list`,
+`metrics`, `state-at`, `get-at`, `path`, `doctor`) take `--json`.
 - **auto** — rich table on a TTY, TSV otherwise (pipe-safe).
 - **json** — structured JSON array; pair with `jq` for scripting.
 - `NO_COLOR=1` disables colour in rich output.
@@ -1160,7 +1165,7 @@ Every listing command accepts `--format auto|rich|tsv|json`.
 
 `ai_houkai.eval` is a dependency-free (stdlib-only) harness for scoring
 retrieval quality against a gold set. It is reachable from the library, the
-CLI, MCP **and the Go port** — which matters because every ranking constant in
+CLI and MCP — which matters because every ranking constant in
 the project (the graph damping and iteration count, the β=0.20 lexical weight,
 the MMR defaults) was otherwise set by intuition with no way to measure a
 change.
@@ -1179,8 +1184,8 @@ houkai eval gold.jsonl --json          # for CI / A/B scripting
 ```
 
 The `--json` output records the config under test alongside the scores, so
-numbers from two runs are attributable. The same gold-set format works with the
-Go port's `houkai eval` and with the read-only `eval_recall` MCP tool.
+numbers from two runs are attributable. The same gold-set format works with
+the read-only `eval_recall` MCP tool.
 
 ```python
 from ai_houkai.eval import EvalCase, evaluate
@@ -1246,9 +1251,11 @@ OLLAMA_MODEL=llama3.1 python examples/02_ollama_local_network.py
 
 | Env var | Default |
 |---|---|
-| `OLLAMA_BASE_URL` | `http://localhost:11434/v1` |
-| `OLLAMA_MODEL` | `llama3.1` |
-| `AI_HOUKAI_PATH` | `./.chroma` |
+| `OLLAMA_HOST` | `127.0.0.1` |
+| `OLLAMA_PORT` | `11434` |
+| `OLLAMA_MODEL` | `nexusriot/gemma-4-abliterated:e2b` |
+| `OLLAMA_TIMEOUT` | `10` (seconds) |
+| `AI_HOUKAI_PATH` | a fresh temporary directory |
 
 ### 03 · Claude Desktop (MCP)
 

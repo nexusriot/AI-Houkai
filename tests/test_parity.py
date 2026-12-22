@@ -1,12 +1,12 @@
-"""The Python remote surface must match parity.json (C).
+"""The remote surface must match parity.json (C).
 
-parity.json is the single source of truth shared with the Go port, which
-asserts against the same file in go/internal/parity. Neither CI job needs the
-other toolchain, and a surface added to only one port fails that port's build.
+parity.json is the single source of truth for the MCP tool list, the HTTP
+routes and the recall knobs, so a surface added without updating it fails the
+build.
 
-This is the guard for the A1 class of bug: the Python MCP `recall` had silently
-fallen behind the Go one by five ranking knobs, and nothing noticed because
-nothing compared them.
+This is the guard for the A1 class of bug: the MCP `recall` had silently
+lacked five ranking knobs, and nothing noticed because nothing compared it
+against a declared surface.
 """
 
 from __future__ import annotations

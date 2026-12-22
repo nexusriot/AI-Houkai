@@ -149,9 +149,8 @@ def content_hash(text: str) -> str:
     of) the vector conflict scan.
     """
     normalised = " ".join(text.lower().split())
-    # SHA-256 truncated to 16 bytes: stdlib in both ports, so a hash written by
-    # the Python store is recognised by the Go one and vice versa. (blake2b
-    # would need golang.org/x/crypto, which the Go port does not depend on.)
+    # SHA-256 truncated to 16 bytes (32 hex chars): stdlib, and short enough to
+    # sit in metadata on every row.
     return hashlib.sha256(normalised.encode("utf-8")).hexdigest()[:32]
 
 
@@ -804,10 +803,8 @@ def extract_key_phrases(task: str, max_phrases: int = 3) -> list[str]:
 
     ``max_phrases`` must be >= 0 (0 = the task alone). A negative cap used to be
     fed straight to a list slice, so it silently dropped the *last* ``|n|``
-    phrases — a different result for every task length, and the opposite of what
-    the Go port did with the same input (it read a negative as "no cap"). Two
-    ports disagreeing on a public function is worse than either answer, so it is
-    now rejected on both, like every other out-of-range scalar here.
+    phrases — a different result for every task length. It is now rejected,
+    like every other out-of-range scalar here.
     """
     if max_phrases < 0:
         raise ValueError(f"max_phrases must be >= 0 — got {max_phrases}")
@@ -2890,7 +2887,7 @@ class MemoryStore(CurationMixin):
     ) -> "ExportSummary":
         """Stream the collection to a gzipped JSONL `.ahkai` file.
 
-        See PROPOSALS.md §2 for the format. Memories are written in
+        See docs/DESIGN.md §19 for the format. Memories are written in
         ``created_at`` ascending order so two exports of the same store
         produce byte-identical files modulo the header timestamp.
         """

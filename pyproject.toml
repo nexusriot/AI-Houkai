@@ -106,7 +106,7 @@ ai-houkai-mcp = "ai_houkai.mcp_server.server:run"
 #           AI_HOUKAI_HTTP_PORT, AI_HOUKAI_HTTP_TOKEN
 ai-houkai-serve = "ai_houkai.http_server.server:run"
 
-# Register the MCP server with Claude Code (~/.claude/settings.json)
+# Register the MCP server with Claude Code (~/.claude.json, or .mcp.json with --project)
 ai-houkai-install-claude-code = "ai_houkai.installers.claude_code:_main"
 
 # Register the MCP server with Cursor (~/.cursor/mcp.json)

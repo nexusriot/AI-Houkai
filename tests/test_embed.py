@@ -2,8 +2,7 @@
 
 Python previously hard-wired SentenceTransformerEmbeddingFunction with no
 override, so the library could not run without torch, could not use a hosted
-embedder, and could not be tested without loading a real model — while the Go
-port had injected `embed.Embedder` all along.
+embedder, and could not be tested without loading a real model.
 
 The HTTP-speaking embedders are exercised against a local stub server, never
 a real provider.

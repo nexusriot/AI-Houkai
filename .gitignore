@@ -8,15 +8,12 @@ __pycache__/
 *.egg-info/
 .eggs/
 
-# Build & distribution (incl. go/dist/ .deb packages and binaries)
+# Build & distribution
 build/
 dist/
 *.whl
 *.tar.gz
 MANIFEST
-
-# Go binaries
-go/bin/
 
 # Virtual environments
 .venv/
@@ -25,10 +22,9 @@ env/
 .env
 
 # Memory stores and their sidecar files.
-# A store at ./.chroma (the Python default) or a project-local ./.ai_houkai
-# (the Go README's per-project layout) keeps its journal, trash, rebuild
-# backup, maintenance state and Go backups *beside* the store directory, i.e.
-# in the repo root when run from here.
+# A store at ./.chroma (the default) or a project-local ./.ai_houkai keeps
+# its journal, trash, rebuild backup and maintenance state *beside* the store
+# directory, i.e. in the repo root when run from here.
 .chroma/
 *.chroma/
 .ai_houkai/

@@ -121,12 +121,10 @@ class TestEvaluateHarness:
         assert "mixed" in res.summary()
 
 
-# Golden metric values, duplicated verbatim in go/internal/eval/eval_test.go
-# (TestPortParityGoldenValues). The eval harness's whole purpose is measuring
-# ranking changes, so the two ports disagreeing by even a rounding step would
-# make a cross-port comparison meaningless. Any change to these numbers must be
-# made in both files, deliberately.
-PORT_PARITY_GOLDEN = [
+# Golden metric values. The eval harness's whole purpose is measuring ranking
+# changes, so a metric drifting by even a rounding step would make comparing
+# two runs meaningless. Any change to these numbers must be deliberate.
+GOLDEN_METRICS = [
     # (retrieved, relevant, k, recall, precision, rr, ap, ndcg)
     (["a", "x", "b", "y"], ["a", "b"], 4,
      1.000000, 0.500000, 1.000000, 0.833333, 0.919721),
@@ -143,12 +141,13 @@ PORT_PARITY_GOLDEN = [
 ]
 
 
-class TestPortParityGoldenValues:
+class TestGoldenMetricValues:
     @pytest.mark.parametrize(
         "retrieved,relevant,k,want_recall,want_precision,want_rr,want_ap,want_ndcg",
-        PORT_PARITY_GOLDEN)
-    def test_matches_the_go_port(self, retrieved, relevant, k, want_recall,
-                                 want_precision, want_rr, want_ap, want_ndcg):
+        GOLDEN_METRICS)
+    def test_matches_the_golden_values(self, retrieved, relevant, k,
+                                       want_recall, want_precision, want_rr,
+                                       want_ap, want_ndcg):
         assert recall_at_k(retrieved, relevant, k) == pytest.approx(
             want_recall, abs=1e-6)
         assert precision_at_k(retrieved, relevant, k) == pytest.approx(

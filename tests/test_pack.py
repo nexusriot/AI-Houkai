@@ -251,8 +251,7 @@ class TestFanoutQueries:
 
     def test_a_negative_cap_is_rejected_not_reinterpreted(self):
         # It used to reach a list slice, so `-3` silently dropped the LAST three
-        # phrases — a different answer for every task length, and the opposite
-        # of what Go did with the same input ("no cap").
+        # phrases — a different answer for every task length.
         with pytest.raises(ValueError, match="max_phrases"):
             extract_key_phrases("deploy the service", max_phrases=-1)
         with pytest.raises(ValueError, match="max_phrases"):

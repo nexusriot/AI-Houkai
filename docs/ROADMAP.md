@@ -1,7 +1,7 @@
 # AI-Houkai — Roadmap & Recommendations
 
 Forward-looking feature recommendations for AI-Houkai, grounded in a deep read
-of the current codebase (Python canonical + Go port) and a competitive scan of
+of the current codebase and a competitive scan of
 comparable agent-memory systems (Mem0, Zep/Graphiti, Letta/MemGPT, LangMem,
 cognee).
 
@@ -12,17 +12,16 @@ the shipped code to avoid re-proposing existing behaviour; see
 ## Guiding constraints
 
 Any item below is expected to honour the same three constraints that shaped the
-original [PROPOSALS.md](../PROPOSALS.md):
+original [PROPOSALS.md](PROPOSALS.md):
 
 - **No new infra by default** — stay on ChromaDB + sentence-transformers +
   stdlib. New dependencies must be optional and justified.
 - **Backwards compatible** — old stores load unchanged; new metadata fields
   default to neutral values.
 - **Off by default** — anything that changes ranking or write behaviour is
-  opt-in, and the Python and Go ports stay at parity.
+  opt-in.
 
-Effort key: **S** ≈ ½–1 day · **M** ≈ 2–4 days · **L** ≈ ≥1 week (roughly
-doubled by the two-port parity requirement).
+Effort key: **S** ≈ ½–1 day · **M** ≈ 2–4 days · **L** ≈ ≥1 week.
 
 ---
 
@@ -32,12 +31,12 @@ doubled by the two-port parity requirement).
 
 | Feature | Notes |
 |---|---|
-| **Full MCP ranking surface** | `recall`/`recall_pack`/`auto_context` now expose `fusion`, `diversity`, `dedup_threshold`, `min_cosine`, `graph`, `lexical_index`, `min_trust`, `touch`, `header` and flat `expand_*` knobs in **both** ports. Three cycles of retrieval work had been invisible to MCP clients. |
+| **Full MCP ranking surface** | `recall`/`recall_pack`/`auto_context` now expose `fusion`, `diversity`, `dedup_threshold`, `min_cosine`, `graph`, `lexical_index`, `min_trust`, `touch`, `header` and flat `expand_*` knobs. Three cycles of retrieval work had been invisible to MCP clients. |
 | **Public `get()`** | `_get_by_id` promoted (alias kept), plus `AsyncMemoryStore.get` and an MCP `get` tool. |
 | **Surface coverage** | MCP 23→41 tools, HTTP 24→41 routes, CLI 30→39 commands. `undo` was the sharpest gap: the append-only journal is the project's differentiator and undo was reachable only from a local shell. |
 | **Pluggable embedder** (§24) | `embedding_function=` seam + `AI_HOUKAI_EMBEDDER`, stdlib OpenAI-compatible/Ollama backends, `sentence-transformers` moved to a `[local]` extra, `ai_houkai.testing.FakeEmbedder`. |
-| **CI + enforced parity** (§23) | `.github/workflows/{ci,release}.yml`; `parity.json` asserted by both ports; a fast suite that needs no torch. |
-| **Eval harness wired** (§28) | `houkai eval`, the `eval_recall` MCP tool, and a Go port. Ranking constants are now measurable. |
+| **CI + enforced surface manifest** (§23) | `.github/workflows/{ci,release}.yml`; `parity.json` asserted by the suite; a fast suite that needs no torch. |
+| **Eval harness wired** (§28) | `houkai eval` and the `eval_recall` MCP tool. Ranking constants are now measurable. |
 | **Full-corpus lexical recall** (§25) | `lexical_index="corpus"` via Chroma's `where_document`, plus a Chroma-native range query for `purge_expired`. A SQLite FTS index was measured against it and rejected — see §25 for the numbers and the trade. |
 | **Curation + trash** (§26) | `merge`/`versions`/tag ops/`find_path` graduated out of ai-houkai-service; recoverable delete between `supersede` and `forget`, with decay pruning routed through it. |
 | **Tiered reflection** | `ReflectionEngine(types=…)` instead of episodic-only, with a `level` tag and `max_level` guard so reflections-of-reflections form a hierarchy. |
@@ -51,7 +50,7 @@ doubled by the two-port parity requirement).
 | **Gated graph expansion** (`ExpandSpec.rerank`) | Expanded neighbours can be merged into the pool *before* `min_cosine`/dedup/MMR/top-k. |
 | **`houkai doctor` + `GET /ready`** | Active embedder probe (latency + dim), embed-dim guardrail, store/journal checks. |
 | **Batch write & embed** (`remember_many`) | `ceil(N/batch_size)` encode passes instead of N. |
-| **Metrics** | Real p50/p95/p99 percentiles over a bounded sample ring, plus counters on every mutator. Only the Prometheus exposition format and per-stage latency remain (below). |
+| **Metrics** | Real p50/p95/p99 percentiles over a bounded sample ring, plus counters on the core ops. Only the Prometheus exposition format and per-stage latency remain (below). |
 
 ---
 
@@ -65,8 +64,8 @@ string metadata fields (default `""` = global), thread them through
 index then serves many users/agents (Mem0-style scoping) — and it unlocks
 per-scope quotas, stats, GDPR erasure, and agent hand-off.
 - **Watch-out:** Chroma equality won't match legacy rows lacking the key —
-  backfill once or filter client-side (as the Go port already does); keep both
-  ports' "missing key = unscoped" semantics identical.
+  backfill once or filter client-side, keeping "missing key = unscoped"
+  semantics.
 - **Sequencing:** worth pairing with Tier 1 #2 — scoping multiplies whatever
   scans remain, so denormalising the link edges first keeps the cost bounded.
 
@@ -78,8 +77,7 @@ ten neighbours is eleven full loads. `merge`'s incoming-link re-pointing and
 `find_path` pay the same cost.
 
 Record the edge on both sides (`a → b` also stored as an inbound entry on `b`)
-and the reverse lookup becomes a plain `get`. No index, no second database, and
-both ports get it from the same data-model change.
+and the reverse lookup becomes a plain `get`. No index, no second database.
 - **Watch-out:** the two halves must stay consistent under `unlink`, `forget`,
   `merge` and `undo`; a migration pass has to backfill existing stores, and the
   scan fallback should stay for a store whose inbound fields are absent.
@@ -91,7 +89,7 @@ both ports get it from the same data-model change.
 | Feature | V/Fit/Eff | Sketch |
 |---|---|---|
 | **Conversation fact-distillation ingest** | 4/4/M | `distill_turns()` extracts atomic facts from raw dialogue, then routes each via ADD/UPDATE/MERGE/NOOP with a dry-run plan. ~70% new extraction; MERGE reuses `remember(on_conflict="supersede")`. |
-| **Bi-temporal validity** (`valid_from`/`valid_until` + `recall(as_of=T)`) | 4/5/M | "What was true at T", distinct from the transaction-time journal. Critical subtlety: `as_of` on a past T must override superseded-hiding for in-interval memories. Contrast clearly with `state_at` ("as of when we *knew*"). |
+| **CLI flags for the validity window** | 2/5/S | `valid_from`/`valid_until` and `recall(as_of=T)` shipped in the library, MCP and HTTP (DESIGN §27); `houkai remember`/`edit`/`recall` have no `--valid-from`/`--valid-until`/`--as-of` yet. |
 | **Entity extraction + entity-overlap channel** | 4/4/M | Store extracted entities like `tags`; add an entity-overlap term (`weight_entity=0.0` default → no-op) and a `recall(entity=…)` filter. |
 | **Full graph-proximity tuning** (follow-up to the shipped fusion) | 3/4/M | Empirically tune damping / iteration count / default `graph` weight — now actually possible, since `houkai eval` / `eval_recall` exist (§28). Document a recommended profile. |
 
