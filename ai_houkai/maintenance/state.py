@@ -5,13 +5,14 @@ Saved as JSON at ~/.ai_houkai/maintenance.state.json (configurable).
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+from ai_houkai.sidecar import store_key
 
 
 def state_path_for(state_path: str | Path, store: Any) -> str:
@@ -32,8 +33,7 @@ def state_path_for(state_path: str | Path, store: Any) -> str:
     collection = getattr(store, "collection_name", None)
     if not store_path or not collection:
         return str(p)
-    ident = f"{os.path.realpath(os.path.expanduser(str(store_path)))}\n{collection}"
-    key = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:12]
+    key = store_key(store_path, collection)
     return str(p.with_name(f"{p.stem}.{key}{p.suffix or '.json'}"))
 
 

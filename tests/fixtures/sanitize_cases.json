@@ -1,0 +1,11 @@
+[
+  {"name": "short text is untouched", "raw": "how do we deploy", "clean": "how do we deploy", "method": "passthrough"},
+  {"name": "surrounding whitespace only", "raw": "   how do we deploy \n", "clean": "how do we deploy", "method": "passthrough"},
+  {"name": "empty", "raw": "", "clean": "", "method": "passthrough"},
+  {"name": "whitespace only", "raw": " \n\t ", "clean": "", "method": "passthrough"},
+  {"name": "last question wins", "pad": 300, "raw": "\nWho owns billing?\nHow do we roll back a release?", "clean": "How do we roll back a release?", "method": "question_extraction"},
+  {"name": "question before trailing prose", "pad": 300, "raw": "\nHow do we roll back a release? Thanks in advance.", "clean": "How do we roll back a release?", "method": "question_extraction"},
+  {"name": "fullwidth question mark", "pad": 300, "raw": "\n以下是背景。我们如何回滚到上一个发布的版本？", "clean": "我们如何回滚到上一个发布的版本？", "method": "question_extraction"},
+  {"name": "question too short falls through", "pad": 300, "raw": "\nExplain the rollback procedure in detail\nok?", "clean": "Explain the rollback procedure in detail", "method": "tail_sentence"},
+  {"name": "last line without a question", "pad": 300, "raw": "\nExplain the rollback procedure in detail", "clean": "Explain the rollback procedure in detail", "method": "tail_sentence"}
+]

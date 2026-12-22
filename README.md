@@ -27,6 +27,10 @@ ai-houkai-install-cursor --install             # Cursor
 ai-houkai-install-opencode --install           # OpenCode
 ```
 
+For Claude Code, `ai-houkai-install-claude-code --install --hooks` also saves a
+checkpoint as you work and opens each session with what matters
+([details](docs/CONFIGURING.md#session-hooks-claude-code)).
+
 Optional environment for the server:
 
 | Variable | Default |
@@ -39,6 +43,8 @@ Optional environment for the server:
 ```bash
 houkai remember "Never push directly to main" --type procedural
 houkai recall "git workflow" -k 3
+houkai ingest notes.md                            # repeat it: only changes are written
+houkai fact assert gateway status deprecated      # ends the previous status
 ```
 
 ```python

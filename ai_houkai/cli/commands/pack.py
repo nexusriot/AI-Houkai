@@ -6,7 +6,48 @@ from typing import Optional
 import typer
 
 from ai_houkai.cli import output as out
+from ai_houkai.memory_system import PackResult
 from ai_houkai.timeparse import parse_timestamp
+
+
+def _print_pack(result: PackResult, fmt: str) -> None:
+    """Emit a packed block: the text to stdout, a one-line summary to stderr."""
+    if fmt == "json":
+        typer.echo(json.dumps(
+            {
+                "text": result.text,
+                "used_tokens": result.used_tokens,
+                "budget": result.budget,
+                "truncated": result.truncated,
+                "items": [
+                    {
+                        "id": p.memory.id,
+                        "text": p.memory.text,
+                        "type": p.memory.type,
+                        "tags": p.memory.tags,
+                        "importance": p.memory.importance,
+                        "score": round(p.score, 4),
+                        "tokens": p.tokens,
+                    }
+                    for p in result.items
+                ],
+                **({"fenced": True, "overhead_tokens": result.overhead_tokens}
+                   if result.fenced else {}),
+            },
+            indent=2,
+        ))
+        return
+
+    if not result.items:
+        typer.echo("No memories found.", err=True)
+        return
+
+    typer.echo(result.text)
+    summary = (
+        f"[{len(result.items)} memories · {result.used_tokens}/{result.budget} tokens"
+        f"{' · truncated' if result.truncated else ''}]"
+    )
+    typer.echo(summary, err=True)
 
 
 def pack(
@@ -29,6 +70,16 @@ def pack(
     min_trust: Optional[str] = typer.Option(
         None, "--min-trust",
         help="trusted|reported|untrusted — keep only memories at least this trusted"),
+    sanitize_query: bool = typer.Option(
+        False, "--sanitize-query",
+        help="Reduce a pasted prompt to the question it contains before searching"),
+    fence: bool = typer.Option(
+        False, "--fence",
+        help="Enclose the block in a content-derived tag marking it as recorded data"),
+    entity: Optional[str] = typer.Option(
+        None, "--entity", help="Only memories that mention this name"),
+    context: int = typer.Option(
+        0, "--context", min=0, help="Neighbouring chunks to show around an ingested hit"),
     fmt: str = typer.Option("text", "--format", "-f", help="text|json"),
 ) -> None:
     """Assemble the most relevant memories into a token-budgeted context block.
@@ -59,42 +110,13 @@ def pack(
             max_items=max_items,
             include_superseded=include_superseded,
             header=header,
+            sanitize_query=sanitize_query,
+            fence=fence,
+            entity=entity,
+            context=context,
         )
 
-    if fmt == "json":
-        typer.echo(json.dumps(
-            {
-                "text": result.text,
-                "used_tokens": result.used_tokens,
-                "budget": result.budget,
-                "truncated": result.truncated,
-                "items": [
-                    {
-                        "id": p.memory.id,
-                        "text": p.memory.text,
-                        "type": p.memory.type,
-                        "tags": p.memory.tags,
-                        "importance": p.memory.importance,
-                        "score": round(p.score, 4),
-                        "tokens": p.tokens,
-                    }
-                    for p in result.items
-                ],
-            },
-            indent=2,
-        ))
-        return
-
-    if not result.items:
-        typer.echo("No memories found.", err=True)
-        return
-
-    typer.echo(result.text)
-    summary = (
-        f"[{len(result.items)} memories · {result.used_tokens}/{result.budget} tokens"
-        f"{' · truncated' if result.truncated else ''}]"
-    )
-    typer.echo(summary, err=True)
+    _print_pack(result, fmt)
 
 
 def auto_context(
@@ -108,6 +130,12 @@ def auto_context(
         help="Absolute relevance floor per fan-out query (off-topic tasks inject nothing)",
     ),
     header: str = typer.Option("## Relevant memory", "--header", help="Block header (empty string to omit)"),
+    sanitize_query: bool = typer.Option(
+        False, "--sanitize-query",
+        help="Reduce a pasted prompt to the question it contains before searching"),
+    fence: bool = typer.Option(
+        False, "--fence",
+        help="Enclose the block in a content-derived tag marking it as recorded data"),
     fmt: str = typer.Option("text", "--format", "-f", help="text|json"),
 ) -> None:
     """Build a context block by fanning recall out over multiple task angles.
@@ -127,39 +155,8 @@ def auto_context(
             mode=mode,
             min_cosine=min_cosine,
             header=header,
+            sanitize_query=sanitize_query,
+            fence=fence,
         )
 
-    if fmt == "json":
-        typer.echo(json.dumps(
-            {
-                "text": result.text,
-                "used_tokens": result.used_tokens,
-                "budget": result.budget,
-                "truncated": result.truncated,
-                "items": [
-                    {
-                        "id": p.memory.id,
-                        "text": p.memory.text,
-                        "type": p.memory.type,
-                        "tags": p.memory.tags,
-                        "importance": p.memory.importance,
-                        "score": round(p.score, 4),
-                        "tokens": p.tokens,
-                    }
-                    for p in result.items
-                ],
-            },
-            indent=2,
-        ))
-        return
-
-    if not result.items:
-        typer.echo("No memories found.", err=True)
-        return
-
-    typer.echo(result.text)
-    summary = (
-        f"[{len(result.items)} memories · {result.used_tokens}/{result.budget} tokens"
-        f"{' · truncated' if result.truncated else ''}]"
-    )
-    typer.echo(summary, err=True)
+    _print_pack(result, fmt)

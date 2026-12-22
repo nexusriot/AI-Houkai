@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import typer
 
 from ai_houkai.cli.config import load_maintenance
+from ai_houkai.hooks.config import load_hooks
 from ai_houkai.maintenance.daemon import (
     get_pid,
     is_alive,
@@ -31,6 +32,7 @@ from ai_houkai.maintenance.durations import format_duration
 from ai_houkai.maintenance.scheduler import MaintenanceScheduler
 from ai_houkai.maintenance.state import MaintenanceState, state_path_for
 from ai_houkai.memory_system.summarizers import build_summarizer
+from ai_houkai.spool import hold_presence
 
 maintenance_app = typer.Typer(
     name="maintenance",
@@ -61,6 +63,8 @@ def _make_scheduler(store, mcfg) -> MaintenanceScheduler:
         reflect_apply=mcfg.reflect_apply,
         reflect_consolidate=mcfg.reflect_consolidate,
         summarizer=summarizer,
+        wakeup_token_budget=load_hooks().wakeup_token_budget,
+        autolink_apply=mcfg.autolink_apply,
     )
 
 
@@ -112,6 +116,11 @@ def tick_cmd(ctx: typer.Context) -> None:
     if purge_error:
         typer.echo(f"  Purge error: {purge_error}", err=True)
 
+    if result.autolink_error:
+        typer.echo(f"  Auto-link error: {result.autolink_error}", err=True)
+    if result.spool_error:
+        typer.echo(f"  Spool error: {result.spool_error}", err=True)
+
     if result.decay_error or result.reflect_error or purge_error:
         raise typer.Exit(1)
 
@@ -144,7 +153,9 @@ def run_cmd(ctx: typer.Context) -> None:
     signal.signal(signal.SIGINT, _handle_term)
 
     sched = _make_scheduler(store, mcfg)
-    sched.run_forever(stop)
+    # Tells a client hook that somebody will drain its queue.
+    with hold_presence(store.path, store.collection_name):
+        sched.run_forever(stop)
 
 
 @maintenance_app.command("start")

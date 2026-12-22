@@ -1,0 +1,52 @@
+{
+  "built_at": 1766400000.0,
+  "embedder": "all-MiniLM-L6-v2",
+  "dim": 384,
+  "configs": {
+    "semantic": {
+      "recall_at_k": 0.922619,
+      "precision_at_k": 0.296429,
+      "mrr": 0.956845,
+      "map": 0.88378,
+      "ndcg_at_k": 0.933965,
+      "hit_rate_at_k": 0.982143,
+      "no_result_accuracy": 1.0
+    },
+    "hybrid": {
+      "recall_at_k": 0.922619,
+      "precision_at_k": 0.296429,
+      "mrr": 0.947917,
+      "map": 0.865625,
+      "ndcg_at_k": 0.930905,
+      "hit_rate_at_k": 0.982143,
+      "no_result_accuracy": 1.0
+    },
+    "hybrid+rrf": {
+      "recall_at_k": 0.925595,
+      "precision_at_k": 0.296429,
+      "mrr": 0.925595,
+      "map": 0.822718,
+      "ndcg_at_k": 0.8981,
+      "hit_rate_at_k": 0.982143,
+      "no_result_accuracy": 1.0
+    },
+    "hybrid+entity": {
+      "recall_at_k": 0.922619,
+      "precision_at_k": 0.296429,
+      "mrr": 0.938988,
+      "map": 0.861161,
+      "ndcg_at_k": 0.923545,
+      "hit_rate_at_k": 0.982143,
+      "no_result_accuracy": 1.0
+    },
+    "hybrid+cards": {
+      "recall_at_k": 0.922619,
+      "precision_at_k": 0.296429,
+      "mrr": 0.947917,
+      "map": 0.865625,
+      "ndcg_at_k": 0.930905,
+      "hit_rate_at_k": 0.982143,
+      "no_result_accuracy": 1.0
+    }
+  }
+}

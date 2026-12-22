@@ -27,6 +27,13 @@ class Config:
     default_type: str
     default_importance: float | str   # a float, or "auto" → heuristic scorer
     editor: str
+    auto_entities: bool = False       # record the names each memory mentions
+
+
+@dataclass
+class LLMConfig:
+    model: str | None                 # "provider:model"
+    allow_external: bool              # may memory text leave this machine
 
 
 @dataclass
@@ -57,6 +64,8 @@ class MaintenanceConfig:
     # 0 keeps them forever. Defaulted so an existing constructor keeps working —
     # a new config field must not break callers.
     trash_ttl_days: float = 30.0
+    # Link memories that share names on the reflect schedule, without review.
+    autolink_apply: bool = False
 
 
 def _resolve_importance(value: object) -> float | str:
@@ -109,6 +118,19 @@ def load() -> Config:
             file_cfg.get("default_importance", 0.5)
         ),
         editor=file_cfg.get("editor") or os.environ.get("EDITOR", "nano"),
+        auto_entities=bool(file_cfg.get("auto_entities", False)),
+    )
+
+
+def load_llm() -> LLMConfig:
+    table: dict = {}
+    if _CONFIG_FILE.exists():
+        with open(_CONFIG_FILE, "rb") as f:
+            table = tomllib.load(f).get("llm", {})
+    return LLMConfig(
+        model=os.environ.get("AI_HOUKAI_LLM") or table.get("model") or None,
+        # Only a real true counts: agreeing by typo is not agreeing.
+        allow_external=table.get("allow_external") is True,
     )
 
 
@@ -151,4 +173,5 @@ def load_maintenance() -> MaintenanceConfig:
         reflect_consolidate=_resolve_consolidate(
             reflect_cfg.get("consolidate", "soft")
         ),
+        autolink_apply=m.get("autolink", {}).get("apply") is True,
     )

@@ -19,10 +19,10 @@ Routes (all JSON in / JSON out):
     GET    /memories/{id}/at?ts=           reconstruct one memory as of a past time
     GET    /state_at?ts=                   reconstruct all live memories as of a past time
     POST   /purge_expired  {dry_run?}      hard-delete memories whose TTL passed
-    GET    /recall?query=&k=&type=&tag=&min_importance=&source=&since=&until=&mode=&overfetch=&include_expired=&explain=
+    GET    /recall?query=&k=&type=&tag=&min_importance=&source=&since=&until=&mode=&overfetch=&include_expired=&explain=&sanitize_query=
     POST   /recall                         same, via JSON body
-    POST   /recall_pack                    token-budgeted context block
-    POST   /auto_context                   multi-angle context block (auto_context_pack)
+    POST   /recall_pack                    token-budgeted context block (fence?)
+    POST   /auto_context                   multi-angle context block (auto_context_pack; fence?)
     POST   /links        {src_id,dst_id,rel?}      add a directed link
     POST   /unlink       {src_id,dst_id,rel?}      remove link(s)
     POST   /supersede    {old_id,new_id}           soft-delete + supersede link
@@ -45,12 +45,29 @@ Routes (all JSON in / JSON out):
     GET    /trash                                  list soft-deleted memories
     POST   /trash/restore {memory_id}              bring one back
     POST   /trash/purge  {memory_id?, older_than_days?}  permanently drop (irreversible)
+    POST   /ingest       {text,source,…}           file or refresh a long text (reads no file)
+    GET    /sources?prefix=                        what has been ingested
+    POST   /sources/forget {source,dry_run?,hard?} remove one source's memories (dry run by default)
+    POST   /checkpoint   {items,diary?,…}          several memories and a diary entry in one call
+    POST   /diary        {agent,entry,…}           append a diary entry
+    GET    /diary?agent=&last_n=&project=&since=   an agent's latest entries
+    GET    /wakeup?token_budget=&project=&min_trust=  start-of-session context
+    GET    /spool                                  the client hooks' queue
+    POST   /links/suggest {max_links?,max_per_memory?}  propose links between memories sharing names
+    POST   /links/apply  {plan,force?}             create the links of such a plan
+    POST   /facts        {subject,predicate,object,…}  state a fact; ends the value it replaces
+    POST   /facts/retract {subject,predicate,object?,ended?}  end a fact without a successor
+    GET    /facts?subject=&predicate=&as_of=&include_history=&min_trust=  facts that hold
+    GET    /facts/timeline?subject=&limit=         everything recorded about a subject
 
 Optional bearer-token auth: pass ``auth_token`` (or set ``AI_HOUKAI_HTTP_TOKEN``)
 and every request must carry ``Authorization: Bearer <token>``.  ``/health`` and
 ``/ready`` stay reachable so liveness/readiness probes work without the secret.
 ``/export`` and ``/import`` (which read/write server-side paths) additionally
 require a token to be configured at all; a tokenless server refuses them.
+
+A read-only server (``AI_HOUKAI_READ_ONLY=1`` or ``houkai serve --read-only``)
+answers every route that changes something with 403 and ``code: read_only``.
 
 The handler is intentionally framework-free: a single regex routing table maps
 ``(method, path)`` to small functions taking ``(store, match, query, body)``.
@@ -70,12 +87,27 @@ from typing import Any, Callable, Optional
 import ipaddress
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from ai_houkai.capabilities import (
+    capability_for_route,
+    read_only_from_env,
+    refusal,
+    registry,
+)
+from ai_houkai import spool
+from ai_houkai.hooks.config import load_hooks
 from ai_houkai.memory_system import ExpandSpec, HybridWeights, MemoryStore, RememberItem
 from ai_houkai.memory_system.curation import MergeError
+from ai_houkai.memory_system.sanitize import remote_default
+from ai_houkai.memory_system.autolinks import (MAX_LINKS, MAX_PER_MEMORY,
+                                                StalePlanError)
+from ai_houkai.memory_system.context import CONTEXT_KEYS
+from ai_houkai.memory_system.entities import auto_entities
+from ai_houkai.memory_system.facts import TIMELINE_LIMIT
+from ai_houkai.memory_system.sources import INGEST_REMOTE_MAX_CHUNKS
+from ai_houkai.memory_system.spool_drain import SpoolService
 from ai_houkai.memory_system.store import (
     ConflictError,
     ImportConflictError,
-    fanout_queries,
 )
 from ai_houkai.timeparse import parse_timestamp
 
@@ -328,6 +360,15 @@ def _get_at(store: MemoryStore, m, q, b):
     return 200, _mem_dict(mem)
 
 
+def _body_entities(b: dict[str, Any]) -> "tuple[str, ...] | None":
+    names = b.get("entities")
+    if names is None:
+        return None
+    if not isinstance(names, list):
+        raise HttpError(400, "entities: must be a list of strings")
+    return tuple(names)
+
+
 def _remember(store: MemoryStore, m, q, b):
     text = _require(b, "text")
     # Asked before the write, because remember() returns the existing row on a
@@ -353,6 +394,7 @@ def _remember(store: MemoryStore, m, q, b):
             idempotent=_body_bool(b, "idempotent"),
             valid_from=_body_float(b, "valid_from"),
             valid_until=_body_float(b, "valid_until"),
+            entities=_body_entities(b),
             on_conflict=b.get("on_conflict"),
         )
     except ConflictError as e:
@@ -400,6 +442,7 @@ def _remember_many(store: MemoryStore, m, q, b):
             trust=it.get("trust") or "trusted",
             valid_from=_body_float(it, "valid_from"),
             valid_until=_body_float(it, "valid_until"),
+            entities=_body_entities(it),
         ))
     started = time.time()
     try:
@@ -461,6 +504,8 @@ def _edit(store: MemoryStore, m, q, b):
         kwargs["valid_from"] = _body_float(b, "valid_from")
     if b.get("valid_until") is not None:
         kwargs["valid_until"] = _body_float(b, "valid_until")
+    if b.get("entities") is not None:
+        kwargs["entities"] = _body_entities(b)
     if b.get("expires_at") is not None:
         # null = unchanged; an explicit 0 clears the TTL.
         kwargs["expires_at"] = _body_float(b, "expires_at")
@@ -490,13 +535,13 @@ def _neighbors(store: MemoryStore, m, q, b):
 
 
 def _weights_from_body(b: dict[str, Any]) -> "HybridWeights | None":
-    """Build HybridWeights from a body ``graph`` field, or None to use the
-    store default. Only the graph-proximity weight is exposed over HTTP; the
-    dataclass keeps its default core weights, so ``graph`` is a pure add-on."""
-    graph = _body_float(b, "graph")
-    if graph is None:
+    """HybridWeights from the body's ``graph`` and ``entity_weight``, or None to
+    use the store default. Only these add-on channels are exposed over HTTP; the
+    core weights keep the dataclass defaults."""
+    graph, entity = _body_float(b, "graph"), _body_float(b, "entity_weight")
+    if graph is None and entity is None:
         return None
-    return HybridWeights(graph=graph)
+    return HybridWeights(graph=graph or 0.0, entity=entity or 0.0)
 
 
 def _expand_from_body(b: dict[str, Any]) -> "ExpandSpec | None":
@@ -519,7 +564,17 @@ def _expand_from_body(b: dict[str, Any]) -> "ExpandSpec | None":
         kwargs["decay"] = float(exp["decay"])
     if exp.get("rerank") is not None:
         kwargs["rerank"] = bool(exp["rerank"])
+    if exp.get("score_by") is not None:
+        kwargs["score_by"] = str(exp["score_by"])
     return ExpandSpec(**kwargs)
+
+
+def _body_exclude(b: dict[str, Any]) -> Optional[list[str]]:
+    tags = b.get("exclude_tags")
+    if tags is not None and not (isinstance(tags, list)
+                                 and all(isinstance(t, str) for t in tags)):
+        raise HttpError(400, "exclude_tags: must be a list of strings")
+    return tags
 
 
 def _recall_params(q, b):
@@ -556,6 +611,10 @@ def _recall_params(q, b):
             # touch=False lets eval/monitoring traffic recall without
             # inflating access counters, which feed decay reinforcement.
             "touch": _body_bool(b, "touch", True),
+            "sanitize_query": _body_bool(b, "sanitize_query", remote_default()),
+            "entity": _opt_str(b, "entity"),
+            "context": _body_int(b, "context", 0),
+            "exclude_tags": _body_exclude(b) or (),
         }
     query = _qs_one(q, "query")
     if not query:
@@ -580,6 +639,10 @@ def _recall_params(q, b):
         "min_trust": _qs_one(q, "min_trust"),
         "lexical_index": _qs_one(q, "lexical_index") or "pool",
         "touch": _as_bool(_qs_one(q, "touch"), True),
+        "sanitize_query": _as_bool(_qs_one(q, "sanitize_query"), remote_default()),
+        "entity": _qs_one(q, "entity"),
+        "context": _as_int(_qs_one(q, "context"), 0),
+        "exclude_tags": [t for t in (_qs_one(q, "exclude_tags") or "").split(",") if t],
     }
 
 
@@ -588,9 +651,19 @@ def _recall(store: MemoryStore, m, q, b):
     # The store's configured reranker (if any) applies automatically; a
     # callable can't cross the JSON boundary, so it's a library/server-config
     # concern, not a per-request param.
+    if p["context"] and not p["explain"]:
+        return 200, {"results": [{**_hit_dict(mem, s), **extra}
+                                 for mem, s, extra in store.recall(**p)]}
     if p.get("explain"):
         hits = store.recall(**p)
-        return 200, {"results": [_hit_dict(mem, s, expl) for mem, s, expl in hits]}
+        payload: dict[str, Any] = {}
+        if hits and "_query" in hits[0][2]:
+            payload["query"] = hits[0][2].pop("_query")
+        around = [{name: expl.pop(name) for name in CONTEXT_KEYS if name in expl}
+                  for _, _, expl in hits]
+        payload["results"] = [{**_hit_dict(mem, s, expl), **near}
+                              for (mem, s, expl), near in zip(hits, around)]
+        return 200, payload
     hits = store.recall(**p)
     return 200, {"results": [_hit_dict(mem, s) for mem, s in hits]}
 
@@ -618,6 +691,9 @@ def _pack_payload(res: Any) -> dict[str, Any]:
              "tokens": cg.tokens, "count": len(cg.memories)}
             for cg in res.compressed_groups
         ],
+        # Only when asked for, so an unfenced response is unchanged.
+        **({"fenced": True, "overhead_tokens": res.overhead_tokens}
+           if res.fenced else {}),
     }
 
 
@@ -649,6 +725,11 @@ def _recall_pack(store: MemoryStore, m, q, b):
         compress_threshold=_compress_threshold(b),
         compress_min_group=_body_int(b, "compress_min_group", 2),
         touch=_body_bool(b, "touch", True),
+        sanitize_query=_body_bool(b, "sanitize_query", remote_default()),
+        fence=_body_bool(b, "fence"),
+        entity=_opt_str(b, "entity"),
+        context=_body_int(b, "context", 0),
+        exclude_tags=_body_exclude(b),
     )
     return 200, _pack_payload(res)
 
@@ -668,10 +749,11 @@ def _auto_context(store: MemoryStore, m, q, b):
         lexical_index=b.get("lexical_index") or "pool",
         min_trust=b.get("min_trust") or None,
         touch=_body_bool(b, "touch", True),
+        sanitize_query=_body_bool(b, "sanitize_query", remote_default()),
+        fence=_body_bool(b, "fence"),
     )
     payload = _pack_payload(res)
-    # The list the packer really searched — not a second derivation of it.
-    payload["queries"] = fanout_queries(task, _body_int(b, "max_phrases", 3))
+    payload["queries"] = res.queries
     return 200, payload
 
 
@@ -802,6 +884,11 @@ _HOST_DENIED = (
 )
 
 
+_FILESYSTEM_PATHS = frozenset(
+    route.split(" ", 1)[1] for cap in registry().values() if cap.filesystem
+    for route in cap.routes)
+
+
 def _origin_allowed(origin: str | None) -> bool:
     """Browsers attach ``Origin`` to every cross-origin fetch/XHR and to every
     non-GET request; API clients (curl, SDKs, agents) do not. A text/plain
@@ -835,9 +922,9 @@ def _host_allowed(host: str | None, auth_token: str | None) -> bool:
 
 
 def _archive_route_allowed(path: str, auth_token: str | None) -> bool:
-    """Whether /export & /import may run for this caller.
+    """Whether a route may run for this caller, given its ``filesystem`` flag.
 
-    These two routes reach past the store onto the server's filesystem
+    /export and /import reach past the store onto the server's filesystem
     (arbitrary read into the store / arbitrary .gz write), so unlike the
     store-scoped routes they are never offered without a configured token.
     A peer-address check is not a substitute: the stdlib handler accepts any
@@ -847,7 +934,7 @@ def _archive_route_allowed(path: str, auth_token: str | None) -> bool:
     CLI, which talks to the store directly. An EMPTY token counts as
     unconfigured — its "Bearer " header carries no secret.
     """
-    return path not in ("/export", "/import") or bool(auth_token)
+    return bool(auth_token) or path not in _FILESYSTEM_PATHS
 
 
 def _export(store: MemoryStore, m, q, b):
@@ -938,8 +1025,9 @@ def _find_path(store: MemoryStore, m, q, b):
     hops = store.find_path(_require(b, "from_id"), _require(b, "to_id"),
                            max_depth=_body_int(b, "max_depth", 6))
     path = []
+    mems = store.get_many(mid for mid, _ in hops)
     for mid, rel in hops:
-        mem = store.get(mid)
+        mem = mems.get(mid)
         path.append({"id": mid, "rel": rel,
                      "text": (mem.text[:120] if mem else None)})
     return 200, {"found": bool(hops), "length": max(0, len(hops) - 1),
@@ -988,6 +1076,135 @@ def _trash_purge(store: MemoryStore, m, q, b):
     return 200, {"purged": store.trash_purge(memory_id)}
 
 
+def _body_opt_int(body: dict[str, Any], key: str) -> Optional[int]:
+    return None if body.get(key) is None else _body_int(body, key, 0)
+
+
+def _ingest(store: MemoryStore, m, q, b):
+    limit = INGEST_REMOTE_MAX_CHUNKS
+    max_chunks = _body_opt_int(b, "max_chunks")
+    res = store.ingest(
+        _require(b, "text"), source=_require(b, "source"),
+        type=b.get("type") or "episodic", tags=_body_tags(b),
+        importance=_body_float(b, "importance"), trust=b.get("trust") or "reported",
+        chunker=b.get("chunker") or "markdown", max_chars=_body_opt_int(b, "max_chars"),
+        min_chars=_body_int(b, "min_chars", 30), classify=_body_bool(b, "classify"),
+        on_stale=b.get("on_stale") or "trash",
+        restore_missing=_body_bool(b, "restore_missing"), dry_run=_body_bool(b, "dry_run"),
+        card=_body_bool(b, "card"),
+        max_chunks=limit if max_chunks is None else min(max_chunks, limit))
+    return 200, res.to_dict()
+
+
+def _sources(store: MemoryStore, m, q, b):
+    return 200, {"sources": [s.to_dict() for s in
+                             store.list_sources(prefix=_qs_one(q, "prefix"))]}
+
+
+def _forget_source(store: MemoryStore, m, q, b):
+    source, dry_run = _require(b, "source"), _body_bool(b, "dry_run", True)
+    count = store.forget_source(source, dry_run=dry_run, hard=_body_bool(b, "hard"))
+    return 200, {"source": source, "dry_run": dry_run,
+                 ("would_remove" if dry_run else "removed"): count}
+
+
+def _checkpoint(store: MemoryStore, m, q, b):
+    items, diary = b.get("items") or [], b.get("diary")
+    if not isinstance(items, list):
+        raise HttpError(400, "items: must be a list")
+    if diary is not None and not isinstance(diary, dict):
+        raise HttpError(400, "diary: must be an object")
+    threshold = _body_float(b, "dedup_threshold")
+    res = store.checkpoint(items, diary=diary,
+                           dedup_threshold=0.90 if threshold is None else threshold)
+    return 200, res.to_dict()
+
+
+def _opt_str(b: dict[str, Any], key: str) -> Optional[str]:
+    return _require(b, key) if b.get(key) not in (None, "") else None
+
+
+def _diary_write(store: MemoryStore, m, q, b):
+    mem, created = store.diary_write(
+        _require(b, "agent"), _require(b, "entry"), topic=_opt_str(b, "topic"),
+        project=_opt_str(b, "project"), importance=_body_float(b, "importance"),
+        idempotency_key=_opt_str(b, "idempotency_key"))
+    return (201 if created else 200), {"stored": created, **_mem_dict(mem)}
+
+
+def _diary_read(store: MemoryStore, m, q, b):
+    agent = _qs_one(q, "agent")
+    if not agent:
+        raise HttpError(400, "missing required parameter: agent")
+    mems = store.diary_read(agent, last_n=_as_int(_qs_one(q, "last_n"), 10),
+                            project=_qs_one(q, "project"), since=_time(_qs_one(q, "since")))
+    return 200, {"entries": [_mem_dict(mem) for mem in mems]}
+
+
+def _fact_dict(mem: Any) -> dict[str, Any]:
+    return {**_mem_dict(mem), **mem.fact_fields()}
+
+
+def _fact_assert(store: MemoryStore, m, q, b):
+    single = b.get("single_valued")
+    if single is not None and not isinstance(single, bool):
+        raise HttpError(400, "single_valued: must be true or false")
+    res = store.fact_assert(
+        _require(b, "subject"), _require(b, "predicate"), _require(b, "object"),
+        valid_from=_time(b.get("valid_from")), single_valued=single,
+        importance=_body_float(b, "importance"), trust=b.get("trust") or "trusted",
+        source=_opt_str(b, "source"))
+    return (200 if res.action == "unchanged" else 201), res.to_dict(_fact_dict)
+
+
+def _fact_retract(store: MemoryStore, m, q, b):
+    count = store.fact_retract(_require(b, "subject"), _require(b, "predicate"),
+                               _opt_str(b, "object"), ended=_time(b.get("ended")))
+    return 200, {"retracted": count}
+
+
+def _fact_query(store: MemoryStore, m, q, b):
+    return 200, store.fact_query(
+        _qs_one(q, "subject"), _qs_one(q, "predicate"), as_of=_time(_qs_one(q, "as_of")),
+        include_history=_as_bool(_qs_one(q, "include_history")),
+        min_trust=_qs_one(q, "min_trust")).to_dict(_fact_dict)
+
+
+def _fact_timeline(store: MemoryStore, m, q, b):
+    subject = _qs_one(q, "subject")
+    if not subject:
+        raise HttpError(400, "missing required parameter: subject")
+    mems = store.fact_timeline(subject, limit=_as_int(_qs_one(q, "limit"), TIMELINE_LIMIT))
+    return 200, {"facts": [_fact_dict(mem) for mem in mems]}
+
+
+def _wakeup(store: MemoryStore, m, q, b):
+    pack = store.wakeup_pack(
+        token_budget=_as_int(_qs_one(q, "token_budget"), 400),
+        project=_qs_one(q, "project"), min_trust=_qs_one(q, "min_trust") or "reported")
+    return 200, _pack_payload(pack)
+
+
+def _spool(store: MemoryStore, m, q, b):
+    return 200, spool.status(store.path, store.collection_name)
+
+
+def _suggest_links(store: MemoryStore, m, q, b):
+    return 200, store.plan_autolinks(
+        max_links=_body_int(b, "max_links", MAX_LINKS),
+        max_per_memory=_body_int(b, "max_per_memory", MAX_PER_MEMORY))
+
+
+def _apply_links(store: MemoryStore, m, q, b):
+    plan = b.get("plan")
+    if not isinstance(plan, dict):
+        raise HttpError(400, "plan: must be the object /links/suggest returned")
+    try:
+        return 200, store.apply_autolinks(plan, force=_body_bool(b, "force"))
+    except StalePlanError as exc:
+        raise HttpError(409, str(exc))
+
+
 Route = tuple[str, "re.Pattern[str]", Callable, bool]  # method, pat, fn, needs_body
 
 _ROUTES: list[Route] = [
@@ -1032,17 +1249,48 @@ _ROUTES: list[Route] = [
     ("GET",    re.compile(r"^/trash$"),                          _trash_list,  False),
     ("POST",   re.compile(r"^/trash/restore$"),                  _trash_restore, True),
     ("POST",   re.compile(r"^/trash/purge$"),                    _trash_purge, True),
+    ("POST",   re.compile(r"^/ingest$"),                         _ingest,      True),
+    ("GET",    re.compile(r"^/sources$"),                        _sources,     False),
+    ("POST",   re.compile(r"^/sources/forget$"),                 _forget_source, True),
+    ("POST",   re.compile(r"^/checkpoint$"),                     _checkpoint,  True),
+    ("POST",   re.compile(r"^/diary$"),                          _diary_write, True),
+    ("GET",    re.compile(r"^/diary$"),                          _diary_read,  False),
+    ("GET",    re.compile(r"^/wakeup$"),                         _wakeup,      False),
+    ("GET",    re.compile(r"^/spool$"),                          _spool,       False),
+    ("POST",   re.compile(r"^/links/suggest$"),                  _suggest_links, True),
+    ("POST",   re.compile(r"^/links/apply$"),                    _apply_links, True),
+    ("POST",   re.compile(r"^/facts$"),                          _fact_assert, True),
+    ("POST",   re.compile(r"^/facts/retract$"),                  _fact_retract, True),
+    ("GET",    re.compile(r"^/facts$"),                          _fact_query,  False),
+    ("GET",    re.compile(r"^/facts/timeline$"),                 _fact_timeline, False),
 ]
 
+_ROUTE_PARAM = re.compile(r"\(\?P<(\w+)>[^)]*\)")
+
 _MAX_BODY = 4 * 1024 * 1024  # 4 MiB cap on request bodies
+
+
+def _route_name(method: str, pattern: "re.Pattern[str]") -> str:
+    """``METHOD /path/{param}``, the form the capability registry uses."""
+    path = pattern.pattern.removeprefix("^").removesuffix("$")
+    path = _ROUTE_PARAM.sub(r"{\1}", path)
+    return f"{method} {path}"
 
 
 def build_handler(
     store: MemoryStore,
     *,
     auth_token: str | None = None,
+    read_only: bool = False,
+    store_lock: "threading.Lock | None" = None,
 ) -> type[BaseHTTPRequestHandler]:
-    """Return a request-handler class bound to *store* and an optional token."""
+    """Return a request-handler class bound to *store* and an optional token.
+
+    ``read_only`` refuses every route that changes something and stops recalls
+    from writing access counts.
+    """
+    if read_only:
+        store.enter_read_only()
     # An empty token is a misconfiguration, not a credential: it would make
     # every route "protected" by a forgeable bare "Bearer " header (and count
     # as configured for the archive gate). Normalize it to no-auth.
@@ -1054,7 +1302,7 @@ def build_handler(
     # concurrency — concurrent writers clobber each other's updates. Serialise
     # all store access through one lock; ChromaDB already serialises internally,
     # so the throughput cost is negligible.
-    store_lock = threading.Lock()
+    store_lock = store_lock or threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "AIHoukai-HTTP"
@@ -1164,6 +1412,11 @@ def build_handler(
                 matched_path = True
                 if method != command:
                     continue
+                cap = capability_for_route(_route_name(method, pattern))
+                refused = cap and refusal(cap, read_only=read_only)
+                if refused:
+                    self._send(403, refused)
+                    return
                 try:
                     body = self._read_body() if needs_body else {}
                     with store_lock:
@@ -1206,6 +1459,8 @@ class _Server(ThreadingHTTPServer):
     # lets the process exit promptly without joining in-flight workers.
     request_queue_size = 128
     daemon_threads = True
+    store: MemoryStore
+    store_lock: threading.Lock
 
 
 def make_server(
@@ -1216,6 +1471,7 @@ def make_server(
     path: str = "./.chroma",
     collection: str = "ai_houkai",
     auth_token: str | None = None,
+    read_only: bool = False,
 ) -> ThreadingHTTPServer:
     """Construct (but do not start) a threaded HTTP server.
 
@@ -1224,9 +1480,14 @@ def make_server(
     attributable to this front-end.
     """
     if store is None:
-        store = MemoryStore(path=path, collection=collection, actor="http")
-    handler = build_handler(store, auth_token=auth_token)
-    return _Server((host, port), handler)
+        store = MemoryStore(path=path, collection=collection, actor="http",
+                            entity_fn=auto_entities())
+    lock = threading.Lock()
+    handler = build_handler(store, auth_token=auth_token, read_only=read_only,
+                            store_lock=lock)
+    httpd = _Server((host, port), handler)
+    httpd.store, httpd.store_lock = store, lock
+    return httpd
 
 
 def serve(
@@ -1237,18 +1498,23 @@ def serve(
     path: str = "./.chroma",
     collection: str = "ai_houkai",
     auth_token: str | None = None,
+    read_only: bool = False,
 ) -> None:
     """Create and run the HTTP server until interrupted (blocking)."""
     httpd = make_server(
         host=host, port=port, store=store, path=path,
-        collection=collection, auth_token=auth_token,
+        collection=collection, auth_token=auth_token, read_only=read_only,
     )
+    hooks = load_hooks()
+    service = SpoolService(httpd.store, httpd.store_lock, interval=hooks.spool_interval,
+                           token_budget=hooks.wakeup_token_budget).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         httpd.server_close()
+        service.close()
 
 
 def run() -> None:
@@ -1260,6 +1526,7 @@ def run() -> None:
       AI_HOUKAI_HTTP_HOST    bind address             (default 127.0.0.1)
       AI_HOUKAI_HTTP_PORT    bind port                (default 8077)
       AI_HOUKAI_HTTP_TOKEN   optional bearer token
+      AI_HOUKAI_READ_ONLY    1 refuses every change
     """
 
     serve(
@@ -1269,6 +1536,7 @@ def run() -> None:
         path=os.path.expanduser(os.environ.get("AI_HOUKAI_PATH", "./.chroma")),
         collection=os.environ.get("AI_HOUKAI_COLLECTION", "ai_houkai"),
         auth_token=os.environ.get("AI_HOUKAI_HTTP_TOKEN") or None,
+        read_only=read_only_from_env(),
     )
 
 

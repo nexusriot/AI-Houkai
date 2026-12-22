@@ -1013,3 +1013,12 @@ class TestDeleteTagDecodesPath:
         status, body = _req(server, "DELETE", f"/tags/{enc}")
         assert status == 200 and body["changed"] == 1 and body["tag"] == tag
         assert store.get(m.id).tags == ["other"]
+
+
+def test_packs_are_fenced_only_when_asked(server):
+    _req(server, "POST", "/memories", {"text": "the staging cluster deploys first"})
+    for path, arg in (("/recall_pack", "query"), ("/auto_context", "task")):
+        _, plain = _req(server, "POST", path, {arg: "staging cluster"})
+        assert "stored-memory-" not in plain["text"] and "fenced" not in plain
+        _, fenced = _req(server, "POST", path, {arg: "staging cluster", "fence": True})
+        assert "<stored-memory-" in fenced["text"] and fenced["fenced"] is True

@@ -32,10 +32,9 @@ summarizers use::
     build_embedder("local:all-MiniLM-L6-v2")      # sentence-transformers
 
 **Changing the embedding model changes the vector space.** Vectors written by
-one model are meaningless to another; ``houkai doctor`` carries an embed-dim
-guardrail that catches the obvious case (different dimensions), but two models
-of the same width will silently produce nonsense rankings. Re-embed via
-export + ``import --regenerate-vectors`` when switching.
+one model are meaningless to another, so the store records which one it was
+built with and refuses a different one (``memory_system/identity.py``).
+Re-embed with ``houkai rebuild-vectors`` when switching.
 """
 
 from __future__ import annotations

@@ -9,6 +9,7 @@ from ai_houkai.eval import (
     average_precision,
     dcg_at_k,
     evaluate,
+    graded_ndcg_at_k,
     ndcg_at_k,
     precision_at_k,
     recall_at_k,
@@ -158,3 +159,28 @@ class TestGoldenMetricValues:
             want_ap, abs=1e-6)
         assert ndcg_at_k(retrieved, relevant, k) == pytest.approx(
             want_ndcg, abs=1e-6)
+
+
+class TestGradedRelevance:
+    def test_grades_of_one_equal_binary_ndcg(self):
+        ids = ["x", "a", "y", "b"]
+        assert graded_ndcg_at_k(ids, {"a": 1, "b": 1}, 4) == pytest.approx(
+            ndcg_at_k(ids, ["a", "b"], 4))
+
+    def test_the_better_answer_belongs_on_top(self):
+        grades = {"a": 3, "b": 1}
+        assert graded_ndcg_at_k(["a", "b"], grades, 2) == pytest.approx(1.0)
+        assert graded_ndcg_at_k(["b", "a"], grades, 2) < 0.8
+
+    def test_duplicates_are_credited_once(self):
+        assert graded_ndcg_at_k(["a", "a"], {"a": 3, "b": 3}, 2) < 1.0
+
+    def test_empty_answer_cases_stay_out_of_the_ranking_metrics(self, fake_store):
+        mem = fake_store.remember("alpha")
+        result = evaluate(fake_store, [
+            EvalCase(query="alpha", relevant_ids=[mem.id]),
+            EvalCase(query="beta", expect_no_results=True,
+                     recall_kwargs={"min_cosine": 0.99}),
+            EvalCase(query="gamma", expect_no_results=True)])
+        assert result.recall_at_k == 1.0 and result.hit_rate_at_k == 1.0
+        assert result.no_result_accuracy == 0.5 and result.n == 3

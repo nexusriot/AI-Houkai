@@ -27,7 +27,38 @@ Effort key: **S** ≈ ½–1 day · **M** ≈ 2–4 days · **L** ≈ ≥1 week.
 
 ## ✅ Shipped
 
-### This cycle (rationale for each lives in the matching [DESIGN.md](DESIGN.md) section)
+### MemPalace borrow (0.32)
+
+Ideas adapted from the MemPalace project. MCP 41→55 tools, HTTP 41→55 routes.
+
+| Feature | Notes |
+|---|---|
+| **Committed gold set and gate** (§28) | A ranking regression fails the test run. Vectors from the default model are committed, so the gate needs no model. |
+| **Tracked ingest and transcripts** (§29) | Filing a source again writes only what changed. |
+| **Session hooks, diary, wake-up** (§30) | A queue between client hooks and the store. |
+| **Entities, automatic links, topics** (§31) | Plan first, apply on request. The entity ranking weight showed no gain and stays off. |
+| **Neighbour context and source cards** (§32) | Cards showed no gain and stay off. |
+| **Facts** (§33) | Subject–predicate–object with history. |
+| **Read-only mode, profiles, safety rails** (§34, §35) | One capability table; query sanitiser, fence, embedder identity, unclean-exit check, audit. |
+
+Checks that need a person or a second platform, still to do before relying on
+the release:
+
+- A real Claude Code session with `--hooks`, on Linux and macOS: 15 prompts give
+  a diary checkpoint, a short session leaves one when it closes, and the next
+  session starts with the wake-up block.
+- A real Claude Code session with `--profile core` (the shorter tool list) and
+  one read-only (`remember` refused with a clear message).
+- `houkai links suggest` on a store of 500 or more memories: label 50 proposals
+  by hand; at least 40 should be right.
+
+Considered and left out: a separate SQLite fact database and pluggable storage
+backends (§25), a daemon that routes every write (the hook queue covers the one
+case here), a lossy text dialect (it lowered recall in MemPalace's own
+measurement), link strength that decays (links carry no weight), a regex fact
+checker, and an agent-to-agent event log (a separate product).
+
+### Previous cycle (rationale for each lives in the matching [DESIGN.md](DESIGN.md) section)
 
 | Feature | Notes |
 |---|---|
@@ -72,9 +103,8 @@ per-scope quotas, stats, GDPR erasure, and agent hand-off.
 ### 2. Denormalise link edges so reverse lookups stop scanning · value 4 · fit 5 · S
 Chroma stores `links` as an opaque metadata string, so "who points at me?" is
 not expressible as a `where` clause. `neighbors(direction="in"|"both")` therefore
-reads every memory — **once per frontier node per hop**, so a depth-2 walk over
-ten neighbours is eleven full loads. `merge`'s incoming-link re-pointing and
-`find_path` pay the same cost.
+reads every memory's metadata — once per call, whatever the depth. `merge`'s
+incoming-link re-pointing and `find_path` pay the same cost.
 
 Record the edge on both sides (`a → b` also stored as an inbound entry on `b`)
 and the reverse lookup becomes a plain `get`. No index, no second database.
@@ -90,8 +120,7 @@ and the reverse lookup becomes a plain `get`. No index, no second database.
 |---|---|---|
 | **Conversation fact-distillation ingest** | 4/4/M | `distill_turns()` extracts atomic facts from raw dialogue, then routes each via ADD/UPDATE/MERGE/NOOP with a dry-run plan. ~70% new extraction; MERGE reuses `remember(on_conflict="supersede")`. |
 | **CLI flags for the validity window** | 2/5/S | `valid_from`/`valid_until` and `recall(as_of=T)` shipped in the library, MCP and HTTP (DESIGN §27); `houkai remember`/`edit`/`recall` have no `--valid-from`/`--valid-until`/`--as-of` yet. |
-| **Entity extraction + entity-overlap channel** | 4/4/M | Store extracted entities like `tags`; add an entity-overlap term (`weight_entity=0.0` default → no-op) and a `recall(entity=…)` filter. |
-| **Full graph-proximity tuning** (follow-up to the shipped fusion) | 3/4/M | Empirically tune damping / iteration count / default `graph` weight — now actually possible, since `houkai eval` / `eval_recall` exist (§28). Document a recommended profile. |
+| **Full graph-proximity tuning** (follow-up to the shipped fusion) | 3/4/M | Empirically tune damping / iteration count / default `graph` weight — the gold set for it is committed (§28). On it, a graph weight has not helped so far; a larger set with more links is needed. Document a recommended profile. |
 
 ---
 
@@ -123,7 +152,6 @@ and the reverse lookup becomes a plain `get`. No index, no second database.
 | **Typed remote SDK client** | 3/5/L | A thin stdlib `HoukaiClient` mirroring the REST surface. |
 | **LangChain / LlamaIndex adapters** | 4/4/M | Memory/retriever adapters — the primitives already match. |
 | **Contradiction-surfacing context packing** | 4/5/M | Opt-in `surface_conflicts` on `recall_pack` that *annotates* (does not resolve) conflicts among packed items — reuses two shipped-but-disconnected features. |
-| **Gold sets in CI** | 3/5/S | `houkai eval` exists now, but no gold set is checked in, so CI still cannot fail on a ranking regression. Commit a small fixture corpus + gold set and add a threshold job. |
 
 ---
 

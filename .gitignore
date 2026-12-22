@@ -40,6 +40,12 @@ env/
 /maintenance.pid
 /maintenance.log
 /backups/
+/embedder.*.json*
+/sources.*/
+/wakeup.*.md
+/entities.*.json
+/autolinks.*.json
+/.write-in-flight.*
 
 # Testing & coverage
 .pytest_cache/

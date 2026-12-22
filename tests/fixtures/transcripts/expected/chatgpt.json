@@ -1,0 +1,64 @@
+[
+ {
+  "source": "transcript:chatgpt:gpt-1",
+  "cwd": null,
+  "transforms": [
+   "attachment_placeholder"
+  ],
+  "turns": [
+   {
+    "role": "user",
+    "text": "Plan two days in Lisbon for a family.",
+    "ts": 1700000000.5
+   },
+   {
+    "role": "assistant",
+    "text": "Day one: Belem and the river. Day two: Sintra by train.",
+    "ts": 1700000100.0
+   },
+   {
+    "role": "user",
+    "text": "[image]\n\nSwap the days around please.",
+    "ts": 1700000200.0
+   }
+  ],
+  "chunks": [
+   {
+    "text": "> Plan two days in Lisbon for a family.\n\nDay one: Belem and the river. Day two: Sintra by train.",
+    "created_at": 1700000000.5,
+    "user_text": "> Plan two days in Lisbon for a family."
+   },
+   {
+    "text": "> [image]\n>\n> Swap the days around please.",
+    "created_at": 1700000200.0,
+    "user_text": "> [image]\n>\n> Swap the days around please."
+   }
+  ]
+ },
+ {
+  "source": "transcript:chatgpt:gpt-2",
+  "cwd": null,
+  "transforms": [
+   "attachment_placeholder"
+  ],
+  "turns": [
+   {
+    "role": "user",
+    "text": "What is the boiling point of water at 2000 m?",
+    "ts": 1700001000.0
+   },
+   {
+    "role": "assistant",
+    "text": "Roughly 93 degrees Celsius.",
+    "ts": 1700001001.0
+   }
+  ],
+  "chunks": [
+   {
+    "text": "> What is the boiling point of water at 2000 m?\n\nRoughly 93 degrees Celsius.",
+    "created_at": 1700001000.0,
+    "user_text": "> What is the boiling point of water at 2000 m?"
+   }
+  ]
+ }
+]

@@ -27,8 +27,10 @@ from __future__ import annotations
 import math
 import time
 from contextlib import nullcontext
+from typing import TYPE_CHECKING
 
-from .store import Memory, MemoryStore
+if TYPE_CHECKING:
+    from .store import Memory, MemoryStore
 
 
 class DecayEngine:
@@ -139,13 +141,18 @@ class DecayEngine:
                 # every search it appears in.
                 if mem.pinned:
                     continue
+                # A closed fact is never recalled again by design, yet the
+                # timeline and as_of queries depend on it. Only `forget` ends one.
+                if mem.fact_predicate:
+                    continue
                 if score < self.min_score:
-                    # Only report what actually left. A row can vanish between
-                    # score_all and here, and the return value is both the
-                    # caller's audit trail and what the scheduler adds to its
-                    # cumulative total.
-                    if not dry_run and not self.store.trash(mem.id):
-                        continue
                     pruned.append(mem)
+            if not dry_run:
+                # Only report what actually left. A row can vanish between
+                # score_all and here, and the return value is both the
+                # caller's audit trail and what the scheduler adds to its
+                # cumulative total.
+                left = set(self.store.trash_many(m.id for m in pruned))
+                pruned = [m for m in pruned if m.id in left]
 
         return pruned

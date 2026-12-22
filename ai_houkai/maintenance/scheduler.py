@@ -33,6 +33,9 @@ except ImportError:  # non-POSIX platform — ticks run unlocked
 
 from ai_houkai.memory_system import DecayEngine, ReflectionEngine
 from ai_houkai.maintenance.state import MaintenanceState
+from ai_houkai.memory_system.spool_drain import drain
+from ai_houkai.memory_system.wakeup import refresh_snapshot
+from ai_houkai.spool import prune_failed
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +78,12 @@ class TickResult:
     # False when reflection ran in dry-run mode: `reflected` is then the
     # number of summaries that WOULD be created, not that were created.
     reflect_applied: bool = True
+    # The hook queue is emptied on every tick, so it has no ran_ flag.
+    spool_processed: int = 0
+    spool_remaining: int = 0
+    spool_error: str | None = None
+    autolinked: int = 0
+    autolink_error: str | None = None
 
     def summary(self) -> str:
         parts: list[str] = []
@@ -100,6 +109,14 @@ class TickResult:
                 if self.trash_purged:
                     summary += f" (+{self.trash_purged} past trash retention)"
                 parts.append(summary)
+        if self.autolink_error:
+            parts.append(f"auto-link FAILED: {self.autolink_error}")
+        elif self.autolinked:
+            parts.append(f"auto-link linked {self.autolinked}")
+        if self.spool_error:
+            parts.append(f"spool FAILED: {self.spool_error}")
+        elif self.spool_processed:
+            parts.append(f"spool filed {self.spool_processed}")
         return " | ".join(parts) if parts else "nothing to do"
 
 
@@ -136,6 +153,11 @@ class MaintenanceScheduler:
         Optional ``Callable[[list[Memory]], str]`` forwarded to
         ReflectionEngine (e.g. from ``build_summarizer("ollama:llama3.1")``).
         None → the built-in extractive summarizer.
+    wakeup_token_budget
+        Size of the start-of-session snapshot rewritten at the end of a tick.
+    autolink_apply
+        Link memories that share names whenever reflection runs. Off by default:
+        the links are otherwise only proposed, for someone to review.
     """
 
     def __init__(
@@ -155,8 +177,12 @@ class MaintenanceScheduler:
         reflect_apply: bool = False,
         reflect_consolidate: bool | str = True,
         summarizer=None,
+        wakeup_token_budget: int = 400,
+        autolink_apply: bool = False,
     ) -> None:
         self.store = store
+        self.wakeup_token_budget = wakeup_token_budget
+        self.autolink_apply = autolink_apply
         self.decay_every = decay_every
         self.reflect_every = reflect_every
         self.purge_every = purge_every
@@ -188,6 +214,8 @@ class MaintenanceScheduler:
     def _tick_locked(self, t: float) -> TickResult:
         state = MaintenanceState.load(self.state_path)
         result = TickResult()
+        # First, so a decay or reflection run sees what the hooks saved.
+        self._drain_spool(result)
 
         if self.decay_every is not None:
             next_at = state.next_run_at(state.last_decay_at, self.decay_every, now=t)
@@ -243,6 +271,8 @@ class MaintenanceScheduler:
                 except Exception as exc:
                     result.reflect_error = str(exc)
                     logger.exception("Reflect run failed: %s", exc)
+                if self.autolink_apply:
+                    self._autolink(result)
 
         if self.purge_every is not None:
             next_at = state.next_run_at(state.last_purge_at, self.purge_every, now=t)
@@ -272,7 +302,30 @@ class MaintenanceScheduler:
                     logger.exception("Purge run failed: %s", exc)
 
         state.save(self.state_path)
+        try:
+            refresh_snapshot(self.store, token_budget=self.wakeup_token_budget)
+        except Exception as exc:
+            logger.exception("Wake-up snapshot failed: %s", exc)
         return result
+
+    def _autolink(self, result: TickResult) -> None:
+        try:
+            plan = self.store.plan_autolinks()
+            result.autolinked = self.store.apply_autolinks(plan)["applied"]
+        except Exception as exc:
+            result.autolink_error = str(exc)
+            logger.exception("Auto-linking failed: %s", exc)
+
+    def _drain_spool(self, result: TickResult) -> None:
+        try:
+            done = drain(self.store, token_budget=self.wakeup_token_budget)
+            result.spool_processed = done.processed
+            result.spool_remaining = done.remaining
+            result.spool_error = "; ".join(done.errors) or None
+            prune_failed(self.store.path, self.store.collection_name)
+        except Exception as exc:
+            result.spool_error = str(exc)
+            logger.exception("Spool drain failed: %s", exc)
 
     def run_forever(self, stop: threading.Event) -> None:
         """Block and tick every tick_interval seconds until stop is set.
@@ -288,7 +341,8 @@ class MaintenanceScheduler:
         while not stop.is_set():
             try:
                 result = self.tick()
-                if result.ran_decay or result.ran_reflect or result.ran_purge:
+                if (result.ran_decay or result.ran_reflect or result.ran_purge
+                        or result.spool_processed or result.spool_error):
                     logger.info("Tick: %s", result.summary())
             except Exception as exc:
                 logger.exception("Unexpected error in tick: %s", exc)

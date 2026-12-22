@@ -10,13 +10,18 @@ Gold sets are JSONL — one case per line — to keep the stdlib-only ethos::
     {"query": "how do we deploy", "relevant_ids": ["<uuid>"]}
     {"query": "test isolation", "relevant_ids": ["<uuid>", "<uuid>"], "k": 3}
 
-`relevant_ids` accepts 8-char prefixes as well as full UUIDs, so a gold set can
+    {"query": "deploy", "judgments": {"<uuid>": 3, "<uuid>": 1}, "tags": ["dev"]}
+    {"query": "pizza topping", "expect_no_results": true, "min_cosine": 0.35}
+
+Each case has exactly one of `relevant_ids`, `judgments` (graded 0..3) or
+`expect_no_results`. Ids accept 8-char prefixes as well as full UUIDs, so a gold set can
 be written by eye from `houkai list`.
 """
 
 from __future__ import annotations
 
 import json as jsonlib
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -25,8 +30,9 @@ from rich.console import Console
 from rich.table import Table
 
 from ai_houkai.cli import output as out
-from ai_houkai.eval import EvalCase, evaluate
+from ai_houkai.eval import EvalCase, check_baseline, evaluate
 from ai_houkai.memory_system import ExpandSpec, HybridWeights
+from ai_houkai.sidecar import write_json
 
 
 def load_goldset(path: Path, store=None) -> list[EvalCase]:
@@ -48,29 +54,50 @@ def load_goldset(path: Path, store=None) -> list[EvalCase]:
             raise ValueError(f"{path}:{lineno}: invalid JSON — {e}") from e
         if not isinstance(obj, dict):
             raise ValueError(f"{path}:{lineno}: expected a JSON object")
-        query = obj.get("query")
-        if not query:
-            raise ValueError(f"{path}:{lineno}: missing 'query'")
-        ids = obj.get("relevant_ids") or []
-        if not isinstance(ids, list) or not ids:
-            raise ValueError(f"{path}:{lineno}: 'relevant_ids' must be a non-empty list")
-        if store is not None:
-            resolved = []
-            for mid in ids:
-                try:
-                    resolved.append(out.resolve_id_prefix(store, str(mid)))
-                except ValueError as e:
-                    raise ValueError(f"{path}:{lineno}: {e}") from e
-            ids = resolved
-        cases.append(EvalCase(
-            query=str(query),
-            relevant_ids=[str(i) for i in ids],
-            k=obj.get("k"),
-            mode=obj.get("mode"),
-        ))
+        try:
+            case = EvalCase.from_dict(obj)
+            if store is not None:
+                case.relevant_ids = [out.resolve_id_prefix(store, i)
+                                     for i in case.relevant_ids]
+                if case.judgments is not None:
+                    case.judgments = {out.resolve_id_prefix(store, i): grade
+                                      for i, grade in case.judgments.items()}
+        except ValueError as e:
+            raise ValueError(f"{path}:{lineno}: {e}") from e
+        cases.append(case)
     if not cases:
         raise ValueError(f"{path}: no evaluation cases found")
     return cases
+
+
+def _config_name(mode: str, fusion: str, k: int, graph: float | None,
+                 entity: float | None,
+                 diversity: float | None, dedup: float | None,
+                 min_cosine: float | None, expand_rerank: bool,
+                 tag: str | None) -> str:
+    """Name a ranking configuration, so a baseline is only ever compared with
+    a run of the same one. Defaults are left out: `semantic`, `hybrid+rrf`."""
+    parts = [mode]
+    if fusion != "weighted":
+        parts.append(fusion)
+    for name, value in (("k", k if k != 5 else None), ("graph", graph),
+                        ("entity", entity),
+                        ("diversity", diversity), ("dedup", dedup),
+                        ("min_cosine", min_cosine)):
+        if value is not None:
+            parts.append(f"{name}={value:g}")
+    if expand_rerank:
+        parts.append("expand_rerank")
+    if tag is not None:
+        parts.append(f"tag={tag}")
+    return "+".join(parts)
+
+
+def _read_baseline(path: Path) -> dict:
+    doc = jsonlib.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("configs", {}), dict):
+        raise ValueError(f"{path}: not a baseline file")
+    return doc
 
 
 def eval_cmd(
@@ -81,6 +108,8 @@ def eval_cmd(
     fusion: str = typer.Option("weighted", "--fusion", help="weighted | rrf"),
     graph: Optional[float] = typer.Option(
         None, "--graph", help="Graph-proximity weight (hybrid only)"),
+    entity_weight: Optional[float] = typer.Option(
+        None, "--entity-weight", help="Shared-name weight (hybrid only)"),
     diversity: Optional[float] = typer.Option(
         None, "--diversity", help="MMR λ in [0,1]"),
     dedup_threshold: Optional[float] = typer.Option(
@@ -92,6 +121,16 @@ def eval_cmd(
         help="Merge graph-expanded nodes into the pool before top-k"),
     per_case: bool = typer.Option(
         False, "--per-case", help="Show a row per query"),
+    tag: Optional[str] = typer.Option(
+        None, "--tag", help="Evaluate only the cases carrying this tag"),
+    check_against: Optional[Path] = typer.Option(
+        None, "--check-baseline",
+        help="Exit 1 if a gated metric fell below this baseline file"),
+    tolerance: float = typer.Option(
+        0.02, "--tolerance", min=0.0, help="Allowed drop for --check-baseline"),
+    write_baseline: Optional[Path] = typer.Option(
+        None, "--write-baseline",
+        help="Record this run's metrics in a baseline file"),
     json: bool = typer.Option(False, "--json", help="Emit raw JSON"),
 ) -> None:
     """Score retrieval quality against a gold set (recall/precision/MRR/MAP/nDCG).
@@ -112,11 +151,17 @@ def eval_cmd(
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
 
+    if tag is not None:
+        cases = [c for c in cases if tag in c.tags]
+        if not cases:
+            typer.echo(f"Error: no case in {goldset} is tagged {tag!r}", err=True)
+            raise typer.Exit(1)
+
     kwargs: dict = {"fusion": fusion}
-    if graph is not None:
+    if graph is not None or entity_weight is not None:
         # Start from the defaults so a lone --graph does not zero the core
         # weights (HybridWeights rejects that outright).
-        kwargs["weights"] = HybridWeights(graph=graph)
+        kwargs["weights"] = HybridWeights(graph=graph or 0.0, entity=entity_weight or 0.0)
     if diversity is not None:
         kwargs["diversity"] = diversity
     if dedup_threshold is not None:
@@ -132,6 +177,30 @@ def eval_cmd(
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
 
+    config = _config_name(mode, fusion, k, graph, entity_weight, diversity, dedup_threshold,
+                          min_cosine, expand_rerank, tag)
+    failures: list[str] = []
+    if check_against is not None:
+        try:
+            recorded = _read_baseline(check_against).get("configs", {}).get(config)
+        except (OSError, ValueError) as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(1)
+        if recorded is None:
+            typer.echo(f"Error: {check_against} has no baseline for {config!r}",
+                       err=True)
+            raise typer.Exit(1)
+        failures = check_baseline(result.metrics(), recorded, tolerance)
+    if write_baseline is not None:
+        try:
+            doc = _read_baseline(write_baseline) if write_baseline.exists() else {}
+        except (OSError, ValueError) as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(1)
+        doc.setdefault("configs", {})[config] = result.metrics()
+        doc.update(built_at=time.time(), embedder=store.embedder_name)
+        write_json(write_baseline, doc, mode=0o644)
+
     if json:
         typer.echo(jsonlib.dumps({
             "n": result.n, "k": result.k,
@@ -139,11 +208,18 @@ def eval_cmd(
             "precision_at_k": result.precision_at_k,
             "mrr": result.mrr, "map": result.map,
             "ndcg_at_k": result.ndcg_at_k,
+            "hit_rate_at_k": result.hit_rate_at_k,
+            "no_result_accuracy": result.no_result_accuracy,
+            "latency_ms": result.latency_ms,
+            **({"baseline_failures": failures} if check_against else {}),
             "config": {"mode": mode, "fusion": fusion, "graph": graph,
+                       "entity_weight": entity_weight,
                        "diversity": diversity, "dedup_threshold": dedup_threshold,
                        "min_cosine": min_cosine, "expand_rerank": expand_rerank},
             "per_case": result.per_case,
         }, indent=2))
+        if failures:
+            raise typer.Exit(1)
         return
 
     table = Table(title=f"Retrieval eval — {goldset.name} ({result.n} cases)")
@@ -156,8 +232,13 @@ def eval_cmd(
         ("MRR", result.mrr),
         ("MAP", result.map),
         (f"nDCG@{ks}", result.ndcg_at_k),
+        (f"hit rate@{ks}", result.hit_rate_at_k),
+        *([("no-result accuracy", result.no_result_accuracy)]
+          if result.no_result_accuracy is not None else []),
     ):
         table.add_row(label, f"{value:.3f}")
+    for name, ms in result.latency_ms.items():
+        table.add_row(f"latency {name}", f"{ms:.1f} ms")
     Console().print(table)
 
     if per_case:
@@ -168,9 +249,21 @@ def eval_cmd(
         detail.add_column("RR", justify="right")
         detail.add_column("nDCG", justify="right")
         for case in result.per_case:
+            if case.get("expect_no_results"):
+                verdict = "empty" if case["correct"] else "NOT EMPTY"
+                detail.add_row(case["query"][:50], str(case["k"]), verdict, "-", "-")
+                continue
             detail.add_row(
                 case["query"][:50], str(case["k"]),
                 f"{case['recall_at_k']:.3f}", f"{case['rr']:.3f}",
                 f"{case['ndcg_at_k']:.3f}",
             )
         Console().print(detail)
+
+    if check_against is not None:
+        for line in failures:
+            typer.echo(f"REGRESSION {line}", err=True)
+        if failures:
+            raise typer.Exit(1)
+        typer.echo(f"Baseline check passed ({config}, tolerance {tolerance:g}).",
+                   err=True)

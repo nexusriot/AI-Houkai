@@ -1,0 +1,8 @@
+{
+ "action_verbs": ["built", "fixed", "added", "decided", "migrated", "removed", "configured",
+                  "deployed", "implemented", "replaced", "renamed", "upgraded", "switched"],
+ "leading_words": ["the", "a", "an", "to", "on", "our", "my", "your", "its", "all", "from", "that"],
+ "ending_words": ["and", "or", "but", "so", "because", "which", "that", "when", "while", "with",
+                  "for", "in", "on", "at", "by", "from", "to", "of", "is", "are", "was", "were",
+                  "it", "this", "after", "before", "then", "as"]
+}

@@ -44,6 +44,7 @@ from typing import Callable, Literal
 
 from contextlib import nullcontext
 
+from .facts import FACT_TAG
 from .store import Memory, MemoryStore
 from .trust import worst_trust
 
@@ -207,17 +208,11 @@ class ReflectionEngine:
                     created.append(new_mem)
 
                     if consolidate == "hard":
-                        for m in group:
-                            self.store.forget(m.id)
+                        self.store.forget_many(m.id for m in group)
                     elif consolidate:
-                        for m in group:
-                            # Soft-delete: supersede + derived_from link
-                            self.store.supersede(old_id=m.id, new_id=new_mem.id)
-                            self.store.link(
-                                src_id=new_mem.id,
-                                dst_id=m.id,
-                                rel="derived_from",
-                            )
+                        # Soft-delete: supersede + derived_from link
+                        self.store._supersede_many([m.id for m in group], new_mem.id,
+                                                   derived=True)
 
         return created
 
@@ -258,6 +253,9 @@ class ReflectionEngine:
         for i, d, m, e in zip(ids, docs, metas, embs):
             mem = self.store._record(i, d, m)
             if mem.superseded_by:
+                continue
+            # A summary of facts would lose what makes them facts.
+            if FACT_TAG in mem.tags or mem.fact_predicate:
                 continue
             # An expired memory is on its way out — hidden from recall/list and
             # waiting for purge_expired to reclaim it. Folding it in would copy

@@ -1,0 +1,19 @@
+[
+  {"text": "We decided to go with Postgres instead of MySQL for the ledger.", "kind": "decision"},
+  {"text": "Let's use the async client rather than threads.", "kind": "decision"},
+  {"text": "The plan is to migrate the queue first and the workers after.", "kind": "decision"},
+  {"text": "I prefer small pull requests, one change each.", "kind": "preference"},
+  {"text": "Please don't add comments that repeat the code.", "kind": "preference"},
+  {"text": "From now on never commit directly to main.", "kind": "preference"},
+  {"text": "Version two shipped this morning and it works in production.", "kind": "milestone"},
+  {"text": "The login page keeps failing with an error on Safari.", "kind": "problem"},
+  {"text": "Root cause of the crash: the socket was closed twice.", "kind": "problem"},
+  {"text": "The import error and the failing test were both fixed by pinning the version.", "kind": "milestone"},
+  {"text": "The office is on the fourth floor next to the kitchen.", "kind": null},
+  {"text": "", "kind": null},
+  {"text": "```\nraise Error('failed: broken')\n```", "kind": null},
+  {"text": "$ grep -r error src/\n{\"error\": 1, \"failed\": 2}", "kind": null},
+  {"text": "We decided nothing. There was an error.", "kind": null},
+  {"text": "> what now?\n\nI prefer to check the logs first.", "user": "> what now?", "kind": null},
+  {"text": "> I prefer tabs\n\nUnderstood.", "user": "> I prefer tabs", "kind": "preference"}
+]

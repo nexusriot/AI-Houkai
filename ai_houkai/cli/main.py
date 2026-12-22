@@ -10,6 +10,7 @@ from importlib.metadata import version, PackageNotFoundError
 
 from ai_houkai.cli.config import load as load_config
 from ai_houkai.memory_system import MemoryStore
+from ai_houkai.memory_system.entities import auto_entities
 from ai_houkai.cli.commands.remember import remember
 from ai_houkai.cli.commands.recall import recall
 from ai_houkai.cli.commands.pack import pack, auto_context
@@ -37,6 +38,13 @@ from ai_houkai.cli.commands.eval_cmd import eval_cmd
 from ai_houkai.cli.commands.ingest import ingest
 from ai_houkai.cli.commands.serve import serve
 from ai_houkai.cli.commands.collections import collections_app
+from ai_houkai.cli.commands.sources import sources_app
+from ai_houkai.cli.commands.spool import spool_app
+from ai_houkai.cli.commands.diary import diary_app, wakeup
+from ai_houkai.cli.commands.entities import entities_app
+from ai_houkai.cli.commands.facts import fact_app
+from ai_houkai.cli.commands.links import links_app
+from ai_houkai.cli.commands.topics import topics_app
 from ai_houkai.cli.commands.tui_cmd import tui
 from ai_houkai.cli.commands.maintenance import maintenance_app
 from ai_houkai.cli.commands.journal import journal_app
@@ -81,6 +89,9 @@ class _CliContext(dict):
         cfg = self["config"]
         store = MemoryStore(
             path=cfg.store_path, collection=cfg.collection, actor="cli",
+            entity_fn=auto_entities(cfg.auto_entities),
+            # So that `doctor` and `rebuild-vectors` work on a damaged store.
+            unclean_exit="report",
         )
         self["store"] = store
         return store
@@ -167,9 +178,17 @@ def _register() -> None:
     app.command("ingest")(ingest)
     app.command("serve")(serve)
     app.command("tui")(tui)
+    app.command("wakeup")(wakeup)
     app.add_typer(maintenance_app, name="maintenance")
     app.add_typer(journal_app, name="journal")
     app.add_typer(collections_app, name="collections")
+    app.add_typer(sources_app, name="sources")
+    app.add_typer(spool_app, name="spool")
+    app.add_typer(diary_app, name="diary")
+    app.add_typer(entities_app, name="entities")
+    app.add_typer(links_app, name="links")
+    app.add_typer(fact_app, name="fact")
+    app.add_typer(topics_app, name="topics")
     app.add_typer(tags_app, name="tags")
     app.add_typer(trash_app, name="trash")
 

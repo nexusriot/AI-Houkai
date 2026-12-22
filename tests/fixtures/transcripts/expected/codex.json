@@ -1,0 +1,39 @@
+[
+ {
+  "source": "transcript:codex:0199c0de-1111",
+  "cwd": "/home/dev/projects/api",
+  "transforms": [
+   "thinking_omitted",
+   "tool_call_compact"
+  ],
+  "turns": [
+   {
+    "role": "user",
+    "text": "Add a health endpoint to the API.",
+    "ts": 1769936520.0
+   },
+   {
+    "role": "assistant",
+    "text": "[Bash] bash -lc ls src",
+    "ts": 1769936580.0
+   },
+   {
+    "role": "assistant",
+    "text": "app.py\nroutes.py",
+    "ts": 1769936640.0
+   },
+   {
+    "role": "assistant",
+    "text": "Added GET /health returning 200 with the version.",
+    "ts": 1769936700.0
+   }
+  ],
+  "chunks": [
+   {
+    "text": "> Add a health endpoint to the API.\n\n[Bash] bash -lc ls src\n\napp.py\nroutes.py\n\nAdded GET /health returning 200 with the version.",
+    "created_at": 1769936520.0,
+    "user_text": "> Add a health endpoint to the API."
+   }
+  ]
+ }
+]

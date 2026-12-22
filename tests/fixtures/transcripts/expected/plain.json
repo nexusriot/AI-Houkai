@@ -1,0 +1,61 @@
+[
+ {
+  "source": "transcript:plain:f73b9e6995cb87aa",
+  "cwd": null,
+  "transforms": [],
+  "turns": [
+   {
+    "role": "assistant",
+    "text": "Notes copied from a terminal.",
+    "ts": null
+   },
+   {
+    "role": "user",
+    "text": "how do I roll back a release?",
+    "ts": null
+   },
+   {
+    "role": "assistant",
+    "text": "Run make rollback with the previous tag. It takes about a minute.",
+    "ts": null
+   },
+   {
+    "role": "user",
+    "text": "and the database?\ndoes it roll back too?",
+    "ts": null
+   },
+   {
+    "role": "assistant",
+    "text": "No. Migrations are forward only, so write a new one instead.",
+    "ts": null
+   },
+   {
+    "role": "user",
+    "text": "ok",
+    "ts": null
+   },
+   {
+    "role": "assistant",
+    "text": "Good luck.",
+    "ts": null
+   }
+  ],
+  "chunks": [
+   {
+    "text": "Notes copied from a terminal.",
+    "created_at": null,
+    "user_text": ""
+   },
+   {
+    "text": "> how do I roll back a release?\n\nRun make rollback with the previous tag. It takes about a minute.",
+    "created_at": null,
+    "user_text": "> how do I roll back a release?"
+   },
+   {
+    "text": "> and the database?\n> does it roll back too?\n\nNo. Migrations are forward only, so write a new one instead.\n\n> ok\n\nGood luck.",
+    "created_at": null,
+    "user_text": "> and the database?\n> does it roll back too?\n> ok"
+   }
+  ]
+ }
+]

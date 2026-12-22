@@ -9,6 +9,7 @@ Commands
 
 from __future__ import annotations
 
+import shutil
 import json
 import sys
 
@@ -18,6 +19,10 @@ from rich.table import Table
 
 from ai_houkai.cli import output as out
 from ai_houkai.embed import as_chroma_embedding_function
+from ai_houkai.memory_system.identity import copy_record, delete_record, load_record
+from ai_houkai.memory_system.autolinks import autolinks_path
+from ai_houkai.memory_system.entities import EntityRegistry
+from ai_houkai.memory_system.sources import copy_ledger, delete_ledger
 
 collections_app = typer.Typer(
     name="collections",
@@ -115,6 +120,9 @@ def delete_cmd(
         typer.echo("Aborted.")
         return
     client.delete_collection(name)
+    delete_record(ctx.obj["store"].path, name)
+    delete_ledger(ctx.obj["store"].path, name)
+    autolinks_path(ctx.obj["store"].path, name).unlink(missing_ok=True)
     typer.echo(f"Deleted collection {name!r} ({count} memories).")
 
 
@@ -147,6 +155,13 @@ def copy_cmd(
         return
 
     dst_col = _open(ctx, dst)
+    path = ctx.obj["store"].path
+    have, want = load_record(path, dst), load_record(path, src)
+    if (have and want and have != want and dst_col.count()):
+        typer.echo(
+            f"Refusing to mix embedders: {dst!r} holds {have.identity!r} vectors "
+            f"and {src!r} holds {want.identity!r}.", err=True)
+        raise typer.Exit(1)
     copied = 0
     for offset in range(0, total, _BATCH):
         res = src_col.get(
@@ -165,4 +180,11 @@ def copy_cmd(
             embeddings=None if embs is None else [list(e) for e in embs],
         )
         copied += len(ids)
+    # The vectors were copied, not recomputed, so the record of which model
+    # wrote them has to travel with them.
+    copy_record(path, src, dst)
+    copy_ledger(path, src, dst, str(dst_col.id))
+    for locate in (autolinks_path, EntityRegistry.path_for):
+        if locate(path, src).exists() and not locate(path, dst).exists():
+            shutil.copyfile(locate(path, src), locate(path, dst))
     typer.echo(f"Copied {copied} memories {src!r} → {dst!r}.")

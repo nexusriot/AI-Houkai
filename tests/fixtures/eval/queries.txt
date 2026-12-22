@@ -1,0 +1,90 @@
+# split,extra tags | query | answer | options
+# answer: key=grade pairs (graded), bare keys (binary), or NONE (no result).
+# NONE cases need min_cosine; see build.py.
+# A chunk of sources/<name>.md is <name>#<position>; "span" cases need several.
+dev|how do we ship a new version to production|dep1=3,dep2=2,dep10=1,dep8=1
+dev|what database do we use|db1=3,db9=1,db13=1
+dev|how long do login tokens last|auth2=3,auth6=1
+dev|which framework is the web client built with|fe1=3,fe3=1
+dev|rules for writing regression tests|test1=3,test3=1
+dev|why did the payments queue stall|inc2=3,inc1=3
+dev|API rate limits per key|api3=3,api8=2
+dev|where are secrets stored|sec1=3
+dev|how are refunds approved|bill3=3
+dev|what does the user prefer in code reviews and pull requests|tool6=3,pref4=2
+dev|how to add a new carrier integration|car5=3,test7=1
+dev|rebuild the search index without downtime|srch2=3
+dev|message broker for background jobs|infra2=3,meet3=2
+dev|courier app offline support|mob1=3
+dev|which merchant sends the most parcels|cust2
+dev|label printer problems in the warehouse|wh2,wh3
+dev,entity|what does Tomasz Zielinski work on|team2=3,team8=2
+dev,entity|open requests from Nordlys Outdoor|cust6=3,cust1=3,cust2=1
+dev|best pizza topping for a birthday|NONE
+dev|chess opening theory for beginners|NONE
+test|roll back a bad release|dep7=3,dep1=1
+test|are we allowed to deploy on Friday|dep4=3
+test|what went wrong with the March rollout|dep6=3
+test|backup before a destructive migration|db4=3,db2=2,db5=1
+test|why was the tracking page slow|db6=3,obs6=1
+test|where should analytics and report queries run|db8=3,ml3=2
+test|rotate the token signing key|auth4=3
+test|revoke a leaked API key|auth8=3
+test|second factor for administrators|auth7=3,auth9=1
+test|dark mode setting|fe6=3
+test|wrong date shown to users in other time zones|fe7=3,loc2=1
+test|flaky checkout tests with a shared tracking number|test4=3,test3=2
+test|how are carrier APIs mocked in tests|test7=3
+test|what is required before a pull request can be merged|ci3=3,ci8=1
+test|vulnerability scanning of container images|ci6=3,sec5=1
+test|who coordinates during an incident|inc3=3,team10=2
+test|expired certificate on the ingress|inc5=3,inc6=2
+test|when is a postmortem due|inc4=3
+test|breaking change announcement period|api4=3
+test|how are webhooks signed and retried|api9=3,sup4=1
+test|pagination of list endpoints|api5=3
+test|invoice total differs by one cent|bill4=3,bill1=1
+test|which country decides the value added tax|bill6=3
+test|how long are logs kept|obs2=3
+test|alerting philosophy|obs3=3,obs5=1
+test|when is personal data of recipients deleted|sec2=3,priv1=1
+test|package manager and lock files in the monorepo|tool2=3,ci5=1
+test|how should answers be written for the user|pref1=3,pref7=1
+test|cloud bill doubled|infra5=3,infra6=1
+test|disaster recovery target|infra8=3
+test|battery drain in the courier app|mob3
+test|why did we pick RabbitMQ instead of Kafka|meet3,infra2
+test|most requested feature among merchants|cust5
+test|who pays for a return label|ret2
+test|delivery estimate was wrong|ml2
+test|dangerous goods declaration for batteries|law1
+test|tracking emails landing in spam|mail2
+test|outbox table for events|event1
+test|expiry date for feature flags|feat3,feat1
+test|scanners lost their wireless settings|hw2
+test,entity|what is Marta Lindqvist responsible for|team1=3,team10=2
+test,entity|Lufthansa Cargo|car8=3,inc9=3
+test,entity|what did Priya Raman ask for|team7=3,team3=2
+test,entity|Diego Fuentes and money changes|team9=3,team4=2
+test,entity|PostNord events|car7=3,car2=3
+test,entity|Stripe outage|bill9=3,bill2=1
+test|recipe for sourdough bread|NONE
+test|symptoms of vitamin deficiency|NONE
+test|cheap flights to the Canary Islands in winter|NONE
+test|how to tune a violin|NONE
+test|capital city of Mongolia|NONE
+test|football results from last weekend|NONE
+dev,span|what happened to labels during the Packeta cutover weekend|packeta-cutover#1=3,packeta-cutover#2=3,packeta-cutover#0=1
+dev,span|peak season load test and what it has to show|peak-season#3=3,peak-season#4=3
+dev,entity|did Marta Lindqvist approve anything lately|team1=2,team10=2
+dev,entity|changes made by DHL|car4=3,car1=2
+test,span|how do we handle Packeta pickup points|packeta-cutover#3=3,packeta-cutover#4=3
+test,span|can we return to the old Packeta file drop|packeta-cutover#5=3,packeta-cutover#6=3
+test,span|reserving vans with carriers before Christmas|peak-season#1=3,peak-season#2=3,peak-season#0=1
+test,span|who works during peak season|peak-season#5=3,peak-season#6=3
+test,span|peak season preparation for label capacity|peak-season#3=3,peak-season#4=3
+test,entity|problems reported by InPost|car9=2,car3=2
+test,entity|where do we use Redis|infra4=3
+test,entity|what was decided about Kafka|meet3=3
+test,entity|is Tomasz Zielinski available to review a carrier change|team8=3,team2=2
+test,entity|Nordlys Outdoor email languages|cust1=3,cust2=1

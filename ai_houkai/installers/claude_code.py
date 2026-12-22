@@ -23,6 +23,8 @@ CLI use (also exposed as the `ai-houkai-install-claude-code` console script):
 
     python -m ai_houkai.installers.claude_code --install
     python -m ai_houkai.installers.claude_code --install --project
+    python -m ai_houkai.installers.claude_code --hooks          # save sessions automatically
+    python -m ai_houkai.installers.claude_code --remove-hooks
     python -m ai_houkai.installers.claude_code --verify
     python -m ai_houkai.installers.claude_code --claudemd
 """
@@ -32,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -40,17 +43,34 @@ from typing import Optional
 
 from ai_houkai.installers.common import (
     DEFAULT_MEMORY_PATH,
+    HOOK_SCRIPT,
     MEMORY_GUIDE,
+    MEMORY_GUIDE_HOOKS,
     SERVER_NAME,
+    add_profile_option,
+    load_json,
     merge_server_block,
+    profile_env,
+    resolve_hook_command,
     resolve_mcp_command,
     verify_server,
+    write_json,
 )
 
 
 DEFAULT_CONFIG_PATH  = os.path.expanduser("~/.claude.json")
 PROJECT_CONFIG_PATH  = ".mcp.json"
 DEFAULT_COLLECTION   = "claude_code"
+# Hooks, unlike MCP servers, do live in settings.json.
+DEFAULT_SETTINGS_PATH = os.path.expanduser("~/.claude/settings.json")
+PROJECT_SETTINGS_PATH = os.path.join(".claude", "settings.json")
+# Claude Code event → (ai-houkai-hook event, seconds before it is killed)
+HOOK_EVENTS = {
+    "Stop":         ("stop", 10),
+    "SessionEnd":   ("session-end", 10),
+    "PreCompact":   ("pre-compact", 30),
+    "SessionStart": ("session-start", 5),
+}
 
 # DEFAULT_MEMORY_PATH and SERVER_NAME are re-exported from common — the store
 # path and server name are shared by every client, not Claude-Code-specific.
@@ -69,6 +89,40 @@ __all__ = [
 # Keeping the body shared is what stopped the three installers' copies
 # drifting apart (this one had already lost the `edit` rows).
 CLAUDEMD_SNIPPET = f"## Memory (AI-Houkai MCP)\n\n{MEMORY_GUIDE}"
+CLAUDEMD_HOOKS_SNIPPET = f"## Memory (AI-Houkai MCP)\n\n{MEMORY_GUIDE_HOOKS}"
+
+
+def _is_ours(entry: object) -> bool:
+    return isinstance(entry, dict) and HOOK_SCRIPT in str(entry.get("command", ""))
+
+
+def _without_our_hooks(settings: dict, path: str) -> dict:
+    """*settings* minus every entry that runs our hook, and minus any list or
+    object that held nothing else. Raises ValueError on a shape we do not
+    know, rather than rewriting a file we do not understand."""
+    hooks = settings.get("hooks")
+    if hooks is None:
+        return dict(settings)
+    if not isinstance(hooks, dict) or not all(isinstance(g, list) for g in hooks.values()):
+        raise ValueError(f"{path}: \"hooks\" does not have the expected layout — "
+                         f"fix it, then re-run")
+    kept: dict = {}
+    for event, groups in hooks.items():
+        out = []
+        for group in groups:
+            entries = group.get("hooks") if isinstance(group, dict) else None
+            if isinstance(entries, list) and any(map(_is_ours, entries)):
+                entries = [e for e in entries if not _is_ours(e)]
+                if not entries:
+                    continue
+                group = {**group, "hooks": entries}
+            out.append(group)
+        if out or not groups:
+            kept[event] = out
+    result = {k: v for k, v in settings.items() if k != "hooks"}
+    if kept or not hooks:
+        result = {k: (kept if k == "hooks" else v) for k, v in settings.items()}
+    return result
 
 
 @dataclass
@@ -83,6 +137,7 @@ class ClaudeCodeInstaller:
     config_path: str = DEFAULT_CONFIG_PATH
     server_name: str = SERVER_NAME
     extra_env:   dict = field(default_factory=dict)
+    settings_path: str = DEFAULT_SETTINGS_PATH   # where the hooks go
 
     @property
     def mcp_command(self) -> str:
@@ -158,6 +213,56 @@ class ClaudeCodeInstaller:
             overwrite_unparseable=overwrite_unparseable,
         )
 
+    def build_hooks_block(self) -> dict:
+        """The ``hooks`` object for settings.json."""
+        env = " ".join([
+            f"AI_HOUKAI_PATH={shlex.quote(os.path.expanduser(self.memory_path))}",
+            f"AI_HOUKAI_COLLECTION={shlex.quote(self.collection)}"])
+        script = shlex.quote(resolve_hook_command())
+        return {event: [{"hooks": [{
+            "type": "command", "timeout": timeout,
+            "command": f"{env} {script} --event {name} --harness claude-code",
+        }]}] for event, (name, timeout) in HOOK_EVENTS.items()}
+
+    def install_hooks(self) -> str:
+        """Save and offer memory on Claude Code's lifecycle events, without the
+        model having to decide to. Replaces an earlier install and leaves every
+        other hook alone. Returns the file written."""
+        settings = _without_our_hooks(load_json(self.settings_path), self.settings_path)
+        hooks = dict(settings.get("hooks") or {})
+        for event, groups in self.build_hooks_block().items():
+            hooks[event] = [*hooks.get(event, []), *groups]
+        return write_json(self.settings_path, {**settings, "hooks": hooks})
+
+    def remove_hooks(self) -> bool:
+        """Undo :meth:`install_hooks`; False when there was nothing to remove."""
+        before = load_json(self.settings_path)
+        after = _without_our_hooks(before, self.settings_path)
+        if after == before:
+            return False
+        write_json(self.settings_path, after)
+        return True
+
+    def _verify_hooks(self, stream) -> None:
+        try:
+            found = load_json(self.settings_path).get("hooks") or {}
+        except ValueError as exc:
+            print(f"  warn {exc}", file=stream)
+            return
+        ours = [e for e in HOOK_EVENTS if HOOK_SCRIPT in json.dumps(found.get(e, []))]
+        if not ours:
+            print("  info hooks not installed (optional): --hooks", file=stream)
+            return
+        missing = [e for e in HOOK_EVENTS if e not in ours]
+        print(f"  {'warn' if missing else 'ok  '} hooks registered in "
+              f"{self.settings_path}: {', '.join(ours)}"
+              + (f" (missing {', '.join(missing)})" if missing else ""), file=stream)
+        command = resolve_hook_command()
+        if os.path.isabs(command) or shutil.which(command):
+            print(f"  ok   {HOOK_SCRIPT} found", file=stream)
+        else:
+            print(f"  warn {HOOK_SCRIPT} is not on PATH", file=stream)
+
     def print_config(self, *, stream=sys.stdout) -> None:
         print("\nRegister with the Claude Code CLI (preferred):\n", file=stream)
         print(f"    claude mcp add --scope user {self.server_name} "
@@ -193,6 +298,7 @@ class ClaudeCodeInstaller:
                 pass
         else:
             print("  warn `claude` CLI not on PATH", file=stream)
+        self._verify_hooks(stream)
         return ok
 
     @staticmethod
@@ -218,6 +324,16 @@ def _main(argv: Optional[list] = None) -> int:
     ap.add_argument("--config", default=DEFAULT_CONFIG_PATH,
                     help="Path to the user-scope config for the direct-write "
                          f"fallback (default: {DEFAULT_CONFIG_PATH})")
+    ap.add_argument("--hooks", action="store_true",
+                    help="Save session checkpoints and show remembered context at "
+                         "session start, through Claude Code hooks")
+    ap.add_argument("--remove-hooks", action="store_true",
+                    help="Remove those hooks and nothing else")
+    ap.add_argument("--settings", default=None, metavar="PATH",
+                    help="settings.json for the hooks (default: "
+                         f"{DEFAULT_SETTINGS_PATH}, or ./{PROJECT_SETTINGS_PATH} "
+                         "with --project)")
+    add_profile_option(ap)
     ap.add_argument("--verify", action="store_true",
                     help="Smoke-test the MCP server")
     ap.add_argument("--claudemd", action="store_true",
@@ -229,12 +345,18 @@ def _main(argv: Optional[list] = None) -> int:
         memory_path=args.memory_path,
         collection=args.collection,
         config_path=args.config,
+        extra_env=profile_env(args.profile),
+        settings_path=args.settings or (PROJECT_SETTINGS_PATH if args.project
+                                        else DEFAULT_SETTINGS_PATH),
     )
 
     print("\nAI-Houkai · Claude Code installer")
     print(f"  Scope       : {scope}")
     print(f"  Memory path : {inst.memory_path}")
     print(f"  MCP command : {inst.mcp_command}\n")
+    if args.hooks and args.remove_hooks:
+        print("  err  choose one of --hooks and --remove-hooks")
+        return 1
 
     if args.verify:
         ok = inst.verify()
@@ -243,8 +365,21 @@ def _main(argv: Optional[list] = None) -> int:
 
     if args.claudemd:
         print("\n── CLAUDE.md snippet ─────────────────────────────────────\n")
-        print(inst.claudemd_snippet())
+        print(CLAUDEMD_HOOKS_SNIPPET if args.hooks else inst.claudemd_snippet())
         print("\n──────────────────────────────────────────────────────────\n")
+
+    if args.hooks or args.remove_hooks:
+        try:
+            if args.remove_hooks:
+                removed = inst.remove_hooks()
+                print("  hooks removed from " + inst.settings_path if removed
+                      else "  no AI-Houkai hooks in " + inst.settings_path)
+            else:
+                print(f"  hooks written: {inst.install_hooks()}")
+                print("  takes effect in the next Claude Code session\n")
+        except ValueError as exc:
+            print(f"  err  {exc}")
+            return 1
 
     if args.install:
         try:
@@ -254,7 +389,7 @@ def _main(argv: Optional[list] = None) -> int:
             return 1
         print(f"  registered via: {written}")
         print("  verify:  claude mcp list\n")
-    elif not (args.verify or args.claudemd):
+    elif not (args.verify or args.claudemd or args.hooks or args.remove_hooks):
         inst.print_config()
         print("  Run with --install to register this automatically.\n")
     return 0

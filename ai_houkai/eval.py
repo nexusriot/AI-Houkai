@@ -21,13 +21,24 @@ The metric functions also work standalone on any ranked list of ids:
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 __all__ = [
     "recall_at_k", "precision_at_k", "reciprocal_rank", "average_precision",
-    "dcg_at_k", "ndcg_at_k", "EvalCase", "EvalResult", "evaluate",
+    "dcg_at_k", "ndcg_at_k", "graded_ndcg_at_k", "EvalCase", "EvalResult",
+    "evaluate", "check_baseline", "GATED_METRICS", "MAX_GRADE",
 ]
+
+MAX_GRADE = 3
+
+# What a baseline comparison fails on. The other metrics are reported, but
+# these three are the ones a user notices.
+GATED_METRICS = ("recall_at_k", "ndcg_at_k", "no_result_accuracy")
+
+# Per-case recall arguments a gold set may carry.
+_CASE_FILTERS = ("min_cosine", "type", "tag", "source")
 
 
 def recall_at_k(retrieved: Sequence[str], relevant: Iterable[str], k: int) -> float:
@@ -108,18 +119,97 @@ def ndcg_at_k(retrieved: Sequence[str], relevant: Iterable[str], k: int) -> floa
     return dcg_at_k(retrieved, relevant, k) / idcg
 
 
+def graded_ndcg_at_k(retrieved: Sequence[str], judgments: Mapping[str, int],
+                     k: int) -> float:
+    """Normalised DCG@k with graded relevance (gain ``2**grade - 1``), in [0, 1].
+
+    With every grade equal to 1 this is exactly :func:`ndcg_at_k`.
+    """
+    seen: set[str] = set()
+    dcg = 0.0
+    for i, r in enumerate(retrieved[:k], start=1):
+        if r in seen:
+            continue
+        seen.add(r)
+        dcg += (2 ** judgments.get(r, 0) - 1) / math.log2(i + 1)
+    ideal = sorted(judgments.values(), reverse=True)[:k]
+    idcg = sum((2 ** g - 1) / math.log2(i + 1) for i, g in enumerate(ideal, start=1))
+    return dcg / idcg if idcg else 0.0
+
+
 @dataclass
 class EvalCase:
-    """One query with its known-relevant memory ids.
+    """One query and what the right answer to it is.
+
+    The answer is one of: ``relevant_ids`` (binary relevance), ``judgments``
+    (graded, ``{id: 0..3}``; an id graded 1 or higher counts as relevant), or
+    ``expect_no_results`` (the correct answer is an empty list).
 
     ``k``/``mode`` are ``None`` by default so they fall back to the
     ``default_k``/``default_mode`` passed to :func:`evaluate`; set them per-case
-    only to override.
+    only to override. ``recall_kwargs`` are forwarded to ``recall`` for this
+    case and win over the run's own.
     """
     query: str
-    relevant_ids: list[str]
+    relevant_ids: list[str] = field(default_factory=list)
     k: int | None = None
     mode: str | None = None
+    judgments: dict[str, int] | None = None
+    expect_no_results: bool = False
+    tags: tuple[str, ...] = ()
+    recall_kwargs: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def relevant(self) -> list[str]:
+        """Ids that count as relevant for the binary metrics."""
+        if self.judgments is not None:
+            return [i for i, grade in self.judgments.items() if grade >= 1]
+        return self.relevant_ids
+
+    @classmethod
+    def from_dict(cls, obj: Mapping[str, Any]) -> "EvalCase":
+        """Parse one gold-set entry; ValueError says what is wrong with it."""
+        if not isinstance(obj, Mapping):
+            raise ValueError("expected an object")
+        query = obj.get("query")
+        if not query:
+            raise ValueError("missing 'query'")
+        ids, judgments = obj.get("relevant_ids"), obj.get("judgments")
+        empty = obj.get("expect_no_results", False)
+        if not isinstance(empty, bool):
+            raise ValueError("'expect_no_results' must be true or false")
+        given = [name for name, present in (
+            ("relevant_ids", ids is not None), ("judgments", judgments is not None),
+            ("expect_no_results", empty)) if present]
+        if len(given) > 1:
+            raise ValueError(f"give exactly one of relevant_ids, judgments, "
+                             f"expect_no_results — got {' and '.join(given)}")
+        if judgments is not None:
+            if not isinstance(judgments, Mapping) or not all(
+                    isinstance(g, int) and not isinstance(g, bool)
+                    and 0 <= g <= MAX_GRADE for g in judgments.values()):
+                raise ValueError(
+                    f"'judgments' must map ids to integers 0..{MAX_GRADE}")
+            if not any(judgments.values()):
+                raise ValueError("'judgments' must grade at least one id 1 or higher")
+        elif not empty and (not isinstance(ids, list) or not ids):
+            raise ValueError("'relevant_ids' must be a non-empty list (or give "
+                             "'judgments' or 'expect_no_results')")
+        tags = obj.get("tags") or []
+        if not isinstance(tags, list):
+            raise ValueError("'tags' must be a list")
+        return cls(
+            query=str(query),
+            relevant_ids=[str(i) for i in ids or []],
+            k=obj.get("k"),
+            mode=obj.get("mode"),
+            judgments=None if judgments is None else {
+                str(i): g for i, g in judgments.items()},
+            expect_no_results=empty,
+            tags=tuple(str(t) for t in tags),
+            recall_kwargs={f: obj[f] for f in _CASE_FILTERS
+                           if obj.get(f) is not None},
+        )
 
 
 @dataclass
@@ -132,6 +222,20 @@ class EvalResult:
     map: float
     ndcg_at_k: float
     per_case: list[dict] = field(default_factory=list)
+    hit_rate_at_k: float = 0.0  # share of ranked cases with a relevant hit
+    no_result_accuracy: float | None = None  # None when no case expects nothing
+    latency_ms: dict[str, float] = field(default_factory=dict)  # p50, p95
+
+    def metrics(self) -> dict[str, float | None]:
+        """The scores alone, rounded — what a baseline file stores."""
+        return {name: None if value is None else round(value, 6)
+                for name, value in (
+                    ("recall_at_k", self.recall_at_k),
+                    ("precision_at_k", self.precision_at_k),
+                    ("mrr", self.mrr), ("map", self.map),
+                    ("ndcg_at_k", self.ndcg_at_k),
+                    ("hit_rate_at_k", self.hit_rate_at_k),
+                    ("no_result_accuracy", self.no_result_accuracy))}
 
     def summary(self) -> str:
         ks = "mixed" if self.k < 0 else str(self.k)
@@ -153,36 +257,83 @@ def evaluate(
     Recall is invoked read-only (``touch=False``) so evaluating does not perturb
     access-count / recency. Extra keyword args (e.g. ``weights=``, ``fusion=``,
     ``diversity=``) are forwarded to ``recall`` so you can A/B ranking configs.
+
+    Cases expecting an empty answer are scored only by ``no_result_accuracy``;
+    the ranking metrics average over the others.
     """
-    rs = ps = rr = ap = ng = 0.0
+    rs = ps = rr = ap = ng = hr = 0.0
+    ranked = empty = empty_ok = 0
+    latencies: list[float] = []
     per: list[dict] = []
     ks_used: set[int] = set()
     for c in cases:
         k = c.k if getattr(c, "k", None) is not None else default_k
         mode = c.mode if getattr(c, "mode", None) is not None else default_mode
         ks_used.add(k)
-        hits = store.recall(c.query, k=k, mode=mode, touch=False, **recall_kwargs)
+        started = time.perf_counter()
+        hits = store.recall(c.query, k=k, mode=mode, touch=False,
+                            **{**recall_kwargs, **c.recall_kwargs})
+        latencies.append((time.perf_counter() - started) * 1000.0)
         ids = [m.id for m, *_ in hits]
+        if c.expect_no_results:
+            empty += 1
+            empty_ok += not ids
+            per.append({"query": c.query, "k": k, "expect_no_results": True,
+                        "correct": not ids, "retrieved": ids})
+            continue
+        ranked += 1
+        relevant = c.relevant
         m = {
             "query": c.query,
             "k": k,
-            "recall_at_k": recall_at_k(ids, c.relevant_ids, k),
-            "precision_at_k": precision_at_k(ids, c.relevant_ids, k),
-            "rr": reciprocal_rank(ids, c.relevant_ids),
-            "ap": average_precision(ids, c.relevant_ids),
-            "ndcg_at_k": ndcg_at_k(ids, c.relevant_ids, k),
+            "recall_at_k": recall_at_k(ids, relevant, k),
+            "precision_at_k": precision_at_k(ids, relevant, k),
+            "rr": reciprocal_rank(ids, relevant),
+            "ap": average_precision(ids, relevant),
+            "ndcg_at_k": (graded_ndcg_at_k(ids, c.judgments, k)
+                          if c.judgments is not None
+                          else ndcg_at_k(ids, relevant, k)),
             "retrieved": ids,
         }
         per.append(m)
+        hr += bool(set(ids[:k]) & set(relevant))
         rs += m["recall_at_k"]; ps += m["precision_at_k"]
         rr += m["rr"]; ap += m["ap"]; ng += m["ndcg_at_k"]
-    n = len(cases)
-    denom = n or 1
+    denom = ranked or 1
+    latencies.sort()
+
+    def pct(p: float) -> float:
+        return round(latencies[round(p * (len(latencies) - 1))], 3)
+
     # Label the result with the k actually used when uniform, else -1 ("mixed").
     result_k = next(iter(ks_used)) if len(ks_used) == 1 else -1
     return EvalResult(
-        n=n, k=result_k,
+        n=len(cases), k=result_k,
         recall_at_k=rs / denom, precision_at_k=ps / denom,
         mrr=rr / denom, map=ap / denom, ndcg_at_k=ng / denom,
         per_case=per,
+        hit_rate_at_k=hr / denom,
+        no_result_accuracy=empty_ok / empty if empty else None,
+        latency_ms={"p50": pct(0.5), "p95": pct(0.95)} if latencies else {},
     )
+
+
+def check_baseline(metrics: Mapping[str, float | None],
+                   baseline: Mapping[str, float | None],
+                   tolerance: float = 0.02) -> list[str]:
+    """Which gated metrics fell more than *tolerance* below *baseline*.
+
+    Empty means the run passes. A metric the baseline never recorded is not
+    compared; one it did record and this run cannot compute is a failure.
+    """
+    failures = []
+    for name in GATED_METRICS:
+        want = baseline.get(name)
+        if want is None:
+            continue
+        got = metrics.get(name)
+        if got is None or got < want - tolerance:
+            shown = "nothing" if got is None else f"{got:.4f}"
+            failures.append(f"{name}: {shown} is below the baseline {want:.4f} "
+                            f"(tolerance {tolerance:g})")
+    return failures

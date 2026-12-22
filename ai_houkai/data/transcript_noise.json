@@ -1,0 +1,14 @@
+{
+  "tags": ["system-reminder", "command-message", "command-name", "command-args",
+           "local-command-stdout", "local-command-caveat", "task-notification",
+           "user-prompt-submit-hook", "hook_output"],
+  "line_patterns": [
+    "Ran \\d+ (?:Stop|SubagentStop|PreCompact|PreToolUse|PostToolUse|UserPromptSubmit|Notification|SessionStart|SessionEnd) hooks?\\b.*",
+    "…\\s*\\+\\d+ lines.*",
+    "\\[Request interrupted by user(?: for tool use)?\\][ \\t]*$"
+  ],
+  "inline_patterns": ["[ \\t]*\\[\\d+ tokens?\\][ \\t]*\\(ctrl\\+o to expand\\)"],
+  "synthetic_user_prefixes": ["<environment_context>", "<user_instructions>",
+                              "<user_shell_command>", "<turn_aborted>",
+                              "# AGENTS.md instructions for "]
+}

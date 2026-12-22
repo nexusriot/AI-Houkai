@@ -21,6 +21,8 @@ import pytest
 
 import ai_houkai.http_server.server as http_srv
 import ai_houkai.mcp_server.server as mcp_srv
+from ai_houkai.capabilities import CLASSES, PROFILES, Capability
+from ai_houkai.data import load
 
 PARITY_PATH = Path(__file__).resolve().parents[1] / "parity.json"
 
@@ -55,6 +57,48 @@ class TestManifestItself:
             values = manifest[key]
             assert values == sorted(values), f"{key} is not sorted"
             assert len(values) == len(set(values)), f"{key} has duplicates"
+
+
+class TestCapabilityRegistry:
+    """Every tool declares what it may do."""
+
+    def test_the_packaged_copy_matches_the_manifest(self, manifest):
+        assert load("tool_capabilities") == manifest["tool_capabilities"]
+
+    def test_every_tool_is_declared_exactly_once(self, manifest):
+        text = PARITY_PATH.read_text()
+        block = text[text.index('"tool_capabilities"'):]
+        names = re.findall(r'^    "(\w+)": \{', block, re.M)
+        assert sorted(names) == manifest["mcp_tools"]
+
+    def test_entries_are_well_formed(self, manifest):
+        for name, raw in manifest["tool_capabilities"].items():
+            cap = Capability.from_dict(name, raw)
+            assert cap.klass in CLASSES, name
+            assert set(raw) <= {"class", "profile", "routes", "additive",
+                                "destructive", "filesystem", "idempotent",
+                                "core_params"}, name
+            # A larger profile always contains the smaller one.
+            assert list(cap.profiles) == list(PROFILES[-len(cap.profiles):]), name
+            assert not (cap.additive and cap.destructive), name
+            if cap.klass == "read":
+                assert not (cap.additive or cap.destructive or cap.filesystem), name
+
+    def test_every_route_belongs_to_one_tool(self, manifest):
+        claimed = [r for raw in manifest["tool_capabilities"].values()
+                   for r in raw["routes"]]
+        assert len(claimed) == len(set(claimed))
+        assert sorted([*claimed, "GET /health"]) == manifest["http_routes"]
+
+    def test_annotations_follow_the_registry(self):
+        tools = asyncio.new_event_loop().run_until_complete(mcp_srv.mcp.list_tools())
+        hints = {t.name: t.annotations for t in tools}
+        assert hints["recall"].readOnlyHint is True
+        assert hints["remember"].readOnlyHint is False
+        assert hints["remember"].destructiveHint is False
+        assert hints["nuke"].destructiveHint is True
+        assert hints["edit"].idempotentHint is True
+        assert all(h.openWorldHint is False for h in hints.values())
 
 
 class TestMcpToolParity:

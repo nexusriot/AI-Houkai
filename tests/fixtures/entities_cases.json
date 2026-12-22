@@ -1,0 +1,12 @@
+[
+ {"text": "We moved the Kubernetes cluster to Hetzner in March.", "entities": ["Hetzner", "Kubernetes"]},
+ {"text": "Alice Smith asked for Postgres 16.", "entities": ["Alice Smith", "Postgres"]},
+ {"text": "Postgres is slow. Postgres needs a bigger box.", "entities": ["Postgres"]},
+ {"text": "Restarting fixed it.", "entities": []},
+ {"text": "See ChatStore.send and tracking_events in src/billing/InvoiceRun.py", "entities": ["ChatStore.send", "src/billing/InvoiceRun.py", "tracking_events"]},
+ {"text": "Use `kestrel-infra` for the charts", "entities": ["kestrel-infra"]},
+ {"text": "Fixed utils, README, app.js, os.path.join, TODO, /app, `config`, src/index.ts, package.json and WebFetch", "entities": []},
+ {"text": "commit 9f8e7d6c5b4a, digest dGhpcyBpcyBhIGxvbmcgc3RyaW5nMTIz, https://example.com/Some/Page.html", "entities": []},
+ {"text": "On Mondays the user prefers Danish pastry from Lagkagehuset.", "entities": ["Danish", "Lagkagehuset"]},
+ {"text": "", "entities": []}
+]
