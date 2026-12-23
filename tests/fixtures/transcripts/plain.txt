@@ -1,0 +1,14 @@
+Notes copied from a terminal.
+
+> how do I roll back a release?
+
+Run make rollback with the previous tag. It takes about a minute.
+
+> and the database?
+> does it roll back too?
+
+No. Migrations are forward only, so write a new one instead.
+
+> ok
+
+Good luck.

@@ -82,6 +82,12 @@ def pytest_configure(config):
 
 
 @pytest.fixture(autouse=True)
+def _private_spool(tmp_path_factory, monkeypatch):
+    """Keep the hook queue of a store under test out of the user's own."""
+    monkeypatch.setenv("AI_HOUKAI_SPOOL", str(tmp_path_factory.mktemp("spool")))
+
+
+@pytest.fixture(autouse=True)
 def _default_to_fake_embedder(request, monkeypatch):
     """Swap the default local model for FakeEmbedder in most tests.
 

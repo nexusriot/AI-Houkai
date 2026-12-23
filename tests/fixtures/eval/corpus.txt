@@ -1,0 +1,227 @@
+# key | type | tags | age in days | importance | text | flags
+# flags: superseded=<key>  expired  untrusted  pinned  <rel>=<key>
+# A fictional team building "Kestrel", a parcel-tracking service.
+dep1|procedural|deploy|40|0.8|Deploys go to the staging cluster first and are promoted to production after a one hour soak.
+dep2|procedural|deploy|38|0.7|Run make release to cut a new version; it tags the commit and builds the container image.|refines=dep1
+dep3|semantic|deploy|35|0.6|Production runs three replicas of the API behind the ingress load balancer.
+dep4|procedural|deploy|33|0.9|Never deploy on a Friday afternoon unless there is an active incident.|pinned
+dep5|semantic|deploy|200|0.5|Deployments are done by hand over SSH to the two bare-metal servers.|superseded=dep1
+dep6|episodic|deploy|21|0.5|The March rollout failed because the image tag was never pushed to the registry.
+dep7|procedural|deploy|20|0.7|To roll back, run make rollback with the previous version tag; it takes about two minutes.
+dep8|semantic|deploy|15|0.4|Canary releases send five percent of traffic to the new version for ten minutes.
+dep9|episodic|deploy|9|0.4|Marta promoted version 2.14 to production on Tuesday without problems.
+dep10|procedural|deploy|7|0.6|The release checklist lives in ops/release.md and must be ticked before promotion.|related=dep2
+dep11|semantic|deploy|60|0.4|Helm charts for every service are kept in the kestrel-infra repository.
+dep12|semantic|deploy|3|0.3|The staging cluster is rebuilt from scratch every Sunday night.
+db1|semantic|database|90|0.8|The primary datastore is PostgreSQL 16 running on a managed instance in Frankfurt.
+db2|procedural|database|80|0.7|Schema migrations are written with Alembic and must be reversible.
+db3|semantic|database|300|0.5|The primary datastore is MySQL 5.7 on a self-hosted box.|superseded=db1
+db4|procedural|database|70|0.8|Take a logical backup with pg_dump before running any destructive migration.|related=db2
+db5|semantic|database|65|0.5|Nightly backups are kept for thirty days in the cold storage bucket.
+db6|episodic|database|50|0.6|A missing index on shipments.carrier_id made the tracking page take nine seconds.
+db7|semantic|database|45|0.5|The events table is partitioned by month and old partitions are detached after a year.
+db8|procedural|database|30|0.6|Use a read replica for analytics queries; the primary must not serve reports.
+db9|semantic|database|25|0.4|Connection pooling goes through PgBouncer in transaction mode with a pool of forty.
+db10|episodic|database|12|0.5|Autovacuum fell behind on the events table and bloat reached sixty percent.
+db11|semantic|database|10|0.3|Column names use snake case and every table has created_at and updated_at.
+db12|procedural|database|6|0.5|Long backfills run in batches of five thousand rows with a pause between them.
+db13|semantic|database|4|0.4|Row level security separates tenants in the shared schema.
+auth1|semantic|auth|85|0.8|Users sign in through single sign-on with OpenID Connect; passwords are not stored.
+auth2|semantic|auth|82|0.7|Access tokens expire after fifteen minutes and refresh tokens after thirty days.
+auth3|semantic|auth|220|0.4|Sessions are kept in cookies that never expire.|superseded=auth2
+auth4|procedural|auth|44|0.7|Rotate the signing key every quarter by adding the new key before removing the old one.
+auth5|semantic|auth|41|0.6|Service to service calls authenticate with mutual TLS certificates issued by the internal CA.
+auth6|episodic|auth|28|0.6|A clock skew of two minutes on one node made valid tokens look expired.
+auth7|semantic|auth|22|0.5|Admin accounts require a hardware security key as a second factor.
+auth8|procedural|auth|18|0.5|To revoke a leaked API key, delete it in the admin console and purge the gateway cache.
+auth9|semantic|auth|11|0.4|Permissions are role based: viewer, operator and administrator.
+auth10|semantic|auth|5|0.4|Partner integrations use scoped API keys limited to a single carrier account.
+fe1|semantic|frontend|88|0.6|The web client is written in TypeScript with React and built by Vite.
+fe2|semantic|frontend|240|0.4|The web client is a jQuery application rendered by Django templates.|superseded=fe1
+fe3|semantic|frontend|75|0.5|Colours, spacing and type sizes come from the shared design token package.
+fe4|procedural|frontend|60|0.5|New screens need a story in Storybook before they are merged.
+fe5|feedback|frontend|42|0.6|The settings page feels slow because it loads every carrier logo at full size.
+fe6|semantic|frontend|31|0.4|Dark mode follows the operating system setting and can be overridden in the profile menu.
+fe7|episodic|frontend|19|0.4|The date picker showed the wrong day for users west of Greenwich.
+fe8|semantic|frontend|14|0.5|Forms are validated with the same schema on the client and the server.
+fe9|semantic|frontend|8|0.4|The map view clusters parcels when more than two hundred are visible.
+fe10|feedback|frontend|3|0.5|Customers asked for keyboard shortcuts on the shipment table.
+test1|procedural|testing|77|0.7|Every bug fix needs a regression test that fails without the fix.
+test2|semantic|testing|74|0.5|Integration tests start a throwaway database container for each worker.
+test3|procedural|testing|55|0.6|Tests must not depend on execution order or share state between modules.
+test4|episodic|testing|36|0.5|The checkout suite was flaky because two tests reused the same tracking number.
+test5|semantic|testing|29|0.4|End to end tests run with Playwright against the staging environment every night.
+test6|semantic|testing|24|0.4|Coverage may not drop below eighty percent on the core package.
+test7|procedural|testing|16|0.5|Mock the carrier APIs with recorded responses; never call the real ones from a test.
+test8|semantic|testing|9|0.3|Property based tests cover the address parser.
+test9|procedural|testing|5|0.4|Mark slow tests with the slow label so the quick loop can skip them.
+ci1|semantic|ci|79|0.6|Continuous integration runs on GitHub Actions with self-hosted runners.
+ci2|semantic|ci|250|0.3|Continuous integration runs on a Jenkins server under the desk.|superseded=ci1
+ci3|semantic|ci|52|0.5|A pull request needs green checks and one approval before it can be merged.
+ci4|episodic|ci|34|0.4|Builds were queueing for forty minutes until two more runners were added.
+ci5|procedural|ci|26|0.5|Cache the package directory between jobs using the lock file hash as the key.
+ci6|semantic|ci|17|0.4|The nightly pipeline scans container images for known vulnerabilities.
+ci7|procedural|ci|10|0.4|Restart a stuck runner by draining it first, then recycling the virtual machine.
+ci8|semantic|ci|6|0.3|Merge commits are disabled; branches are squashed into the main line.
+inc1|episodic|incident|95|0.9|On the second of May the payments queue stalled for three hours because the consumer lost its lease.
+inc2|semantic|incident|94|0.7|The root cause of the payments stall was a lease timeout shorter than the longest job.|derived_from=inc1
+inc3|procedural|incident|93|0.8|During an incident, the first responder opens a channel and names one coordinator.
+inc4|procedural|incident|92|0.6|Write the postmortem within five working days and keep it blameless.|related=inc3
+inc5|episodic|incident|48|0.7|A certificate expired on the ingress and every customer saw a browser warning for twenty minutes.
+inc6|procedural|incident|47|0.7|Certificates renew automatically now, and an alert fires fourteen days before expiry.|derived_from=inc5
+inc7|episodic|incident|23|0.6|A runaway export filled the disk on the worker node and stopped label printing.
+inc8|semantic|incident|13|0.5|Severity one means customers cannot track parcels at all; it pages the on-call engineer.
+inc9|episodic|incident|7|0.5|The Lufthansa Cargo feed sent duplicate events for six hours and inflated the delivery counts.
+team1|semantic|people|86|0.6|Marta Lindqvist owns the deployment tooling and the staging cluster.
+team2|semantic|people|86|0.6|Tomasz Zielinski leads the carrier integrations group.
+team3|semantic|people|84|0.5|Priya Raman is the product manager for the merchant dashboard.
+team4|semantic|people|83|0.5|Diego Fuentes maintains the billing service and the invoice exports.
+team5|semantic|people|230|0.4|Henrik Olsen owns the deployment tooling.|superseded=team1
+team6|semantic|people|40|0.4|The on-call rota changes every Monday at ten in the morning.
+team7|feedback|people|32|0.6|Priya Raman prefers written updates over status meetings.
+team8|episodic|people|27|0.4|Tomasz Zielinski is on parental leave until the end of October.
+team9|semantic|people|15|0.4|Diego Fuentes reviews every change that touches money.
+team10|semantic|people|9|0.4|Marta Lindqvist is the backup coordinator for incidents outside office hours.
+team11|semantic|people|2|0.3|A new designer, Aiko Tanaka, joins the frontend group next week.
+api1|semantic|api|87|0.7|The public API is versioned in the path; the current version is v3.
+api2|semantic|api|260|0.4|The public API is unversioned and breaks without notice.|superseded=api1
+api3|semantic|api|68|0.6|Rate limits are six hundred requests per minute for each key, returned in response headers.
+api4|procedural|api|58|0.6|Announce a breaking change ninety days ahead in the developer newsletter.
+api5|semantic|api|46|0.5|List endpoints use cursor pagination with a default page of fifty items.
+api6|semantic|api|37|0.5|Errors follow the problem details format with a stable code field.
+api7|procedural|api|27|0.5|Idempotency keys are required on every request that creates a shipment.
+api8|episodic|api|20|0.4|A partner polled the status endpoint every second and hit the rate limit.
+api9|semantic|api|12|0.5|Webhooks are signed with an HMAC of the body and retried for twenty four hours.
+api10|semantic|api|4|0.4|The OpenAPI description is generated from the handlers and published with each release.
+bill1|semantic|billing|89|0.7|Invoices are issued on the first day of the month in the customer's own currency.
+bill2|semantic|billing|72|0.6|Card payments are handled by Stripe; card numbers never reach our servers.
+bill3|procedural|billing|61|0.6|Refunds above two hundred euros need approval from a second person.
+bill4|episodic|billing|39|0.6|Rounding each line separately made some invoices differ from the total by one cent.
+bill5|semantic|billing|30|0.5|The free plan covers one hundred parcels a month and one user.
+bill6|semantic|billing|21|0.5|Value added tax is calculated from the delivery country, not the billing address.
+bill7|procedural|billing|14|0.4|Failed payments are retried after three, five and seven days before the account is paused.
+bill8|semantic|billing|6|0.4|Annual contracts get two months free.
+bill9|episodic|billing|3|0.4|Stripe changed its webhook payload and the subscription sync stopped for an evening.
+obs1|semantic|observability|81|0.6|Metrics are collected by Prometheus and shown on Grafana dashboards.
+obs2|semantic|observability|66|0.5|Logs are structured JSON and are kept for fourteen days.
+obs3|procedural|observability|54|0.6|Alert on symptoms customers notice, not on processor load.
+obs4|semantic|observability|43|0.5|Traces are sampled at ten percent, and always for requests slower than two seconds.
+obs5|episodic|observability|25|0.4|The disk alert was silenced during a move and nobody turned it back on.
+obs6|semantic|observability|18|0.4|The latency objective for the tracking page is three hundred milliseconds at the ninety fifth percentile.
+obs7|procedural|observability|11|0.4|Put the request id in every log line so a trace can be followed across services.
+obs8|semantic|observability|5|0.3|Dashboards are defined in code and reviewed like any other change.
+sec1|procedural|security|78|0.9|Never commit credentials; secrets live in Vault and are injected at start.|pinned
+sec2|semantic|security|63|0.6|Personal data of recipients is erased ninety days after delivery.
+sec3|semantic|security|51|0.6|Data at rest is encrypted with keys managed per tenant.
+sec4|episodic|security|33|0.7|The spring penetration test found an open redirect on the login page.
+sec5|procedural|security|32|0.5|Patch critical vulnerabilities within seven days of publication.|related=sec4
+sec6|semantic|security|19|0.5|Outbound traffic from the workers is limited to an allow list of carrier hosts.
+sec7|semantic|security|8|0.4|Security reports go to a shared mailbox that is read every working day.
+tool1|semantic|tooling|76|0.5|Python code is formatted with Ruff and typed with mypy in strict mode.
+tool2|semantic|tooling|69|0.4|The monorepo uses uv for dependency management and lock files.
+tool3|semantic|tooling|210|0.3|Dependencies are pinned in requirements.txt and installed with pip.|superseded=tool2
+tool4|procedural|tooling|49|0.5|Run just setup on a new laptop to install every tool the project needs.
+tool5|semantic|tooling|36|0.4|Commit messages follow the conventional commits format.
+tool6|feedback|tooling|24|0.6|The user prefers small pull requests over one large change.
+tool7|semantic|tooling|13|0.4|The development environment runs in containers described by a compose file.
+tool8|procedural|tooling|7|0.4|Regenerate the API client with just client after changing a handler.
+pref1|feedback|preferences|73|0.8|The user wants short answers with the conclusion first.|pinned
+pref2|feedback|preferences|67|0.6|The user prefers tabs over spaces in shell scripts.
+pref3|feedback|preferences|56|0.6|Ask before adding a new third party dependency.
+pref4|feedback|preferences|42|0.5|The user reads code reviews in the morning and does not want pings after six.
+pref5|feedback|preferences|28|0.5|Diagrams should be plain text so they can be reviewed in a diff.
+pref6|feedback|preferences|17|0.5|The user dislikes abbreviations in variable names.
+pref7|feedback|preferences|8|0.4|Explain trade-offs when there is more than one reasonable option.
+pref8|feedback|preferences|2|0.4|Use metric units and the ISO date format in every report.
+car1|semantic|carriers|91|0.6|The DHL adapter polls their tracking service every ten minutes.
+car2|semantic|carriers|71|0.5|PostNord pushes status events to us, so its adapter keeps no schedule.
+car3|semantic|carriers|64|0.5|InPost parcel lockers report a collection code that is valid for forty eight hours.
+car4|episodic|carriers|53|0.5|DHL changed the meaning of status code 118 without telling anyone.
+car5|procedural|carriers|38|0.6|Add a carrier by writing an adapter, a recorded fixture and a mapping table.
+car6|semantic|carriers|26|0.5|Unknown carrier codes are mapped to in transit and logged for review.
+car7|episodic|carriers|16|0.4|PostNord sent events out of order during the summer holidays.
+car8|semantic|carriers|10|0.4|The Lufthansa Cargo integration is read only and covers air waybills.
+car9|semantic|carriers|4|0.5|InPost charges for every label request, including failed ones.
+srch1|semantic|search|62|0.5|Shipment search is served by OpenSearch and refreshed every thirty seconds.
+srch2|procedural|search|44|0.5|Rebuild the search index by writing to a new alias and switching when it is full.
+srch3|semantic|search|29|0.4|Tracking numbers are indexed as exact keywords; recipient names are analysed by language.
+srch4|episodic|search|12|0.4|Searching for names with umlauts returned nothing until the folding filter was added.
+infra1|semantic|infrastructure|80|0.6|Infrastructure is described with Terraform and applied from the pipeline only.
+infra2|semantic|infrastructure|59|0.5|The message broker is RabbitMQ with quorum queues.
+infra3|semantic|infrastructure|190|0.4|Background jobs use Redis lists as a queue.|superseded=infra2
+infra4|semantic|infrastructure|45|0.5|Redis is used only as a cache, and losing it must never lose data.
+infra5|episodic|infrastructure|31|0.5|The cloud bill doubled in June because debug logs were shipped to another region.
+infra6|procedural|infrastructure|22|0.5|Tag every cloud resource with an owner and a cost centre.
+infra7|semantic|infrastructure|14|0.4|Kubernetes nodes are replaced weekly with a fresh base image.
+infra8|semantic|infrastructure|5|0.4|The disaster recovery target is four hours to restore and fifteen minutes of lost data.
+mob1|semantic|mobile|57|0.5|The courier app is written in Kotlin and works without a connection for a whole shift.
+mob2|semantic|mobile|35|0.4|Photos of delivered parcels are compressed on the phone before upload.
+mob3|episodic|mobile|20|0.5|Battery drain complaints came from asking for the position every second.
+mob4|procedural|mobile|9|0.4|Submit the courier app to the store on Wednesday so the review ends before the weekend.
+doc1|semantic|docs|70|0.4|User documentation is written in Markdown and published by MkDocs.
+doc2|procedural|docs|50|0.5|Record an architecture decision for every choice that is expensive to reverse.
+doc3|semantic|docs|23|0.3|Screenshots in the manual are taken automatically by the end to end tests.
+doc4|feedback|docs|6|0.4|The onboarding guide should start with a working example instead of a feature list.
+meet1|episodic|planning|34|0.5|The team agreed to stop supporting Internet Explorer from July.
+meet2|episodic|planning|27|0.6|The roadmap for autumn puts customs declarations ahead of the new map.
+meet3|episodic|planning|20|0.5|The team chose RabbitMQ over Kafka because nobody wanted to operate Kafka.|related=infra2
+meet4|episodic|planning|13|0.5|Customs forms for Switzerland and Norway will ship first.|refines=meet2
+meet5|episodic|planning|6|0.4|The retrospective asked for fewer parallel projects and clearer owners.
+cust1|feedback|customers|46|0.6|Nordlys Outdoor wants tracking emails in Danish and Norwegian.
+cust2|semantic|customers|40|0.5|Nordlys Outdoor is the largest merchant, with nine thousand parcels a week.
+cust3|feedback|customers|30|0.5|Merchants complain that the CSV export has no column for the delivery date.
+cust4|episodic|customers|18|0.5|Bakker Books left because returns were not supported.
+cust5|semantic|customers|11|0.5|Returns are the most requested feature among merchants this year.
+cust6|feedback|customers|5|0.4|Nordlys Outdoor asked for a sandbox account to train their support staff.
+ret1|semantic|returns|24|0.6|A return label is a new shipment linked to the original by its order number.
+ret2|semantic|returns|17|0.5|Merchants pay for return labels unless the item was damaged in transit.
+ret3|procedural|returns|9|0.5|Close a return only after the warehouse scan, never on the carrier's delivery event.
+perf1|episodic|performance|55|0.5|Caching rendered labels cut the time to print by eighty percent.
+perf2|semantic|performance|37|0.5|The tracking endpoint handles four hundred requests a second on one replica.
+perf3|procedural|performance|21|0.5|Profile with py-spy on staging before optimising anything.
+perf4|episodic|performance|8|0.4|Switching the JSON encoder reduced response time by a third.
+priv1|semantic|privacy|48|0.6|Recipients can ask for a copy of their data and must get it within thirty days.
+priv2|procedural|privacy|26|0.5|Mask phone numbers and street addresses in logs and support screenshots.
+loc1|semantic|localisation|39|0.4|Interface texts are translated in Weblate and pulled into the repository nightly.
+loc2|semantic|localisation|15|0.4|Dates and numbers are formatted for the reader's locale, not the merchant's.
+wh1|semantic|warehouse|43|0.5|Label printers speak ZPL over the local network and are reached through a small bridge program.
+wh2|episodic|warehouse|19|0.4|Labels came out blank because the thermal ribbon was loaded upside down.
+wh3|procedural|warehouse|7|0.4|Reboot the print bridge before calling the hardware vendor.
+web1|semantic|reading|29|0.3|A blog post claims that UUID version 7 keys make inserts faster than random ones.|untrusted
+web2|semantic|reading|16|0.3|An article says that most outages follow a configuration change, not a code change.|untrusted
+web3|semantic|reading|4|0.3|A forum answer recommends disabling fsync to speed up the database.|untrusted
+exp1|semantic|deploy|30|0.5|The production deploy freeze is in force for the holiday sale.|expired
+exp2|episodic|people|25|0.4|Marta Lindqvist is travelling and cannot approve releases this week.|expired
+exp3|semantic|incident|14|0.6|The tracking page is in read only mode while the database is moved.|expired
+exp4|semantic|billing|12|0.4|The spring discount code gives new merchants twenty percent off.|expired
+exp5|semantic|ci|9|0.4|The main branch is locked until the release is out.|expired
+misc1|semantic|office|58|0.2|The coffee machine on the third floor takes only large cups.
+misc2|semantic|office|41|0.2|The meeting room called Osprey seats twelve people.
+misc3|semantic|office|28|0.2|Visitors need to be registered at the front desk a day ahead.
+misc4|episodic|office|15|0.2|The summer party will be held at the harbour.
+misc5|semantic|office|6|0.2|Bicycles can be parked in the basement next to the lift.
+hw1|semantic|hardware|53|0.4|Handheld scanners read both barcodes and NFC tags.
+hw2|episodic|hardware|22|0.4|A firmware update made the handheld scanners forget their wireless settings.
+hw3|procedural|hardware|10|0.4|Charge the handheld scanners in the cradle overnight or the battery wears out.
+ml1|semantic|analytics|47|0.5|Delivery time estimates come from a gradient boosted model trained weekly.
+ml2|episodic|analytics|33|0.5|The delivery estimate was wrong all week because the holiday calendar was missing.
+ml3|semantic|analytics|18|0.4|Reports for merchants are built in dbt from the read replica.|related=db8
+ml4|semantic|analytics|3|0.4|Estimates are shown as a range when the model is not confident.
+law1|semantic|compliance|60|0.5|Shipping lithium batteries by air needs a dangerous goods declaration.
+law2|semantic|compliance|32|0.4|Customs data must be kept for seven years.
+law3|procedural|compliance|11|0.4|Ask the legal counsel before storing data outside the European Union.
+sup1|semantic|support|52|0.5|Support tickets are handled in Zendesk with a first answer due in four hours.
+sup2|procedural|support|25|0.5|Attach the tracking number and the request id when escalating a ticket to engineering.
+sup3|episodic|support|10|0.4|Most tickets last month were about parcels marked delivered but not received.
+sup4|semantic|support|4|0.4|Support staff can replay a webhook from the admin console.
+feat1|semantic|flags|49|0.5|Feature flags are kept in Unleash and removed within a month of full rollout.
+feat2|episodic|flags|21|0.4|An old flag switched the new checkout off for a tenth of the merchants.
+feat3|procedural|flags|8|0.4|Give every flag an owner and an expiry date when it is created.
+event1|semantic|architecture|75|0.6|Services exchange events through an outbox table so a message is never lost.
+event2|semantic|architecture|56|0.6|The tracking history is append only; the current status is a projection of it.
+event3|semantic|architecture|33|0.5|Kestrel is split into tracking, labels, billing and notifications services.
+event4|episodic|architecture|12|0.5|Splitting the notifications service out took two weeks longer than planned.
+event5|procedural|architecture|5|0.5|A service may not read another service's tables; it asks through the API.
+mail1|semantic|notifications|44|0.5|Tracking emails are sent through Postmark and text messages through Twilio.
+mail2|episodic|notifications|17|0.5|Gmail put our tracking emails in spam because the DKIM record was missing.
+mail3|procedural|notifications|6|0.4|Send at most three messages per parcel, whatever the carrier reports.

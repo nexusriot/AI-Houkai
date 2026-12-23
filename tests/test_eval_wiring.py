@@ -62,6 +62,31 @@ class TestGoldsetParsing:
         with pytest.raises(ValueError, match=match):
             load_goldset(path)
 
+    def test_parses_every_kind_of_answer(self, tmp_path):
+        path = tmp_path / "gold.jsonl"
+        path.write_text(
+            '{"query": "a", "judgments": {"x": 3, "y": 1, "z": 0}, "tags": ["dev"]}\n'
+            '{"query": "b", "expect_no_results": true, "min_cosine": 0.35}\n')
+        graded, empty = load_goldset(path)
+        assert graded.relevant == ["x", "y"] and graded.tags == ("dev",)
+        assert empty.expect_no_results
+        assert empty.recall_kwargs == {"min_cosine": 0.35}
+
+    @pytest.mark.parametrize("line,match", [
+        ('{"query": "q", "relevant_ids": ["a"], "judgments": {"a": 1}}', "exactly one"),
+        ('{"query": "q", "relevant_ids": ["a"], "expect_no_results": true}',
+         "exactly one"),
+        ('{"query": "q", "judgments": {"a": 4}}', "0..3"),
+        ('{"query": "q", "judgments": {"a": 0}}', "at least one"),
+        ('{"query": "q", "expect_no_results": "yes"}', "true or false"),
+        ('{"query": "q", "expect_no_results": false}', "non-empty list"),
+    ])
+    def test_a_case_has_exactly_one_kind_of_answer(self, tmp_path, line, match):
+        path = tmp_path / "bad.jsonl"
+        path.write_text('{"query": "ok", "relevant_ids": ["a"]}\n' + line + "\n")
+        with pytest.raises(ValueError, match=rf"bad\.jsonl:2: .*{match}"):
+            load_goldset(path)
+
     def test_empty_goldset_is_an_error(self, tmp_path):
         path = tmp_path / "empty.jsonl"
         path.write_text("# only comments\n\n")
@@ -171,6 +196,50 @@ class TestEvalCli:
         assert out["per_case"][0]["query"] == "postgres vacuum runs nightly"
         assert "retrieved" in out["per_case"][0]
 
+    def _gold(self, tmp_path, ids):
+        gold = tmp_path / "gold.jsonl"
+        gold.write_text("".join(json.dumps(c) + "\n" for c in (
+            {"query": "postgres vacuum runs nightly", "tags": ["dev"],
+             "judgments": {ids["postgres vacuum runs nightly"]: 3}},
+            {"query": "unrelated words", "expect_no_results": True,
+             "min_cosine": 0.99, "tags": ["test"]})))
+        return str(gold)
+
+    def test_reports_the_new_metrics(self, tmp_path):
+        gold = self._gold(tmp_path, self._seed(tmp_path))
+        out = json.loads(self._run(tmp_path, "eval", gold, "--json").stdout)
+        assert out["n"] == 2 and out["hit_rate_at_k"] == 1.0
+        assert out["no_result_accuracy"] == 1.0 and out["ndcg_at_k"] == 1.0
+        assert set(out["latency_ms"]) == {"p50", "p95"}
+        table = self._run(tmp_path, "eval", gold, "--per-case")
+        assert table.exit_code == 0 and "no-result accuracy" in table.stdout
+
+    def test_tag_selects_a_subset(self, tmp_path):
+        gold = self._gold(tmp_path, self._seed(tmp_path))
+        out = json.loads(self._run(
+            tmp_path, "eval", gold, "--json", "--tag", "dev").stdout)
+        assert out["n"] == 1 and out["no_result_accuracy"] is None
+        missing = self._run(tmp_path, "eval", gold, "--tag", "nope")
+        assert missing.exit_code == 1 and "nope" in missing.stderr
+
+    def test_baseline_round_trip(self, tmp_path):
+        gold = self._gold(tmp_path, self._seed(tmp_path))
+        base = tmp_path / "baseline.json"
+        assert self._run(tmp_path, "eval", gold,
+                         "--write-baseline", str(base)).exit_code == 0
+        assert self._run(tmp_path, "eval", gold,
+                         "--check-baseline", str(base)).exit_code == 0
+        other = self._run(tmp_path, "eval", gold, "--mode", "semantic",
+                          "--check-baseline", str(base))
+        assert other.exit_code == 1 and "no baseline for 'semantic'" in other.stderr
+        doc = json.loads(base.read_text())
+        doc["configs"]["hybrid"]["ndcg_at_k"] = 1.5
+        base.write_text(json.dumps(doc))
+        worse = self._run(tmp_path, "eval", gold, "--check-baseline", str(base))
+        assert worse.exit_code == 1 and "REGRESSION ndcg_at_k" in worse.stderr
+        assert self._run(tmp_path, "eval", gold, "--check-baseline", str(base),
+                         "--tolerance", "0.6").exit_code == 0
+
     def test_missing_goldset_is_a_clean_error(self, tmp_path):
         self._seed(tmp_path)
         res = self._run(tmp_path, "eval", str(tmp_path / "absent.jsonl"))
@@ -204,6 +273,14 @@ class TestEvalRecallMcpTool:
             {"query": "mixed k subject two", "relevant_ids": [b["id"]], "k": 5},
         ])
         assert mixed["k"] == -1
+
+    def test_accepts_graded_and_empty_cases(self, mcp_store):
+        a = srv.remember(text="graded subject")
+        out = srv.eval_recall(cases=[
+            {"query": "graded subject", "judgments": {a["id"]: 2}},
+            {"query": "nothing like it", "expect_no_results": True,
+             "min_cosine": 0.99}])
+        assert out["ndcg_at_k"] == 1.0 and out["no_result_accuracy"] == 1.0
 
     def test_is_read_only(self, mcp_store):
         created = srv.remember(text="mcp eval read-only subject")

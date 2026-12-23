@@ -1,0 +1,11 @@
+{
+  "works_on": {"single_valued": false},
+  "owns": {"single_valued": true},
+  "depends_on": {"single_valued": false},
+  "uses": {"single_valued": false},
+  "decided": {"single_valued": false},
+  "status": {"single_valued": true},
+  "located_in": {"single_valued": true},
+  "prefers": {"single_valued": true},
+  "measured": {"single_valued": false}
+}

@@ -1,0 +1,26 @@
+[
+ {
+  "source": "transcript:claude-ai:c1a0de00-aaaa",
+  "cwd": null,
+  "transforms": [],
+  "turns": [
+   {
+    "role": "user",
+    "text": "When should I plant tomatoes in a cold climate?",
+    "ts": 1772352000.0
+   },
+   {
+    "role": "assistant",
+    "text": "After the last frost, usually late May. Start the seeds indoors in March.",
+    "ts": 1772352005.0
+   }
+  ],
+  "chunks": [
+   {
+    "text": "> When should I plant tomatoes in a cold climate?\n\nAfter the last frost, usually late May. Start the seeds indoors in March.",
+    "created_at": 1772352000.0,
+    "user_text": "> When should I plant tomatoes in a cold climate?"
+   }
+  ]
+ }
+]

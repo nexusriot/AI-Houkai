@@ -381,7 +381,7 @@ class TestKeepAliveBodyDrain:
 
     urllib opens a fresh connection per request, so these use
     http.client.HTTPConnection, which reuses one socket like every pooling
-    client (requests.Session, Go http.Client, reverse proxies).
+    client (requests.Session, reverse proxies).
     """
 
     @staticmethod
@@ -685,7 +685,7 @@ class TestTrashPurgeHonoursRetention:
 
     The handler used to read only `memory_id`, so a client asking to reclaim
     month-old entries got every recoverable memory destroyed instead — silently,
-    and with no way back. The Go port and the MCP tool both take the argument.
+    and with no way back. The MCP tool takes the same argument.
     """
 
     def _trash_two(self, server):
@@ -828,11 +828,10 @@ class TestArchiveRouteGate:
 
 
 class TestSurfaceBoundaries:
-    """Boundary answers the Go port now matches.
+    """Boundary answers of the HTTP surface.
 
-    A cross-port probe (same requests, same stub embedder, both servers) found
-    the two surfaces disagreeing on what a supplied zero means and on which
-    failures are the client's. These pin the Python side of each contract.
+    A probe of the surface found it unclear what a supplied zero means and
+    which failures are the client's. These pin each contract.
     """
 
     def test_empty_batch_is_not_created(self, server):
@@ -1014,3 +1013,12 @@ class TestDeleteTagDecodesPath:
         status, body = _req(server, "DELETE", f"/tags/{enc}")
         assert status == 200 and body["changed"] == 1 and body["tag"] == tag
         assert store.get(m.id).tags == ["other"]
+
+
+def test_packs_are_fenced_only_when_asked(server):
+    _req(server, "POST", "/memories", {"text": "the staging cluster deploys first"})
+    for path, arg in (("/recall_pack", "query"), ("/auto_context", "task")):
+        _, plain = _req(server, "POST", path, {arg: "staging cluster"})
+        assert "stored-memory-" not in plain["text"] and "fenced" not in plain
+        _, fenced = _req(server, "POST", path, {arg: "staging cluster", "fence": True})
+        assert "<stored-memory-" in fenced["text"] and fenced["fenced"] is True

@@ -362,3 +362,68 @@ def test_memory_guide_is_shared_not_copied() -> None:
                     oc_mod.AGENTS_SNIPPET):
         assert common.MEMORY_GUIDE in snippet
         assert "edit(memory_id" in snippet
+
+
+class TestClaudeCodeHooks:
+    @staticmethod
+    def _install(path):
+        inst = ClaudeCodeInstaller(settings_path=str(path), memory_path="/my mem/x",
+                                   collection="col")
+        inst.install_hooks()
+        return inst
+
+    ORIGINAL = {
+        "model": "x",
+        "hooks": {
+            "Stop": [{"hooks": [{"type": "command", "command": "notify-send done"}]}],
+            "PostToolUse": [{"matcher": "Edit", "hooks": [
+                {"type": "command", "command": "fmt"}]}],
+        },
+        "permissions": {"allow": ["Bash(ls)"]},
+    }
+
+    @pytest.mark.parametrize("original", [{}, {"model": "x"}, ORIGINAL, {"hooks": {}}])
+    def test_install_twice_then_remove_restores_the_file(self, tmp_path, original):
+        path = tmp_path / "settings.json"
+        path.write_text(json.dumps(original))
+        inst = self._install(path)
+        once = path.read_text()
+        self._install(path)
+        assert path.read_text() == once
+        hooks = json.loads(once)["hooks"]
+        assert once.count("ai-houkai-hook") == 4
+        for event, groups in original.get("hooks", {}).items():
+            assert hooks[event][:len(groups)] == groups
+        assert inst.remove_hooks()
+        restored = json.loads(path.read_text())
+        assert restored == original or (original == {"hooks": {}} and not restored.get("hooks"))
+        assert not inst.remove_hooks()
+
+    def test_our_entry_is_removed_from_a_shared_group(self, tmp_path):
+        path = tmp_path / "settings.json"
+        mine = {"type": "command", "command": "/old/ai-houkai-hook --event stop"}
+        theirs = {"type": "command", "command": "other"}
+        path.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [mine, theirs]}]}}))
+        assert ClaudeCodeInstaller(settings_path=str(path)).remove_hooks()
+        assert json.loads(path.read_text()) == {"hooks": {"Stop": [{"hooks": [theirs]}]}}
+
+    def test_the_command_is_quoted_and_names_the_store(self, tmp_path):
+        path = tmp_path / "settings.json"
+        self._install(path)
+        entry = json.loads(path.read_text())["hooks"]["SessionStart"][0]["hooks"][0]
+        assert entry["command"].startswith("AI_HOUKAI_PATH='/my mem/x' AI_HOUKAI_COLLECTION=col ")
+        assert "--event session-start --harness claude-code" in entry["command"]
+
+    @pytest.mark.parametrize("text", ["{bad", '{"hooks": []}', '{"hooks": {"Stop": {}}}'])
+    def test_a_file_we_do_not_understand_is_left_alone(self, tmp_path, text, capsys):
+        path = tmp_path / "settings.json"
+        path.write_text(text)
+        assert cc_mod._main(["--hooks", "--settings", str(path)]) == 1
+        assert path.read_text() == text
+
+    def test_the_guide_matches_the_install(self, tmp_path, capsys):
+        path = tmp_path / "settings.json"
+        assert cc_mod._main(["--hooks", "--claudemd", "--settings", str(path)]) == 0
+        assert "saved for you" in capsys.readouterr().out
+        assert cc_mod._main(["--claudemd"]) == 0
+        assert "saved for you" not in capsys.readouterr().out

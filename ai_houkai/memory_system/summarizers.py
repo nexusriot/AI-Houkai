@@ -21,35 +21,22 @@ maintenance daemon.
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-import urllib.request
+import urllib.request  # noqa: F401 — part of what callers may replace
 from typing import TYPE_CHECKING, Callable
+
+from ai_houkai.llm import LLM, Anthropic, OpenAI, build_llm
 
 from .reflection import _default_summarizer
 
 if TYPE_CHECKING:
     from .store import Memory
 
-try:
-    from openai import OpenAI
-except ImportError:
-    OpenAI = None  # type: ignore
-
-try:
-    from anthropic import Anthropic
-except ImportError:
-    Anthropic = None  # type: ignore
-
 log = logging.getLogger(__name__)
 
 Summarizer = Callable[["list[Memory]"], str]
 
 PROVIDERS = ("extractive", "ollama", "openai", "anthropic")
-
-_DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
-_MAX_TOKENS = 1024
 
 PROMPT_TEMPLATE = (
     "You are condensing an AI agent's episodic memories into one durable "
@@ -66,71 +53,8 @@ def render_prompt(memories: "list[Memory]") -> str:
     return PROMPT_TEMPLATE.format(events=events)
 
 
-def _ollama_summarizer(model: str) -> Summarizer:
-    """Chat against Ollama's OpenAI-compatible endpoint using stdlib only."""
-
-    def summarize(memories: "list[Memory]") -> str:
-        base = os.environ.get("OLLAMA_BASE_URL", _DEFAULT_OLLAMA_BASE_URL)
-        base = base.rstrip("/")
-        if not base.endswith("/v1"):
-            base += "/v1"
-        body = json.dumps({
-            "model": model,
-            "messages": [{"role": "user", "content": render_prompt(memories)}],
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            f"{base}/chat/completions",
-            data=body,
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
-
-    return summarize
-
-
-def _openai_summarizer(model: str) -> Summarizer:
-    if OpenAI is None:
-        raise ImportError(
-            "openai SDK is required for an 'openai:' summarizer — "
-            'pip install "ai-houkai[openai]"'
-        )
-
-    def summarize(memories: "list[Memory]") -> str:
-        # Built at call time so a missing/invalid key surfaces inside the
-        # _with_fallback guard (degrade to extractive) rather than crashing
-        # build_summarizer() — e.g. in the unattended maintenance daemon.
-        client = OpenAI()
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": render_prompt(memories)}],
-        )
-        return resp.choices[0].message.content or ""
-
-    return summarize
-
-
-def _anthropic_summarizer(model: str) -> Summarizer:
-    if Anthropic is None:
-        raise ImportError(
-            "anthropic SDK is required for an 'anthropic:' summarizer — "
-            'pip install "ai-houkai[claude]"'
-        )
-
-    def summarize(memories: "list[Memory]") -> str:
-        # Built at call time — see _openai_summarizer for the rationale.
-        client = Anthropic()
-        resp = client.messages.create(
-            model=model,
-            max_tokens=_MAX_TOKENS,
-            messages=[{"role": "user", "content": render_prompt(memories)}],
-        )
-        return "".join(
-            block.text for block in resp.content if getattr(block, "type", "") == "text"
-        )
-
-    return summarize
+def _llm_summarizer(llm: LLM) -> Summarizer:
+    return lambda memories: llm.complete("", render_prompt(memories))
 
 
 def _with_fallback(inner: Summarizer, spec: str) -> Summarizer:
@@ -188,11 +112,8 @@ def build_summarizer(spec: str | None, *, fallback: bool = True) -> Summarizer:
             f"expected e.g. '{provider}:MODEL'"
         )
 
-    if provider == "ollama":
-        inner = _ollama_summarizer(model)
-    elif provider == "openai":
-        inner = _openai_summarizer(model)
-    else:
-        inner = _anthropic_summarizer(model)
+    llm = build_llm(f"{provider}:{model}",
+                    sdks={"openai": OpenAI, "anthropic": Anthropic})
+    inner = _llm_summarizer(llm)
 
     return _with_fallback(inner, spec) if fallback else inner

@@ -16,6 +16,9 @@ def serve(
         envvar="AI_HOUKAI_HTTP_TOKEN",
         help="Require 'Authorization: Bearer <token>' on every request (except /health)",
     ),
+    read_only: bool = typer.Option(
+        False, "--read-only", envvar="AI_HOUKAI_READ_ONLY",
+        help="Refuse every request that would change the store"),
 ) -> None:
     """Serve the memory store over a JSON HTTP/REST API.
 
@@ -33,8 +36,9 @@ def serve(
     auth = "(token required)" if token else "(open — no auth)"
     typer.echo(
         f"AI-Houkai HTTP API → http://{host}:{port}  {auth}\n"
-        f"store: {store.path}  collection: {store.collection_name}\n"
+        f"{'read-only  ' if read_only else ''}store: {store.path}  collection: {store.collection_name}\n"
         f"Press Ctrl-C to stop.",
         err=True,
     )
-    run_server(host=host, port=port, store=store, auth_token=token)
+    run_server(host=host, port=port, store=store, auth_token=token,
+               read_only=read_only)

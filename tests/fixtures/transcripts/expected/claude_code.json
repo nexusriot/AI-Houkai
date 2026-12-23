@@ -1,0 +1,91 @@
+[
+ {
+  "source": "transcript:claude-code:9d1e6c1a-0000-4000-8000-000000000001",
+  "cwd": "/home/dev/projects/webshop",
+  "transforms": [
+   "noise_stripped",
+   "thinking_omitted",
+   "tool_call_compact",
+   "tool_result_head_tail",
+   "tool_result_omitted",
+   "tool_result_head",
+   "tool_result_truncated",
+   "attachment_placeholder",
+   "newline_collapse"
+  ],
+  "turns": [
+   {
+    "role": "user",
+    "text": "Why does the checkout test fail?",
+    "ts": 1767607260.0
+   },
+   {
+    "role": "assistant",
+    "text": "Let me look at it.\n\n[Bash] pytest tests/test_checkout.py -x",
+    "ts": 1767607320.0
+   },
+   {
+    "role": "assistant",
+    "text": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n... [20 lines omitted] ...\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\nline 50\nline 51\nline 52\nline 53\nline 54\nline 55\nline 56\nline 57\nline 58\nline 59\nline 60",
+    "ts": 1767607380.0
+   },
+   {
+    "role": "assistant",
+    "text": "[Read src/cart.py:10-29]\n\n[Grep] def total in src\n\n[Edit src/cart.py]\n\n[WebFetch] {\"prompt\": \"read\", \"url\": \"https://example.com\"}",
+    "ts": 1767607440.0
+   },
+   {
+    "role": "assistant",
+    "text": "src/f0.py:1:def total\nsrc/f1.py:1:def total\nsrc/f2.py:1:def total\nsrc/f3.py:1:def total\nsrc/f4.py:1:def total\nsrc/f5.py:1:def total\nsrc/f6.py:1:def total\nsrc/f7.py:1:def total\nsrc/f8.py:1:def total\nsrc/f9.py:1:def total\nsrc/f10.py:1:def total\nsrc/f11.py:1:def total\nsrc/f12.py:1:def total\nsrc/f13.py:1:def total\nsrc/f14.py:1:def total\nsrc/f15.py:1:def total\nsrc/f16.py:1:def total\nsrc/f17.py:1:def total\nsrc/f18.py:1:def total\nsrc/f19.py:1:def total\n\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…",
+    "ts": 1767607500.0
+   },
+   {
+    "role": "assistant",
+    "text": "The rounding was wrong: totals were rounded per line instead of per order. I fixed it.",
+    "ts": 1767607560.0
+   },
+   {
+    "role": "user",
+    "text": "Great. We decided to keep prices in cents from now on.\n\n[image]",
+    "ts": 1767607740.0
+   },
+   {
+    "role": "assistant",
+    "text": "Noted, prices stay in integer cents.\n\nAnything else?",
+    "ts": 1767607800.0
+   }
+  ],
+  "chunks": [
+   {
+    "text": "> Why does the checkout test fail?\n\nLet me look at it.\n\n[Bash] pytest tests/test_checkout.py -x\n\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n... [20 lines omitted] ...\nline 41\nline 42\nline 43\nline 44\nline 45\nline 46\nline 47\nline 48\nline 49\nline 50\nline 51\nline 52\nline 53\nline 54\nline 55\nline 56\nline 57\nline 58\nline 59\nline 60\n\n[Read src/cart.py:10-29]\n\n[Grep] def total in src\n\n[Edit src/cart.py]\n\n[WebFetch] {\"prompt\": \"read\", \"url\": \"https://example.com\"}\n\nsrc/f0.py:1:def total\nsrc/f1.py:1:def total\nsrc/f2.py:1:def total\nsrc/f3.py:1:def total\nsrc/f4.py:1:def total\nsrc/f5.py:1:def total\nsrc/f6.py:1:def total\nsrc/f7.py:1:def total\nsrc/f8.py:1:def total\nsrc/f9.py:1:def total\n",
+    "created_at": 1767607260.0,
+    "user_text": "> Why does the checkout test fail?"
+   },
+   {
+    "text": "> Why does the checkout test fail?… (cont.)\n\nsrc/f10.py:1:def total\nsrc/f11.py:1:def total\nsrc/f12.py:1:def total\nsrc/f13.py:1:def total\nsrc/f14.py:1:def total\nsrc/f15.py:1:def total\nsrc/f16.py:1:def total\nsrc/f17.py:1:def total\nsrc/f18.py:1:def total\nsrc/f19.py:1:def total\n\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "created_at": 1767607260.0,
+    "user_text": ""
+   },
+   {
+    "text": "> Why does the checkout test fail?… (cont.)\n\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "created_at": 1767607260.0,
+    "user_text": ""
+   },
+   {
+    "text": "> Why does the checkout test fail?… (cont.)\n\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "created_at": 1767607260.0,
+    "user_text": ""
+   },
+   {
+    "text": "> Why does the checkout test fail?… (cont.)\n\nxxxxxxxxxxxxxx…\n\nThe rounding was wrong: totals were rounded per line instead of per order. I fixed it.",
+    "created_at": 1767607260.0,
+    "user_text": ""
+   },
+   {
+    "text": "> Great. We decided to keep prices in cents from now on.\n>\n> [image]\n\nNoted, prices stay in integer cents.\n\nAnything else?",
+    "created_at": 1767607740.0,
+    "user_text": "> Great. We decided to keep prices in cents from now on.\n>\n> [image]"
+   }
+  ]
+ }
+]

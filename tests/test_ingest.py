@@ -104,7 +104,7 @@ class TestIngestCommand:
         listed = _invoke(["list", "--format", "json"], store_path)
         data = json.loads(listed.output)
         assert len(data) == 2
-        assert all(d["source"] == "ingest:notes.md" for d in data)
+        assert all(d["source"] == f"file:{notes.resolve()}" for d in data)
         assert all("ops" in d["tags"] for d in data)
 
     def test_ingest_stdin(self, tmp_path):
@@ -116,7 +116,7 @@ class TestIngestCommand:
         assert result.exit_code == 0, result.output
         assert "Stored 1 memories." in result.output
         data = json.loads(_invoke(["list", "--format", "json"], store_path).output)
-        assert data[0]["source"] == "ingest:stdin"
+        assert data[0]["source"].startswith("stdin:")
         assert data[0]["type"] == "episodic"  # ingest default
 
     def test_dry_run_writes_nothing(self, tmp_path):

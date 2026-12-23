@@ -7,7 +7,7 @@ small SBC, or against a hosted embedding service — and it forces every test to
 load a real model.
 
 This module supplies stdlib-only alternatives that speak the OpenAI
-``/v1/embeddings`` protocol, mirroring ``go/internal/embed``. They are plain
+``/v1/embeddings`` protocol. They are plain
 callables matching ChromaDB's embedding-function protocol
 (``fn(list[str]) -> list[list[float]]``) and go straight into
 ``MemoryStore(embedding_function=...)``::
@@ -32,15 +32,15 @@ summarizers use::
     build_embedder("local:all-MiniLM-L6-v2")      # sentence-transformers
 
 **Changing the embedding model changes the vector space.** Vectors written by
-one model are meaningless to another; ``houkai doctor`` carries an embed-dim
-guardrail that catches the obvious case (different dimensions), but two models
-of the same width will silently produce nonsense rankings. Re-embed via
-export + ``import --regenerate-vectors`` when switching.
+one model are meaningless to another, so the store records which one it was
+built with and refuses a different one (``memory_system/identity.py``).
+Re-embed with ``houkai rebuild-vectors`` when switching.
 """
 
 from __future__ import annotations
 
 import functools
+import http.client
 import json
 import logging
 import os
@@ -53,6 +53,7 @@ from chromadb.utils import embedding_functions
 
 __all__ = [
     "EmbeddingError",
+    "EmbeddingRefused",
     "OpenAICompatibleEmbedder",
     "OllamaEmbedder",
     "PROVIDERS",
@@ -72,6 +73,11 @@ PROVIDERS = ("local", "openai", "ollama", "digitalocean")
 
 class EmbeddingError(RuntimeError):
     """The embedding backend could not be reached or returned a bad payload."""
+
+
+class EmbeddingRefused(EmbeddingError):
+    """The backend works and refused this text, e.g. one that is too long. A
+    class of its own because Chroma re-raises by type and drops attributes."""
 
 
 @functools.lru_cache(maxsize=None)
@@ -123,9 +129,13 @@ def _post_json(url: str, payload: dict, headers: dict, timeout: float) -> dict:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")[:500]
-        raise EmbeddingError(f"{url} returned HTTP {exc.code}: {body}") from exc
-    except urllib.error.URLError as exc:
-        raise EmbeddingError(f"{url} unreachable: {exc.reason}") from exc
+        kind = EmbeddingRefused if exc.code in (400, 413, 422) else EmbeddingError
+        raise kind(f"{url} returned HTTP {exc.code}: {body}") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        # Not only URLError: a timeout while waiting for the answer and a
+        # connection closed halfway are raised as they are.
+        reason = getattr(exc, "reason", None) or exc or type(exc).__name__
+        raise EmbeddingError(f"{url} unreachable: {reason}") from exc
     except json.JSONDecodeError as exc:
         raise EmbeddingError(f"{url} returned invalid JSON: {exc}") from exc
 
@@ -306,6 +316,15 @@ class OllamaEmbedder:
         return out
 
 
+@functools.lru_cache(maxsize=None)
+def _shared_embedder(cls, *args: str):
+    """One embedder per backend, model and key for the whole process, as
+    :func:`local_embedder` does for the local models. The store's cache of query
+    vectors goes by the embedder object: with one object per store, a search
+    over N collections sent the same query to the paid endpoint N times."""
+    return cls(*args)
+
+
 def build_embedder(spec: str | None):
     """Build an embedding function from a ``provider:model`` spec.
 
@@ -340,11 +359,12 @@ def build_embedder(spec: str | None):
     if provider == "local":
         return local_embedder(model)
     if provider == "ollama":
-        return OllamaEmbedder(model, base_override or _OLLAMA_BASE_URL)
+        return _shared_embedder(OllamaEmbedder, model, base_override or _OLLAMA_BASE_URL)
 
     key_env = "OPENAI_API_KEY" if provider == "openai" else "DIGITALOCEAN_API_KEY"
     api_key = (os.environ.get("AI_HOUKAI_EMBED_API_KEY")
                or os.environ.get(key_env, ""))
     default_base = (_OPENAI_BASE_URL if provider == "openai"
                     else DIGITALOCEAN_BASE_URL)
-    return OpenAICompatibleEmbedder(api_key, model, base_override or default_base)
+    return _shared_embedder(OpenAICompatibleEmbedder, api_key, model,
+                            base_override or default_base)

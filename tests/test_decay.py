@@ -311,7 +311,7 @@ class TestPruneRoutesToTrash:
         """
         doomed = store.remember("stale enough to prune")
         self._age(store, doomed)
-        monkeypatch.setattr(store, "trash", lambda memory_id: False)
+        monkeypatch.setattr(store, "trash_many", lambda memory_ids: [])
 
         pruned = DecayEngine(store, decay_rate=0.5, min_score=0.9).prune()
         assert pruned == []

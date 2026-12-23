@@ -1,0 +1,136 @@
+[
+ {
+  "title": "Trip",
+  "conversation_id": "gpt-1",
+  "current_node": "d",
+  "mapping": {
+   "r": {
+    "id": "r",
+    "parent": null,
+    "children": [
+     "a"
+    ],
+    "message": null
+   },
+   "a": {
+    "id": "a",
+    "parent": "r",
+    "children": [
+     "b",
+     "c"
+    ],
+    "message": {
+     "author": {
+      "role": "user"
+     },
+     "create_time": 1700000000.5,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "Plan two days in Lisbon for a family."
+      ]
+     }
+    }
+   },
+   "b": {
+    "id": "b",
+    "parent": "a",
+    "children": [],
+    "message": {
+     "author": {
+      "role": "assistant"
+     },
+     "create_time": 1700000001,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "An abandoned branch that must not be filed."
+      ]
+     }
+    }
+   },
+   "c": {
+    "id": "c",
+    "parent": "a",
+    "children": [
+     "d"
+    ],
+    "message": {
+     "author": {
+      "role": "assistant"
+     },
+     "create_time": 1700000100,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "Day one: Belem and the river. Day two: Sintra by train."
+      ]
+     }
+    }
+   },
+   "d": {
+    "id": "d",
+    "parent": "c",
+    "children": [],
+    "message": {
+     "author": {
+      "role": "user"
+     },
+     "create_time": 1700000200,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       {
+        "content_type": "image_asset_pointer"
+       },
+       "Swap the days around please."
+      ]
+     }
+    }
+   }
+  }
+ },
+ {
+  "title": "Other",
+  "id": "gpt-2",
+  "current_node": "y",
+  "mapping": {
+   "x": {
+    "id": "x",
+    "parent": null,
+    "children": [
+     "y"
+    ],
+    "message": {
+     "author": {
+      "role": "user"
+     },
+     "create_time": 1700001000,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "What is the boiling point of water at 2000 m?"
+      ]
+     }
+    }
+   },
+   "y": {
+    "id": "y",
+    "parent": "x",
+    "children": [],
+    "message": {
+     "author": {
+      "role": "assistant"
+     },
+     "create_time": 1700001001,
+     "content": {
+      "content_type": "text",
+      "parts": [
+       "Roughly 93 degrees Celsius."
+      ]
+     }
+    }
+   }
+  }
+ }
+]

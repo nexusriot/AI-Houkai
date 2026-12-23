@@ -394,11 +394,9 @@ class TestZeroMeansZero:
     """A numeric knob a caller supplies means what it says.
 
     These were emergent in Python (``for _ in range(depth)``, ``memories[:0]``)
-    and therefore unasserted, while the Go port read the same zero as "unset"
-    and substituted a default. ``?limit=0`` returned the whole store there,
-    ``?depth=0`` walked a hop, ``token_budget=0`` packed a full context block.
-    Pinning the Python side keeps the contract the Go port now matches from
-    drifting back.
+    and therefore unasserted. Read as "unset", ``?limit=0`` would return the
+    whole store, ``?depth=0`` would walk a hop and ``token_budget=0`` would pack
+    a full context block. Pinning it keeps the contract from drifting.
 
     The zero worth defending is the computed one — ``limit = min(remaining,
     page)``, a depth budget walked down to nothing — where answering with

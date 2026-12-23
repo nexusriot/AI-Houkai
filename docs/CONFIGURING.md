@@ -14,6 +14,8 @@ For the minimal setup see the [README](../README.md); for internals see
 - [Environment variables](#environment-variables)
 - [MCP clients](#mcp-clients)
 - [HTTP / REST server](#http--rest-server)
+- [Session hooks (Claude Code)](#session-hooks-claude-code)
+- [Read-only mode and tool profiles](#read-only-mode-and-tool-profiles)
 - [Decay](#decay)
 - [Reflection](#reflection)
 - [Scheduled maintenance](#scheduled-maintenance)
@@ -67,7 +69,7 @@ curl -Lsf https://astral.sh/uv/install.sh | sh   # one-time install
 
 uv venv && uv pip install "ai-houkai[local]"      # project venv
 # or run a script without a persistent install:
-uv run --with ai-houkai python examples/pip_package_example.py
+uv run --with "ai-houkai[local]" python examples/pip_package_example.py
 ```
 
 ### Extras
@@ -118,11 +120,11 @@ spec is safe to put in a config file or a process listing.
 vLLM, llama.cpp's OpenAI-compat server, or any other compatible service.
 
 > **Changing the embedding model changes the vector space.** Vectors written by
-> one model are meaningless to another. `houkai doctor` catches the obvious
-> case (a different dimension) via its embed-dim guardrail, but two models of
-> the same width will silently produce nonsense rankings. Re-embed with
-> `houkai export` followed by `houkai import --regenerate-vectors` when
-> switching. `houkai doctor` reports the backend actually in use, not just the
+> one model are meaningless to another. The store records which model wrote its
+> vectors and refuses to recall or write under a different one, even one of the
+> same width. Re-embed with `houkai rebuild-vectors` when switching, or set
+> `AI_HOUKAI_ALLOW_EMBEDDER_MISMATCH=1` if you know the two are the same model
+> under another name. `houkai doctor` reports the backend actually in use, not just the
 > configured local model name.
 
 ## Config file
@@ -137,6 +139,7 @@ collection          = "ai_houkai"
 default_type        = "semantic"
 default_importance  = 0.5        # or "auto" — heuristic scoring per memory
 editor              = "nvim"
+auto_entities       = false      # record the names each new memory mentions
 
 [maintenance]                    # see "Scheduled maintenance" below
 decay_every    = "24h"
@@ -145,18 +148,41 @@ trash_ttl_days = 30              # drop trash entries older than this (0 = keep)
 
 [maintenance.reflect]
 summarizer = "ollama:llama3.1"   # optional; default extractive (no LLM)
+
+[maintenance.autolink]
+apply = false                    # true: link memories sharing names, unreviewed
+
+[hooks]                          # see "Session hooks" below
+save_interval     = 15
+ingest_transcript = false
+
+[llm]                            # topics, cards and fact normalisation
+model          = "ollama:llama3.1"
+allow_external = false           # true: memory text may leave this machine
 ```
+
+Two optional files extend the shipped tables:
+`~/.config/ai_houkai/fact_predicates.json` adds or overrides fact predicates
+(`{"reports_to": {"single_valued": true}}`), and `~/.ai_houkai/identity.md` is a
+short text about you that opens every wake-up block.
 
 ## Environment variables
 
 | Variable | Used by | Default / meaning |
 |---|---|---|
-| `AI_HOUKAI_PATH` | CLI, MCP, HTTP, examples | store directory (`./.chroma`) |
+| `AI_HOUKAI_PATH` | CLI, MCP, HTTP, examples | store directory. Unset: `./.chroma` for the MCP/HTTP servers and the library, `~/.ai_houkai/.chroma` (or `store_path` in config.toml) for the CLI |
 | `AI_HOUKAI_COLLECTION` | CLI, MCP, HTTP | collection name (`ai_houkai`) |
 | `AI_HOUKAI_EMBEDDER` | store | `provider:model` embedder spec (`local:all-MiniLM-L6-v2`) |
 | `AI_HOUKAI_EMBED_API_KEY` | store | embedder API key (falls back to `OPENAI_API_KEY` / `DIGITALOCEAN_API_KEY`) |
 | `AI_HOUKAI_EMBED_BASE_URL` | store | override the embedder endpoint (vLLM, llama.cpp, …) |
 | `AI_HOUKAI_AUTO_IMPORTANCE` | MCP | `1` → heuristically score `remember` calls that omit `importance` |
+| `AI_HOUKAI_AUTO_ENTITIES` | CLI, MCP, HTTP | `1` → record the names each new memory mentions |
+| `AI_HOUKAI_ALLOW_EMBEDDER_MISMATCH` | store | `1` → use vectors recorded under another model name |
+| `AI_HOUKAI_SANITIZE_QUERY` | MCP, HTTP | `0` → search for an over-long query as given instead of the question in it |
+| `AI_HOUKAI_READ_ONLY` | MCP, HTTP | `1` → offer only operations that change nothing |
+| `AI_HOUKAI_MCP_PROFILE` | MCP | `full` (default), `standard` or `core` |
+| `AI_HOUKAI_LLM` | CLI | model for topics, cards and fact normalisation, e.g. `ollama:llama3.1` |
+| `AI_HOUKAI_SPOOL` | hooks, servers, CLI | directory of the hook queue (`~/.ai_houkai/spool`) |
 | `AI_HOUKAI_SUMMARIZER` | MCP, maintenance | reflection summarizer spec, e.g. `ollama:llama3.1` |
 | `AI_HOUKAI_HTTP_HOST` / `AI_HOUKAI_HTTP_PORT` | `ai-houkai-serve` | bind address (`127.0.0.1`) / port |
 | `AI_HOUKAI_HTTP_TOKEN` | HTTP server | bearer token; required for `/export` / `/import` |
@@ -171,7 +197,7 @@ ai-houkai-mcp
 # or: python -m ai_houkai.mcp_server.server
 ```
 
-Exposed tools (41):
+Exposed tools (55):
 
 - **Core** — `remember` · `remember_many` · `get` · `edit` · `recall` · `recall_pack` · `auto_context` · `forget` · `purge_expired` · `list_recent` · `stats` · `metrics`
 - **Linking & graph** — `link` · `unlink` · `neighbors` · `subgraph` · `find_path`
@@ -180,6 +206,10 @@ Exposed tools (41):
 - **Trash** — `trash` · `trash_list` · `trash_restore` · `trash_purge`
 - **History** — `history` · `state_at` · `get_at`
 - **Maintenance & audit** — `maintenance_tick` · `journal_tail` · `undo` · `nuke` · `export` · `import`
+- **Sources** — `ingest` · `list_sources` · `forget_source`
+- **Sessions** — `checkpoint` · `diary_write` · `diary_read` · `wakeup` · `spool_status`
+- **Automatic links** — `suggest_links` · `apply_links`
+- **Facts** — `fact_assert` · `fact_retract` · `fact_query` · `fact_timeline`
 - **Diagnostics** — `ready` · `eval_recall`
 
 `recall` and `recall_pack` expose the full ranking surface — `fusion`,
@@ -189,8 +219,9 @@ library- and HTTP-only until recently: an MCP client could not reach RRF, MMR,
 dedup, the relevance gate or graph fusion at all, which is the drift
 `parity.json` now guards against.)
 
-`remember`/`edit` accept a TTL (`ttl_seconds`/`expires_at`), and `remember`
-also takes `pinned`, `trust` and `idempotent`.
+`remember` accepts a TTL (`ttl_seconds`/`expires_at`) and `edit` accepts
+`expires_at`. Both take `pinned`, `trust`, `valid_from` and `valid_until`;
+`remember` also takes `idempotent`, and `recall`/`recall_pack` take `as_of`.
 `history`/`state_at`/`get_at` replay the audit journal for point-in-time
 queries; `metrics` reports op counters + recall latency percentiles;
 `eval_recall` scores a gold set read-only; `nuke` is guarded behind
@@ -214,6 +245,8 @@ claude mcp add ai-houkai -- ai-houkai-mcp
 
 # Option B — installer console script (after `pip install ai-houkai`)
 ai-houkai-install-claude-code --install
+ai-houkai-install-claude-code --install --hooks          # + session hooks
+ai-houkai-install-claude-code --install --profile core   # fewer, smaller tools
 ai-houkai-install-claude-code --verify
 ai-houkai-install-claude-code --claudemd
 
@@ -426,6 +459,64 @@ token. API clients (curl, SDKs, agents) are unaffected.
 The full endpoint list, validation rules and hardening notes are in
 [DESIGN.md §20](DESIGN.md#20-http--rest-api).
 
+## Session hooks (Claude Code)
+
+Hooks save and offer memory without the agent having to remember to. They are
+opt-in and only added to Claude Code's settings:
+
+```bash
+ai-houkai-install-claude-code --install --hooks
+ai-houkai-install-claude-code --remove-hooks
+```
+
+Existing hooks and settings are kept; `--settings PATH` picks another file.
+
+| Moment | Effect |
+|---|---|
+| Every 15 of your messages, before compaction, at session end | A checkpoint in the diary: project, session, your latest requests |
+| Session start | A short block with your identity, standing instructions, strongest knowledge and the last session |
+
+The hook only drops a file into a queue. A running MCP or HTTP server, the
+maintenance tick or `houkai spool drain` files it. Unattended filing needs
+`flock`, so on Windows run `houkai spool drain --force` yourself. A failing hook
+never interrupts the session; it writes to `~/.ai_houkai/hooks.log`.
+
+```toml
+[hooks]
+enabled             = true
+save_interval       = 15      # your messages between checkpoints
+checkpoint          = true
+ingest_transcript   = false   # true: also store the conversation itself
+wakeup              = true
+wakeup_token_budget = 400
+wakeup_max_age_days = 7
+toast               = false   # say when a checkpoint was saved
+agent               = ""      # diary name; empty = the client's name
+spool_interval      = 30      # seconds between a server's passes
+```
+
+> **`ingest_transcript = true` stores what you and the agent wrote.** Known
+> credential shapes are redacted first, but that is pattern matching, not a
+> guarantee.
+
+```bash
+houkai spool status          # waiting, failed, and who will file them
+houkai spool drain
+houkai spool retry-failed
+houkai wakeup                # what the next session will be shown
+houkai diary read claude-code -n 5
+```
+
+## Read-only mode and tool profiles
+
+`AI_HOUKAI_READ_ONLY=1` (or `houkai serve --read-only`) hides and refuses
+everything that changes the store; recall stops recording access too.
+
+`AI_HOUKAI_MCP_PROFILE` limits what an MCP client is shown. `standard` leaves
+out administration such as `nuke`, `undo`, export and import. `core` offers 13
+everyday operations with their everyday parameters, at about a third of the
+prompt size of `full`. The installers take `--profile`.
+
 ## Decay
 
 Memories fade over time based on age and importance, and — optionally — how
@@ -463,7 +554,7 @@ engine = ReflectionEngine(store, similarity_threshold=0.75)
 
 engine.clusters()                    # inspect clusters
 engine.reflect(dry_run=True)         # preview
-engine.reflect(consolidate=True)     # create summaries + delete sources
+engine.reflect(consolidate=True)     # create summaries + supersede sources ("hard" deletes them)
 ```
 
 By default an extractive summarizer is used (no LLM — most-important
@@ -798,7 +889,7 @@ houkai --help
 
 All commands accept `--store PATH` / `--collection NAME` (or env vars
 `AI_HOUKAI_PATH` / `AI_HOUKAI_COLLECTION`) to target any store.
-IDs can be abbreviated to any unique 8-character prefix.
+IDs can be abbreviated to any unique prefix (listings show 8 characters).
 
 ### Core commands
 
@@ -825,6 +916,16 @@ houkai remember "Never push directly to main" --auto-importance
 # with their paragraph, long paragraphs re-packed on sentence boundaries
 houkai ingest notes.md meeting.txt --type semantic --tag project --yes
 houkai ingest notes.md --dry-run                 # preview chunks
+# Run it again after editing: only what changed is written, the rest keeps its
+# id, links and history. Stale chunks go to the trash (--on-stale).
+houkai ingest notes.md --yes
+# Agent transcripts and chat exports are recognised by content; --classify tags
+# decisions, preferences, milestones and problems
+houkai ingest ~/.claude/projects/*/*.jsonl --classify --yes
+# Filed by an older version too? Trash its untracked rows once the new ones exist
+houkai ingest notes.md --adopt-legacy ingest:notes.md --yes
+houkai sources list
+houkai sources forget file:/path/notes.md --apply
 git log --oneline -20 | houkai ingest --tag git --auto-importance --yes
 
 # Semantic search
@@ -842,6 +943,8 @@ houkai pack  "deploy" --source runbook --since 30d --budget 500
 houkai pack "how do we deploy and test" --budget 800
 houkai pack "deploy" --budget 500 > context.md      # clean block, no summary
 houkai pack "deploy" --format json                  # block + per-item scores/tokens
+houkai pack "deploy" --context 1                    # with the chunks around each hit
+houkai pack "deploy" --fence                        # marked as data, for a prompt
 
 # Multi-angle packing: fan recall out over the task plus extracted key
 # phrases, dedupe, and pack (wraps auto_context_pack; same output shape)
@@ -894,7 +997,7 @@ houkai versions 72be7903
 # Tag curation across the whole collection
 houkai tags list
 houkai tags rename ops operations
-houkai tags merge infra platform --into infrastructure
+houkai tags merge infrastructure infra platform    # <into> <sources...>
 houkai tags delete stale
 
 # Shortest undirected link path between two memories
@@ -930,7 +1033,7 @@ houkai trash purge --older-than 30 --yes
 houkai remember "ALWAYS run make lint before pushing" --pin --type procedural
 
 # Trust: provenance tier for anything that did not come from the user.
-houkai ingest notes.md --trust reported
+houkai remember "The API is versioned at /api/v1/" --trust reported
 houkai recall "deploy" --min-trust trusted
 
 # Idempotent: dedupe by normalised-text content hash instead of writing a
@@ -957,6 +1060,47 @@ houkai graph 72be7903 --depth 2 --format ascii
 houkai graph 72be7903 --format dot | dot -Tsvg -o graph.svg
 houkai graph 72be7903 --format json
 ```
+
+#### Entities, automatic links and topics
+
+```bash
+# Names a memory mentions. Enable auto_entities for new ones; fill in old ones:
+houkai entities backfill            # preview
+houkai entities backfill --apply
+houkai entities add Packeta         # always recognise it
+houkai entities alias pkt Packeta
+houkai entities block Foo           # never a name
+houkai recall "outage" --entity Packeta
+
+# Link memories that share names: write a plan, read it, apply it
+houkai links suggest --out links.json
+houkai links apply links.json
+houkai links prune-auto --apply     # drop applied links whose names are gone
+
+# One topic tag per untagged memory, from a small set a model proposes
+houkai topics propose --llm ollama:llama3.1 --out topics.json
+houkai topics apply topics.json
+```
+
+A plan is refused if the store changed since it was written; make it again, or
+pass `--force`. A model that is not on this machine or a private address needs
+`--accept-external-llm`.
+
+#### Facts
+
+```bash
+houkai fact assert "api gateway" owned_by platform-team --from 2026-03-01
+houkai fact assert "api gateway" owned_by infra-team     # ends the previous one
+houkai fact query "api gateway"                         # now
+houkai fact query "api gateway" --as-of 2026-04-01      # then
+houkai fact timeline "api gateway"
+houkai fact retract "api gateway" owned_by
+houkai fact normalize plan --out facts.json             # unify predicate spelling
+```
+
+A new value for a predicate that holds one value at a time ends the old one. A
+fact cannot be inserted before one already recorded. Closed facts are
+superseded rows, so `houkai export` needs `--include-superseded` to carry them.
 
 ### Conflicts & supersedes
 
@@ -1055,11 +1199,11 @@ If a rebuild fails part-way, its archive is kept and named in the error, and
 ### Audit journal
 
 Every mutation (`remember`, `forget`, `edit`, `supersede`, `restore`,
-`link`, `unlink`, `import`, `export`, `reflect`, `decay`, `undo`) is
+`link`, `unlink`, `import`, `export`, `undo`, `nuke`, `rebuild_vectors`) is
 appended to an append-only JSONL journal next to the store (`journal.log`,
 rotated and gzipped at 64 MB, 90-day retention by default). Entries
 carry the actor (`cli` / `mcp` / `http` / `reflection` / `decay` /
-`import` / `lib`) plus `before`/`after` snapshots where applicable.
+`curation` / `trash` / `purge` / `ingest` / `import` / `lib`) plus `before`/`after` snapshots where applicable.
 
 Journal entries carry a `scope` derived from the canonical absolute store
 path and collection name. History, replay, journal commands and undo only
@@ -1149,9 +1293,23 @@ counted as at-risk, matching `DecayEngine`'s `protect_types`. The new
 `--frequency-weight` flag, plus `--decay-rate` and `--stale-days`, only affect
 this report; they do not mutate the store.
 
+### Diagnostics
+
+```bash
+houkai doctor                  # store, embedder, last exit, journal
+houkai doctor --audit          # tags, links, sources, facts, hook jobs
+houkai doctor --audit --strict # exit non-zero on any finding (for cron)
+```
+
+The audit reads metadata only and names the command that fixes each finding.
+
 ### Output formats
 
-Every listing command accepts `--format auto|rich|tsv|json`.
+`recall`, `list`, `neighbors`, `stats` and `collections list` accept
+`--format auto|rich|tsv|json`. `pack` and `auto-context` take
+`--format text|json`, `graph` takes `--format ascii|dot|json`, and the
+inspection commands (`history`, `versions`, `tags list`, `trash list`,
+`metrics`, `state-at`, `get-at`, `path`, `doctor`) take `--json`.
 - **auto** — rich table on a TTY, TSV otherwise (pipe-safe).
 - **json** — structured JSON array; pair with `jq` for scripting.
 - `NO_COLOR=1` disables colour in rich output.
@@ -1160,7 +1318,7 @@ Every listing command accepts `--format auto|rich|tsv|json`.
 
 `ai_houkai.eval` is a dependency-free (stdlib-only) harness for scoring
 retrieval quality against a gold set. It is reachable from the library, the
-CLI, MCP **and the Go port** — which matters because every ranking constant in
+CLI and MCP — which matters because every ranking constant in
 the project (the graph damping and iteration count, the β=0.20 lexical weight,
 the MMR defaults) was otherwise set by intuition with no way to measure a
 change.
@@ -1179,8 +1337,8 @@ houkai eval gold.jsonl --json          # for CI / A/B scripting
 ```
 
 The `--json` output records the config under test alongside the scores, so
-numbers from two runs are attributable. The same gold-set format works with the
-Go port's `houkai eval` and with the read-only `eval_recall` MCP tool.
+numbers from two runs are attributable. The same gold-set format works with
+the read-only `eval_recall` MCP tool.
 
 ```python
 from ai_houkai.eval import EvalCase, evaluate
@@ -1200,6 +1358,27 @@ Metrics (binary relevance; a duplicated retrieved id is credited once):
 ranked list of ids. `evaluate()` calls `recall(..., touch=False)`, so scoring
 never perturbs access tracking. Extra keyword args (e.g. `weights=`, `fusion=`,
 `diversity=`) are forwarded to `recall` so you can A/B ranking configs.
+
+### Checking for regressions
+
+```bash
+houkai eval gold.jsonl --write-baseline baseline.json
+houkai eval gold.jsonl --check-baseline baseline.json --tolerance 0.02
+```
+
+### What the optional signals are worth
+
+Measured with the default model on the small gold set in `tests/fixtures/eval`
+(nDCG@5, test split):
+
+- **Entity weight**: slightly worse. 0.931 at 0, 0.927 at 0.05, 0.924 from 0.10.
+  No value is recommended.
+- **Source cards**: results identical to plain hybrid.
+- **Graph weight over automatic links**: slightly worse. 0.917 at 0,
+  0.916 at 0.10, 0.913 at 0.25, and the ten applied links changed nothing (cards
+  not excluded in this run, hence the lower start).
+
+All three are off by default. Measure on your own gold set before enabling one.
 
 ## Full-corpus lexical recall
 
@@ -1246,9 +1425,11 @@ OLLAMA_MODEL=llama3.1 python examples/02_ollama_local_network.py
 
 | Env var | Default |
 |---|---|
-| `OLLAMA_BASE_URL` | `http://localhost:11434/v1` |
-| `OLLAMA_MODEL` | `llama3.1` |
-| `AI_HOUKAI_PATH` | `./.chroma` |
+| `OLLAMA_HOST` | `127.0.0.1` |
+| `OLLAMA_PORT` | `11434` |
+| `OLLAMA_MODEL` | `nexusriot/gemma-4-abliterated:e2b` |
+| `OLLAMA_TIMEOUT` | `10` (seconds) |
+| `AI_HOUKAI_PATH` | a fresh temporary directory |
 
 ### 03 · Claude Desktop (MCP)
 

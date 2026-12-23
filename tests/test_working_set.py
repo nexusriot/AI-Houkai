@@ -624,8 +624,7 @@ class TestIdempotentWritesReportWhatHappened:
     `remember(idempotent=True)` returns the existing memory either way, and the
     surfaces reported `stored: true` regardless — so a client replaying a batch
     every session was told it had written N new rows when it had written none.
-    (The Go port went further and answered HTTP 409 with an empty conflict
-    list.) `find_by_content_hash` is the public form of the lookup the store
+    `find_by_content_hash` is the public form of the lookup the store
     already does, so a caller can also ask before writing.
     """
 

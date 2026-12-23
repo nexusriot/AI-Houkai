@@ -180,8 +180,9 @@ def path(
     if not hops:
         typer.echo(f"No path within {max_depth} hops.")
         raise typer.Exit(1)
+    mems = store.get_many(mid for mid, _ in hops)
     for i, (mid, rel) in enumerate(hops):
-        mem = store.get(mid)
+        mem = mems.get(mid)
         arrow = "   " if i == 0 else f"─{rel}→"
         typer.echo(f"{arrow} {out.short_id(mid)}  "
                    f"{(mem.text[:60] if mem else '(missing)')}")

@@ -27,6 +27,10 @@ ai-houkai-install-cursor --install             # Cursor
 ai-houkai-install-opencode --install           # OpenCode
 ```
 
+For Claude Code, `ai-houkai-install-claude-code --install --hooks` also saves a
+checkpoint as you work and opens each session with what matters
+([details](docs/CONFIGURING.md#session-hooks-claude-code)).
+
 Optional environment for the server:
 
 | Variable | Default |
@@ -39,12 +43,14 @@ Optional environment for the server:
 ```bash
 houkai remember "Never push directly to main" --type procedural
 houkai recall "git workflow" -k 3
+houkai ingest notes.md                            # repeat it: only changes are written
+houkai fact assert gateway status deprecated      # ends the previous status
 ```
 
 ```python
 from ai_houkai.memory_system import MemoryStore
 
-store = MemoryStore()                       # persists to ./.chroma
+store = MemoryStore()                       # persists to ./.chroma (the CLI defaults to ~/.ai_houkai/.chroma)
 store.remember("Python's GIL blocks CPU parallelism", type="semantic")
 for mem, score in store.recall("parallel execution", k=3):
     print(f"{score:.3f}  {mem.text}")
@@ -55,7 +61,6 @@ for mem, score in store.recall("parallel execution", k=3):
 - [docs/CONFIGURING.md](docs/CONFIGURING.md) — install options, embedders,
   config file, MCP clients, HTTP server, maintenance, CLI and library reference
 - [docs/DESIGN.md](docs/DESIGN.md) — architecture, internals, feature matrix, tests
-- [go/README.md](go/README.md) — the Go port (static binaries, no Python)
 
 ## License
 

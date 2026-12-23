@@ -25,6 +25,11 @@ def recall(
     include_superseded: bool = typer.Option(False, "--include-superseded"),
     include_expired: bool = typer.Option(False, "--include-expired",
                                          help="Also return memories whose TTL has passed"),
+    sanitize_query: bool = typer.Option(
+        False, "--sanitize-query",
+        help="Reduce a pasted prompt to the question it contains before searching"),
+    entity: Optional[str] = typer.Option(
+        None, "--entity", help="Only memories that mention this name"),
     fmt: str = typer.Option("auto", "--format", "-f", help="auto|rich|tsv|json"),
 ) -> None:
     """Semantic search across memories."""
@@ -48,6 +53,8 @@ def recall(
             min_trust=min_trust,
             include_superseded=include_superseded,
             include_expired=include_expired,
+            sanitize_query=sanitize_query,
+            entity=entity,
         )
     if not results:
         typer.echo("No memories found.", err=True)

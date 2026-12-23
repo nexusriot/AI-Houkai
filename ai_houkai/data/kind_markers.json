@@ -1,0 +1,39 @@
+{
+  "en": {
+    "decision": [
+      "\\bwe (?:decided|chose|picked|agreed|settled on|went with|are going with)\\b",
+      "\\bi (?:decided|chose|picked) (?:to|on)?\\b",
+      "\\blet'?s (?:go with|use|switch to|stick with|pick|choose)\\b",
+      "\\b(?:decided|opted) (?:to|on|for|against)\\b",
+      "\\binstead of\\b",
+      "\\brather than\\b",
+      "\\bthe plan is\\b",
+      "\\bthe decision\\b",
+      "\\btrade-?offs?\\b"
+    ],
+    "preference": [
+      "\\bi (?:strongly |really |would |'d )?prefer\\b",
+      "\\bi(?:'d| would) rather\\b",
+      "\\balways use\\b",
+      "\\bnever (?:do|use|commit|push|add|run|write|edit)\\b",
+      "\\bplease (?:always|never|do not|don'?t)\\b",
+      "\\bdon'?t ever\\b",
+      "\\bfrom now on\\b",
+      "\\bi (?:like|hate|dislike) (?:it )?when\\b",
+      "\\bmy (?:preference|convention|rule|style) is\\b"
+    ],
+    "milestone": [
+      "\\bshipped\\b", "\\bmerged\\b", "\\breleased\\b", "\\bdeployed\\b", "\\blaunched\\b",
+      "\\bit works\\b", "\\bworks now\\b", "\\bgot it working\\b",
+      "\\bfixed\\b", "\\bresolved\\b",
+      "\\ball tests (?:pass|green)\\b", "\\btests? (?:now )?pass(?:es)?\\b"
+    ],
+    "problem": [
+      "\\berrors?\\b", "\\bexception\\b", "\\btraceback\\b",
+      "\\bfail(?:s|ed|ing|ure|ures)?\\b", "\\bcrash(?:es|ed|ing)?\\b",
+      "\\b(?:doesn'?t|does not|isn'?t|not|won'?t) work(?:ing)?\\b",
+      "\\bbroken\\b", "\\bbugs?\\b", "\\bregression\\b", "\\broot cause\\b"
+    ],
+    "resolution": ["\\bfixed\\b", "\\bresolved\\b", "\\bthe fix (?:was|is)\\b", "\\bworks now\\b"]
+  }
+}

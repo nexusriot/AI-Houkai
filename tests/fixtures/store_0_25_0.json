@@ -1,0 +1,219 @@
+{
+ "queries": {
+  "Deploys go to staging first": [
+   [
+    "6b279457-fe0d-4ee9-926d-4449c463129c",
+    1.0
+   ],
+   [
+    "a76a29da-4e2f-4570-bfe3-5d77aff5dcb9",
+    0.173593
+   ],
+   [
+    "966a62e1-ae77-430c-9c1c-e3680bcf0d35",
+    0.131972
+   ],
+   [
+    "789deda8-6bbf-4d3a-92ac-90f0ce09f687",
+    0.009564
+   ],
+   [
+    "37b133e0-1ec9-4453-a376-8bc337c64405",
+    -0.021787
+   ]
+  ],
+  "release tooling": [
+   [
+    "6b279457-fe0d-4ee9-926d-4449c463129c",
+    0.229609
+   ],
+   [
+    "a76a29da-4e2f-4570-bfe3-5d77aff5dcb9",
+    0.214846
+   ],
+   [
+    "966a62e1-ae77-430c-9c1c-e3680bcf0d35",
+    0.156124
+   ],
+   [
+    "37b133e0-1ec9-4453-a376-8bc337c64405",
+    0.129685
+   ],
+   [
+    "789deda8-6bbf-4d3a-92ac-90f0ce09f687",
+    0.023245
+   ]
+  ],
+  "user preferences": [
+   [
+    "b82fdde9-9c36-4173-81a0-12b21e727f4e",
+    0.142154
+   ],
+   [
+    "6b279457-fe0d-4ee9-926d-4449c463129c",
+    -0.003305
+   ],
+   [
+    "a76a29da-4e2f-4570-bfe3-5d77aff5dcb9",
+    -0.030893
+   ],
+   [
+    "966a62e1-ae77-430c-9c1c-e3680bcf0d35",
+    -0.046144
+   ],
+   [
+    "789deda8-6bbf-4d3a-92ac-90f0ce09f687",
+    -0.073589
+   ]
+  ]
+ },
+ "rows": {
+  "37b133e0-1ec9-4453-a376-8bc337c64405": {
+   "access_count": 0,
+   "content_hash": "5b609e079647cd02f865ed9f851465c7",
+   "created_at": 1766400000.0,
+   "expires_at": 0.0,
+   "id": "37b133e0-1ec9-4453-a376-8bc337c64405",
+   "importance": 0.7,
+   "last_accessed": 1766400000.0,
+   "links": [],
+   "pinned": false,
+   "polarity": 0,
+   "source": "legacy",
+   "superseded_at": 1766400000.0,
+   "superseded_by": "789deda8-6bbf-4d3a-92ac-90f0ce09f687",
+   "tags": [
+    "db",
+    "ops"
+   ],
+   "text": "Postgres is the primary datastore",
+   "trust": "trusted",
+   "type": "semantic",
+   "valid_from": 0.0,
+   "valid_until": 0.0
+  },
+  "6b279457-fe0d-4ee9-926d-4449c463129c": {
+   "access_count": 0,
+   "content_hash": "12e2576c3be62f8690207412c5af2515",
+   "created_at": 1766400000.0,
+   "expires_at": 0.0,
+   "id": "6b279457-fe0d-4ee9-926d-4449c463129c",
+   "importance": 0.8,
+   "last_accessed": 1766400000.0,
+   "links": [],
+   "pinned": false,
+   "polarity": 0,
+   "source": "legacy",
+   "superseded_at": 0.0,
+   "superseded_by": "",
+   "tags": [
+    "ops"
+   ],
+   "text": "Deploys go to staging first",
+   "trust": "trusted",
+   "type": "procedural",
+   "valid_from": 0.0,
+   "valid_until": 0.0
+  },
+  "789deda8-6bbf-4d3a-92ac-90f0ce09f687": {
+   "access_count": 0,
+   "content_hash": "f1f2a1434ce49cecbf8f9f7c23dfb821",
+   "created_at": 1766400000.0,
+   "expires_at": 0.0,
+   "id": "789deda8-6bbf-4d3a-92ac-90f0ce09f687",
+   "importance": 0.5,
+   "last_accessed": 1766400000.0,
+   "links": [
+    {
+     "rel": "supersedes",
+     "to": "37b133e0-1ec9-4453-a376-8bc337c64405"
+    }
+   ],
+   "pinned": false,
+   "polarity": 0,
+   "source": "legacy",
+   "superseded_at": 0.0,
+   "superseded_by": "",
+   "tags": [
+    "people"
+   ],
+   "text": "Marta owns the release tooling",
+   "trust": "trusted",
+   "type": "semantic",
+   "valid_from": 0.0,
+   "valid_until": 0.0
+  },
+  "966a62e1-ae77-430c-9c1c-e3680bcf0d35": {
+   "access_count": 0,
+   "content_hash": "91d05d8a18969f08dccdd84b5aa87dc4",
+   "created_at": 1766400000.0,
+   "expires_at": 0.0,
+   "id": "966a62e1-ae77-430c-9c1c-e3680bcf0d35",
+   "importance": 0.4,
+   "last_accessed": 1766400000.0,
+   "links": [
+    {
+     "rel": "related",
+     "to": "6b279457-fe0d-4ee9-926d-4449c463129c"
+    }
+   ],
+   "pinned": false,
+   "polarity": 0,
+   "source": "legacy",
+   "superseded_at": 0.0,
+   "superseded_by": "",
+   "tags": [
+    "ops"
+   ],
+   "text": "The March rollout failed on a missing tag",
+   "trust": "trusted",
+   "type": "episodic",
+   "valid_from": 0.0,
+   "valid_until": 0.0
+  },
+  "a76a29da-4e2f-4570-bfe3-5d77aff5dcb9": {
+   "access_count": 0,
+   "content_hash": "6e160b82dcb6316ed76605e10b0b96e3",
+   "created_at": 1766400000.0,
+   "expires_at": 0.0,
+   "id": "a76a29da-4e2f-4570-bfe3-5d77aff5dcb9",
+   "importance": 1.0,
+   "last_accessed": 1766400000.0,
+   "links": [],
+   "pinned": true,
+   "polarity": 0,
+   "source": "legacy",
+   "superseded_at": 0.0,
+   "superseded_by": "",
+   "tags": [
+    "security"
+   ],
+   "text": "Never commit credentials",
+   "trust": "trusted",
+   "type": "procedural",
+   "valid_from": 0.0,
+   "valid_until": 0.0
+  },
+  "b82fdde9-9c36-4173-81a0-12b21e727f4e": {
+   "access_count": 0,
+   "content_hash": "20fa3591fc63cbf16d0e2207b614189e",
+   "created_at": 1766400000.0,
+   "expires_at": 0.0,
+   "id": "b82fdde9-9c36-4173-81a0-12b21e727f4e",
+   "importance": 0.9,
+   "last_accessed": 1766400000.0,
+   "links": [],
+   "pinned": false,
+   "polarity": 0,
+   "source": "legacy",
+   "superseded_at": 0.0,
+   "superseded_by": "",
+   "tags": [],
+   "text": "The user prefers short answers",
+   "trust": "trusted",
+   "type": "feedback",
+   "valid_from": 0.0,
+   "valid_until": 0.0
+  }
+ }
+}

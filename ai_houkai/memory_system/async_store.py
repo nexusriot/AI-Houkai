@@ -50,7 +50,15 @@ from .store import (
     TrustLevel,
 )
 from .curation import TagRename, TrashEntry, Version
+from .autolinks import MAX_LINKS, MAX_PER_MEMORY
+from .cards import TopicsFn
+from .diary import CheckpointResult
+from .entities import EntityRegistry
+from .facts import TIMELINE_LIMIT, FactQuery, FactResult
 from .journal import JournalEntry
+from .sources import IngestResult, SourceStatus, StalePolicy
+from ai_houkai.llm import LLM
+from ai_houkai.transcripts import NormalizedTranscript
 
 _T = TypeVar("_T")
 
@@ -78,12 +86,17 @@ class AsyncMemoryStore:
         contradiction_fn: ConflictFn | None = None,
         hybrid_weights: HybridWeights | None = None,
         importance_fn: "Callable[[str, str, list[str]], float] | None" = None,
+        entity_fn: "Callable[[str], list[str]] | None" = None,
         actor: str = "lib",
         journal_enabled: bool = True,
         journal_path: str | None = None,
         journal_rotate_mb: int = 64,
         journal_keep_days: int = 90,
         touch_flush_interval: float = 0.0,
+        embedder_name: str | None = None,
+        allow_embedder_mismatch: bool = False,
+        read_only: bool = False,
+        unclean_exit: Literal["raise", "report"] = "raise",
     ) -> None:
         self.sync = MemoryStore(
             path=path,
@@ -96,12 +109,17 @@ class AsyncMemoryStore:
             contradiction_fn=contradiction_fn,
             hybrid_weights=hybrid_weights,
             importance_fn=importance_fn,
+            entity_fn=entity_fn,
             actor=actor,
             journal_enabled=journal_enabled,
             journal_path=journal_path,
             journal_rotate_mb=journal_rotate_mb,
             journal_keep_days=journal_keep_days,
             touch_flush_interval=touch_flush_interval,
+            embedder_name=embedder_name,
+            allow_embedder_mismatch=allow_embedder_mismatch,
+            read_only=read_only,
+            unclean_exit=unclean_exit,
         )
         # Single thread: ChromaDB (SQLite) is not thread-safe under writes.
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="houkai")
@@ -160,6 +178,7 @@ class AsyncMemoryStore:
         idempotent: bool = False,
         valid_from: float | None = None,
         valid_until: float | None = None,
+        entities: Iterable[str] | None = None,
     ) -> Memory:
         return await self.run(
             self.sync.remember,
@@ -175,7 +194,7 @@ class AsyncMemoryStore:
             trust=trust,
             idempotent=idempotent,
             valid_from=valid_from,
-            valid_until=valid_until,
+            valid_until=valid_until, entities=entities,
             on_conflict=on_conflict,
             contradiction_fn=contradiction_fn,
         )
@@ -201,6 +220,9 @@ class AsyncMemoryStore:
     async def forget(self, memory_id: str) -> bool:
         return await self.run(self.sync.forget, memory_id)
 
+    async def forget_many(self, memory_ids: Iterable[str]) -> int:
+        return await self.run(self.sync.forget_many, memory_ids)
+
     async def edit(
         self,
         memory_id: str,
@@ -216,6 +238,7 @@ class AsyncMemoryStore:
         trust: TrustLevel | None = None,
         valid_from: float | None = None,
         valid_until: float | None = None,
+        entities: Iterable[str] | None = None,
     ) -> Memory:
         """Update fields of an existing memory in place — see MemoryStore.edit."""
         return await self.run(
@@ -223,7 +246,7 @@ class AsyncMemoryStore:
             text=text, type=type, tags=tags, importance=importance,
             polarity=polarity, expires_at=expires_at, source=source,
             pinned=pinned, trust=trust,
-            valid_from=valid_from, valid_until=valid_until,
+            valid_from=valid_from, valid_until=valid_until, entities=entities,
         )
 
     async def nuke(self) -> int:
@@ -257,6 +280,10 @@ class AsyncMemoryStore:
         min_trust: TrustLevel | None = None,
         lexical_index: Literal["pool", "corpus"] = "pool",
         as_of: float | None = None,
+        sanitize_query: bool = False,
+        entity: str | None = None,
+        context: int = 0,
+        exclude_tags: Iterable[str] = (),
     ) -> list[tuple[Memory, float]] | list[tuple[Memory, float, dict[str, Any]]]:
         return await self.run(
             self.sync.recall,
@@ -283,6 +310,10 @@ class AsyncMemoryStore:
             min_trust=min_trust,
             lexical_index=lexical_index,
             as_of=as_of,
+            sanitize_query=sanitize_query,
+            entity=entity,
+            context=context,
+            exclude_tags=exclude_tags,
             explain=explain,
         )
 
@@ -316,6 +347,11 @@ class AsyncMemoryStore:
         lexical_index: Literal["pool", "corpus"] = "pool",
         include_pinned: bool = False,
         as_of: float | None = None,
+        sanitize_query: bool = False,
+        fence: bool = False,
+        entity: str | None = None,
+        context: int = 0,
+        exclude_tags: Iterable[str] | None = None,
     ) -> PackResult:
         return await self.run(
             self.sync.recall_pack,
@@ -346,6 +382,11 @@ class AsyncMemoryStore:
             lexical_index=lexical_index,
             include_pinned=include_pinned,
             as_of=as_of,
+            sanitize_query=sanitize_query,
+            fence=fence,
+            entity=entity,
+            context=context,
+            exclude_tags=exclude_tags,
         )
 
     async def auto_context_pack(
@@ -364,6 +405,8 @@ class AsyncMemoryStore:
         compress_min_group: int = 2,
         lexical_index: Literal["pool", "corpus"] = "pool",
         min_trust: TrustLevel | None = None,
+        sanitize_query: bool = False,
+        fence: bool = False,
     ) -> PackResult:
         return await self.run(
             self.sync.auto_context_pack,
@@ -380,10 +423,15 @@ class AsyncMemoryStore:
             compress_min_group=compress_min_group,
             lexical_index=lexical_index,
             min_trust=min_trust,
+            sanitize_query=sanitize_query,
+            fence=fence,
         )
 
     async def get(self, memory_id: str) -> Memory | None:
         return await self.run(self.sync.get, memory_id)
+
+    async def get_many(self, memory_ids: Iterable[str]) -> dict[str, Memory]:
+        return await self.run(self.sync.get_many, memory_ids)
 
     async def find_by_content_hash(self, text: str) -> Memory | None:
         return await self.run(self.sync.find_by_content_hash, text)
@@ -448,6 +496,13 @@ class AsyncMemoryStore:
         self, text: str = "ai-houkai health probe"
     ) -> dict[str, Any]:
         return await self.run(self.sync.probe_embedding, text)
+
+    async def enter_read_only(self) -> None:
+        """Refuse every change from here on — see MemoryStore.enter_read_only."""
+        await self.run(self.sync.enter_read_only)
+
+    async def embedder_status(self) -> dict[str, Any]:
+        return await self.run(self.sync.embedder_status)
 
     async def readiness(self, *, cache_ttl: float = 0.0) -> dict[str, Any]:
         return await self.run(self.sync.readiness, cache_ttl=cache_ttl)
@@ -590,6 +645,10 @@ class AsyncMemoryStore:
         """Soft-delete into the trash — see MemoryStore.trash."""
         return await self.run(self.sync.trash, memory_id)
 
+    async def trash_many(self, memory_ids: Iterable[str]) -> list[str]:
+        """Soft-delete several at once — see MemoryStore.trash_many."""
+        return await self.run(self.sync.trash_many, memory_ids)
+
     async def trash_list(self) -> list[TrashEntry]:
         return await self.run(self.sync.trash_list)
 
@@ -602,3 +661,140 @@ class AsyncMemoryStore:
     async def trash_purge_expired(self, ttl_days: float, *,
                                   now: float | None = None) -> int:
         return await self.run(self.sync.trash_purge_expired, ttl_days, now=now)
+
+    async def ingest(
+        self, text: str, *, source: str,
+        type: str = "episodic",
+        tags: Iterable[str] = (),
+        importance: float | Literal["auto"] | None = None,
+        trust: str = "trusted",
+        chunker: Literal["markdown", "exchange"] = "markdown",
+        max_chars: int | None = None,
+        min_chars: int = 30,
+        classify: bool = False,
+        on_stale: StalePolicy = "trash",
+        restore_missing: bool = False,
+        batch_size: int = 128,
+        dry_run: bool = False,
+        max_chunks: int | None = None,
+        card: bool = False,
+        card_topics_fn: TopicsFn | None = None,
+    ) -> IngestResult:
+        """File or refresh a source — see MemoryStore.ingest."""
+        return await self.run(
+            self.sync.ingest, text, source=source, type=type, tags=tags,
+            importance=importance, trust=trust, chunker=chunker, max_chars=max_chars,
+            min_chars=min_chars, classify=classify, on_stale=on_stale,
+            restore_missing=restore_missing, batch_size=batch_size, dry_run=dry_run,
+            max_chunks=max_chunks, card=card, card_topics_fn=card_topics_fn)
+
+    async def ingest_transcript(
+        self, transcript: NormalizedTranscript, *,
+        tags: Iterable[str] = (),
+        classify: bool = False,
+        on_stale: StalePolicy = "trash",
+        restore_missing: bool = False,
+        batch_size: int = 128,
+        dry_run: bool = False,
+        max_chunks: int | None = None,
+        card: bool = False,
+        card_topics_fn: TopicsFn | None = None,
+    ) -> IngestResult:
+        return await self.run(
+            self.sync.ingest_transcript, transcript, tags=tags, classify=classify,
+            on_stale=on_stale, restore_missing=restore_missing, batch_size=batch_size,
+            dry_run=dry_run, max_chunks=max_chunks, card=card,
+            card_topics_fn=card_topics_fn)
+
+    async def source_status(self, source: str) -> SourceStatus | None:
+        return await self.run(self.sync.source_status, source)
+
+    async def list_sources(self, *, prefix: str | None = None) -> list[SourceStatus]:
+        return await self.run(self.sync.list_sources, prefix=prefix)
+
+    async def forget_source(self, source: str, *, dry_run: bool = True,
+                            hard: bool = False) -> int:
+        return await self.run(self.sync.forget_source, source, dry_run=dry_run, hard=hard)
+
+    async def fact_assert(
+        self, subject: str, predicate: str, obj: str, *,
+        valid_from: float | None = None,
+        single_valued: bool | None = None,
+        importance: float | None = None,
+        trust: TrustLevel = "trusted",
+        source: str | None = None,
+    ) -> FactResult:
+        return await self.run(
+            self.sync.fact_assert, subject, predicate, obj, valid_from=valid_from,
+            single_valued=single_valued, importance=importance, trust=trust, source=source)
+
+    async def fact_retract(self, subject: str, predicate: str, obj: str | None = None, *,
+                           ended: float | None = None) -> int:
+        return await self.run(self.sync.fact_retract, subject, predicate, obj, ended=ended)
+
+    async def fact_query(self, subject: str | None = None, predicate: str | None = None, *,
+                         as_of: float | None = None, include_history: bool = False,
+                         min_trust: str | None = None) -> FactQuery:
+        return await self.run(self.sync.fact_query, subject, predicate, as_of=as_of,
+                              include_history=include_history, min_trust=min_trust)
+
+    async def fact_timeline(self, subject: str, *,
+                            limit: int = TIMELINE_LIMIT) -> list[Memory]:
+        return await self.run(self.sync.fact_timeline, subject, limit=limit)
+
+    async def plan_fact_normalize(self, model: LLM | None = None) -> dict[str, Any]:
+        return await self.run(self.sync.plan_fact_normalize, model)
+
+    async def apply_fact_normalize(self, plan: Mapping[str, Any], *,
+                                   force: bool = False) -> dict[str, int]:
+        return await self.run(self.sync.apply_fact_normalize, plan, force=force)
+
+    async def diary_write(
+        self, agent: str, entry: str, *,
+        topic: str | None = None,
+        project: str | None = None,
+        importance: float | None = None,
+        trust: TrustLevel = "trusted",
+        idempotency_key: str | None = None,
+    ) -> tuple[Memory, bool]:
+        return await self.run(
+            self.sync.diary_write, agent, entry, topic=topic, project=project,
+            importance=importance, trust=trust, idempotency_key=idempotency_key)
+
+    async def diary_read(self, agent: str, *, last_n: int = 10,
+                         project: str | None = None,
+                         since: float | None = None) -> list[Memory]:
+        return await self.run(self.sync.diary_read, agent, last_n=last_n,
+                              project=project, since=since)
+
+    async def checkpoint(
+        self, items: Iterable[str | RememberItem | Mapping[str, Any]], *,
+        diary: Mapping[str, Any] | None = None,
+        dedup_threshold: float = 0.90,
+    ) -> CheckpointResult:
+        return await self.run(self.sync.checkpoint, items, diary=diary,
+                              dedup_threshold=dedup_threshold)
+
+    async def wakeup_pack(self, *, token_budget: int = 400,
+                          min_trust: TrustLevel = "reported",
+                          project: str | None = None) -> PackResult:
+        return await self.run(self.sync.wakeup_pack, token_budget=token_budget,
+                              min_trust=min_trust, project=project)
+
+    async def entity_registry(self) -> EntityRegistry:
+        return await self.run(self.sync.entity_registry)
+
+    async def backfill_entities(self, *, apply: bool = False) -> dict[str, Any]:
+        return await self.run(self.sync.backfill_entities, apply=apply)
+
+    async def plan_autolinks(self, *, max_links: int = MAX_LINKS,
+                             max_per_memory: int = MAX_PER_MEMORY) -> dict[str, Any]:
+        return await self.run(self.sync.plan_autolinks, max_links=max_links,
+                              max_per_memory=max_per_memory)
+
+    async def apply_autolinks(self, plan: Mapping[str, Any], *,
+                              force: bool = False) -> dict[str, Any]:
+        return await self.run(self.sync.apply_autolinks, plan, force=force)
+
+    async def prune_autolinks(self, *, apply: bool = False) -> dict[str, Any]:
+        return await self.run(self.sync.prune_autolinks, apply=apply)

@@ -1,0 +1,86 @@
+{"query":"how do we ship a new version to production","judgments":{"77194e55-fd12-5b1f-b5dd-b56198306634":3,"b1caca8e-9056-5ae7-bc63-b67450086b43":2,"951fde0a-f136-56ab-a6bf-1dc51870f82b":1,"8f389b67-7600-5319-8d2e-3ad16bcb45c5":1},"tags":["dev"]}
+{"query":"what database do we use","judgments":{"0b7dccd9-d096-5428-b1f4-dce6a7bebcd1":3,"a14d8da2-297d-5a5a-8cc7-0ae167f75007":1,"caade452-9af3-59c8-9e08-fd4e781b5ca7":1},"tags":["dev"]}
+{"query":"how long do login tokens last","judgments":{"1169c3b0-a382-50da-8678-2249e1c3eb5b":3,"947d3545-98d8-5900-9b9c-49844d55e96f":1},"tags":["dev"]}
+{"query":"which framework is the web client built with","judgments":{"b9312cab-6361-5749-aa88-5195bb87b9a1":3,"79728b34-5e0f-5455-a61a-7c53eb0e8d5b":1},"tags":["dev"]}
+{"query":"rules for writing regression tests","judgments":{"2b7df6c3-8479-578b-8ec7-5ad9b990df12":3,"ad0f7c95-0c3b-51bb-a7d6-05501adab7f1":1},"tags":["dev"]}
+{"query":"why did the payments queue stall","judgments":{"ceb327e2-f7f7-51ac-95c4-e10dc7b6eb79":3,"fd0c0011-e178-5ee3-b25d-e92be339b920":3},"tags":["dev"]}
+{"query":"API rate limits per key","judgments":{"8d53bbb7-001e-53f2-b1c9-0fa8fba31447":3,"1e61b7d5-9315-52bc-8baf-b22bf290b72f":2},"tags":["dev"]}
+{"query":"where are secrets stored","judgments":{"141a80bf-04a0-54f9-99fc-3d19e1db7abe":3},"tags":["dev"]}
+{"query":"how are refunds approved","judgments":{"96f83b56-cf8b-5846-9d75-008364e44c7b":3},"tags":["dev"]}
+{"query":"what does the user prefer in code reviews and pull requests","judgments":{"6e0acdd4-c658-55c5-b2d4-53fbae8f9fd8":3,"b80b0d09-6550-54ea-b305-28b9dcf7e9f1":2},"tags":["dev"]}
+{"query":"how to add a new carrier integration","judgments":{"91411150-b04c-533a-8f44-58f4f325792e":3,"b5772592-75d4-55dc-8a89-70b7e46a4224":1},"tags":["dev"]}
+{"query":"rebuild the search index without downtime","judgments":{"0806e869-eadc-5a5c-b4bb-da4e2d437907":3},"tags":["dev"]}
+{"query":"message broker for background jobs","judgments":{"899b5079-00e9-5766-bb39-425ee7a2d7b8":3,"f6ccb59c-0beb-5842-9c4f-c72baaba4d5d":2},"tags":["dev"]}
+{"query":"courier app offline support","judgments":{"c8871e83-e4be-5bff-9637-d76316437ad3":3},"tags":["dev"]}
+{"query":"which merchant sends the most parcels","relevant_ids":["72cb51bd-05ba-528d-8504-0990083f29f7"],"tags":["dev"]}
+{"query":"label printer problems in the warehouse","relevant_ids":["40856c4a-599d-504f-bbe9-a037a67b954b","be6e4967-75f5-5c16-8cc4-6b3e8a2581f6"],"tags":["dev"]}
+{"query":"what does Tomasz Zielinski work on","judgments":{"c07a87a4-947b-5ec3-9ce3-4302240aa941":3,"b00c183e-676a-5094-ad16-b78be83ae236":2},"tags":["dev","entity"]}
+{"query":"open requests from Nordlys Outdoor","judgments":{"45fe1461-9c7c-558f-9c91-ac690428580c":3,"1e20bdea-e07b-54ab-bfe6-5ab98dc2c534":3,"72cb51bd-05ba-528d-8504-0990083f29f7":1},"tags":["dev","entity"]}
+{"query":"best pizza topping for a birthday","expect_no_results":true,"min_cosine":0.35,"tags":["dev"]}
+{"query":"chess opening theory for beginners","expect_no_results":true,"min_cosine":0.35,"tags":["dev"]}
+{"query":"roll back a bad release","judgments":{"2e67724d-4251-58af-ac93-8f676f7035b4":3,"77194e55-fd12-5b1f-b5dd-b56198306634":1},"tags":["test"]}
+{"query":"are we allowed to deploy on Friday","judgments":{"e6f8d591-9367-54c9-b1d9-a40ad7041386":3},"tags":["test"]}
+{"query":"what went wrong with the March rollout","judgments":{"d7b9a5a2-b79f-574c-aa5d-114c4dee5fb3":3},"tags":["test"]}
+{"query":"backup before a destructive migration","judgments":{"6dcc20c2-a256-503c-91dd-e46e53cf31d2":3,"5fa6786b-dcd2-5c6a-8a7a-435bee3a078f":2,"f08a4daf-db45-526b-8e88-45469e1ca458":1},"tags":["test"]}
+{"query":"why was the tracking page slow","judgments":{"2938ad6d-b273-5cd5-a2cf-043e52be4fa6":3,"97de8176-673b-592a-89ab-181b8b7f4077":1},"tags":["test"]}
+{"query":"where should analytics and report queries run","judgments":{"e6508d20-aacb-5034-b845-35774f0fe1ff":3,"9213e8d7-f812-539c-bc59-4d53f7ef8336":2},"tags":["test"]}
+{"query":"rotate the token signing key","judgments":{"ed906fe9-bb76-583a-b9ab-2722592e3906":3},"tags":["test"]}
+{"query":"revoke a leaked API key","judgments":{"5ea05977-0a42-510f-9dbc-27ffcd315611":3},"tags":["test"]}
+{"query":"second factor for administrators","judgments":{"91865f10-aec0-5031-b7fd-b5837af24d79":3,"1771b436-311f-5cff-a5c7-81ff29a5f8a3":1},"tags":["test"]}
+{"query":"dark mode setting","judgments":{"2d6e9ab5-d020-56e3-808d-3b3db6a5c132":3},"tags":["test"]}
+{"query":"wrong date shown to users in other time zones","judgments":{"22bff6a2-198b-5d8b-8967-7c3a603eee49":3,"4b4542dc-9902-5963-ae53-12c0b5975008":1},"tags":["test"]}
+{"query":"flaky checkout tests with a shared tracking number","judgments":{"653c9b32-b536-5184-87f6-fd48dd1a042c":3,"ad0f7c95-0c3b-51bb-a7d6-05501adab7f1":2},"tags":["test"]}
+{"query":"how are carrier APIs mocked in tests","judgments":{"b5772592-75d4-55dc-8a89-70b7e46a4224":3},"tags":["test"]}
+{"query":"what is required before a pull request can be merged","judgments":{"8b3f3cf1-4bf7-5881-a405-99e3edf4ee31":3,"312a2405-72af-5edc-9a60-e0b2dbb0b668":1},"tags":["test"]}
+{"query":"vulnerability scanning of container images","judgments":{"d24df13f-b929-556e-87c9-ac48b3511c96":3,"ec8b2650-3f71-551e-a55d-2dfc5c11771d":1},"tags":["test"]}
+{"query":"who coordinates during an incident","judgments":{"daf5c8c0-ea4e-5c32-9a60-94209039856e":3,"9d1f5205-bb9b-570f-9ecf-c4fd7c4be7e6":2},"tags":["test"]}
+{"query":"expired certificate on the ingress","judgments":{"77aa4519-d3cf-58b7-8000-74717def44ab":3,"e29644bc-eda4-517f-adc8-52c102dcc569":2},"tags":["test"]}
+{"query":"when is a postmortem due","judgments":{"5133588e-de5c-5211-a8ae-80cda6d179ed":3},"tags":["test"]}
+{"query":"breaking change announcement period","judgments":{"46c9fa85-1b47-5be6-bd3d-9259faded934":3},"tags":["test"]}
+{"query":"how are webhooks signed and retried","judgments":{"aa3c594e-c01f-5207-9f4b-946390a5b7e1":3,"3132c51f-f8a3-5d79-8de6-41bf2552287d":1},"tags":["test"]}
+{"query":"pagination of list endpoints","judgments":{"7a548c5d-955f-50af-ba1c-d7a5ec95b9d5":3},"tags":["test"]}
+{"query":"invoice total differs by one cent","judgments":{"2cbdcaf7-421a-527d-8c66-36fa565e3836":3,"c9760954-e54e-5c97-8093-c3ce8a2c18ef":1},"tags":["test"]}
+{"query":"which country decides the value added tax","judgments":{"6aacbcf4-b980-5e3b-a87e-e08e333536b3":3},"tags":["test"]}
+{"query":"how long are logs kept","judgments":{"74d6d629-33ad-5d85-85b5-587540a982d1":3},"tags":["test"]}
+{"query":"alerting philosophy","judgments":{"337ac8e7-9886-5185-a008-edaf6b2194e9":3,"038bf87d-cc12-5b0c-b50d-609f78e5aa18":1},"tags":["test"]}
+{"query":"when is personal data of recipients deleted","judgments":{"34c2ea98-ef42-5311-81ef-6fdfb12b7329":3,"e2751212-60e4-528c-a59f-7ccd18c8ebaa":1},"tags":["test"]}
+{"query":"package manager and lock files in the monorepo","judgments":{"6cc5450d-7995-51c0-ba6a-3cd80745e04a":3,"c17cfa1c-328d-58d0-9378-a3cb08a056e4":1},"tags":["test"]}
+{"query":"how should answers be written for the user","judgments":{"0cf5b0d7-1cd0-5c8c-a17f-780e113f4828":3,"25654045-298f-571c-a7ce-cf6433ee9bfc":1},"tags":["test"]}
+{"query":"cloud bill doubled","judgments":{"31ea90c5-b62c-52c5-85fc-ba5eaf8aa8b0":3,"0b52caa9-78f5-5d3c-bb43-6c9f57bb10a0":1},"tags":["test"]}
+{"query":"disaster recovery target","judgments":{"c3da781d-55f7-57c1-86ed-5942ec271f51":3},"tags":["test"]}
+{"query":"battery drain in the courier app","relevant_ids":["302cf602-aba7-5ea7-a2ef-b0ca64e7603a"],"tags":["test"]}
+{"query":"why did we pick RabbitMQ instead of Kafka","relevant_ids":["f6ccb59c-0beb-5842-9c4f-c72baaba4d5d","899b5079-00e9-5766-bb39-425ee7a2d7b8"],"tags":["test"]}
+{"query":"most requested feature among merchants","relevant_ids":["f9b05975-7ab5-55af-8a09-4a72a1d68170"],"tags":["test"]}
+{"query":"who pays for a return label","relevant_ids":["5336cc38-0fb9-5644-bc74-5072de734e01"],"tags":["test"]}
+{"query":"delivery estimate was wrong","relevant_ids":["3783c31c-655c-5fd9-93b0-654f27c48297"],"tags":["test"]}
+{"query":"dangerous goods declaration for batteries","relevant_ids":["3765a260-0ca6-5471-9a87-7dc7a37afd59"],"tags":["test"]}
+{"query":"tracking emails landing in spam","relevant_ids":["68a62782-e0f3-57e6-8c66-16e449922724"],"tags":["test"]}
+{"query":"outbox table for events","relevant_ids":["bfa712fb-5ac1-5244-a0d9-01a0c7365283"],"tags":["test"]}
+{"query":"expiry date for feature flags","relevant_ids":["99a7be38-b4dd-5f46-a5d4-a06defcbdc11","f9507356-ed7b-5f41-ab18-647ca9b2a318"],"tags":["test"]}
+{"query":"scanners lost their wireless settings","relevant_ids":["19a8698a-0eec-593e-9659-1e94cc7de428"],"tags":["test"]}
+{"query":"what is Marta Lindqvist responsible for","judgments":{"eaa2b5d9-cbd1-5449-9e33-4ec6eaec8d5c":3,"9d1f5205-bb9b-570f-9ecf-c4fd7c4be7e6":2},"tags":["test","entity"]}
+{"query":"Lufthansa Cargo","judgments":{"e4358611-108f-5b17-8a6d-22436c1c6d84":3,"a452c57f-7154-5122-81b4-632a5f56c159":3},"tags":["test","entity"]}
+{"query":"what did Priya Raman ask for","judgments":{"196f363d-1957-5941-96c0-d35d7ba9c4d9":3,"1e63b4aa-261c-5149-9e6c-97c7c96915b5":2},"tags":["test","entity"]}
+{"query":"Diego Fuentes and money changes","judgments":{"10785c02-04d7-5a4a-8c16-de184584c490":3,"3b0e5ebf-e7ba-52e4-bc8e-3418cd8ff5ba":2},"tags":["test","entity"]}
+{"query":"PostNord events","judgments":{"7d511e96-7638-5418-b135-62218519ee32":3,"815670b9-ff0f-5f63-8b77-accfaf254099":3},"tags":["test","entity"]}
+{"query":"Stripe outage","judgments":{"b45cd1a7-817c-5463-b960-0869f59c4702":3,"60b2ea18-408d-5922-b517-46c7f0d00fe5":1},"tags":["test","entity"]}
+{"query":"recipe for sourdough bread","expect_no_results":true,"min_cosine":0.35,"tags":["test"]}
+{"query":"symptoms of vitamin deficiency","expect_no_results":true,"min_cosine":0.35,"tags":["test"]}
+{"query":"cheap flights to the Canary Islands in winter","expect_no_results":true,"min_cosine":0.35,"tags":["test"]}
+{"query":"how to tune a violin","expect_no_results":true,"min_cosine":0.35,"tags":["test"]}
+{"query":"capital city of Mongolia","expect_no_results":true,"min_cosine":0.35,"tags":["test"]}
+{"query":"football results from last weekend","expect_no_results":true,"min_cosine":0.35,"tags":["test"]}
+{"query":"what happened to labels during the Packeta cutover weekend","judgments":{"3b75aeea-372c-542b-bb39-048f9afee3eb":3,"16d5fe07-93b4-589d-89e1-cc744c46b36b":3,"0ea91043-f9be-51ed-96d3-9014c6e52e3b":1},"tags":["dev","span"]}
+{"query":"peak season load test and what it has to show","judgments":{"5c8992dc-e42c-5db9-a95f-c66661590610":3,"4c7f60f3-b1fd-512b-b706-8e5dfc72ab0b":3},"tags":["dev","span"]}
+{"query":"did Marta Lindqvist approve anything lately","judgments":{"eaa2b5d9-cbd1-5449-9e33-4ec6eaec8d5c":2,"9d1f5205-bb9b-570f-9ecf-c4fd7c4be7e6":2},"tags":["dev","entity"]}
+{"query":"changes made by DHL","judgments":{"cf5388af-aff1-5e20-8607-3a15edd4176a":3,"6ff335d7-f2c2-5e30-a210-ce95520af2a7":2},"tags":["dev","entity"]}
+{"query":"how do we handle Packeta pickup points","judgments":{"20cc5339-2080-5d7a-b422-71fc63075ecb":3,"2d27e09e-9177-5edf-b85b-2508e4ea98e4":3},"tags":["test","span"]}
+{"query":"can we return to the old Packeta file drop","judgments":{"124da8e4-c966-5fb4-a0f2-91872a07b857":3,"a727eda2-a378-5f05-9174-ead442c20c25":3},"tags":["test","span"]}
+{"query":"reserving vans with carriers before Christmas","judgments":{"11689e5a-e23f-5a41-b5c1-defa251af9e9":3,"60cee52b-2b57-56ef-a0e0-48283b0d157d":3,"969adc95-7763-5bed-91a3-2a97778932e4":1},"tags":["test","span"]}
+{"query":"who works during peak season","judgments":{"a13a641c-7dc0-5f0f-91a9-cec791728d5f":3,"93415392-f83d-5422-8d0a-f4d655f8b5a9":3},"tags":["test","span"]}
+{"query":"peak season preparation for label capacity","judgments":{"5c8992dc-e42c-5db9-a95f-c66661590610":3,"4c7f60f3-b1fd-512b-b706-8e5dfc72ab0b":3},"tags":["test","span"]}
+{"query":"problems reported by InPost","judgments":{"09116f29-2832-5a94-b6ec-b4dfa2874268":2,"fd6bd8d5-171f-5327-8fed-01bc3171a5a7":2},"tags":["test","entity"]}
+{"query":"where do we use Redis","judgments":{"2d6733ca-2642-52e6-bb86-763f32d97e53":3},"tags":["test","entity"]}
+{"query":"what was decided about Kafka","judgments":{"f6ccb59c-0beb-5842-9c4f-c72baaba4d5d":3},"tags":["test","entity"]}
+{"query":"is Tomasz Zielinski available to review a carrier change","judgments":{"b00c183e-676a-5094-ad16-b78be83ae236":3,"c07a87a4-947b-5ec3-9ce3-4302240aa941":2},"tags":["test","entity"]}
+{"query":"Nordlys Outdoor email languages","judgments":{"1e20bdea-e07b-54ab-bfe6-5ab98dc2c534":3,"72cb51bd-05ba-528d-8504-0990083f29f7":1},"tags":["test","entity"]}

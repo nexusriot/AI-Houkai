@@ -9,6 +9,7 @@ from ai_houkai.eval import (
     average_precision,
     dcg_at_k,
     evaluate,
+    graded_ndcg_at_k,
     ndcg_at_k,
     precision_at_k,
     recall_at_k,
@@ -121,12 +122,10 @@ class TestEvaluateHarness:
         assert "mixed" in res.summary()
 
 
-# Golden metric values, duplicated verbatim in go/internal/eval/eval_test.go
-# (TestPortParityGoldenValues). The eval harness's whole purpose is measuring
-# ranking changes, so the two ports disagreeing by even a rounding step would
-# make a cross-port comparison meaningless. Any change to these numbers must be
-# made in both files, deliberately.
-PORT_PARITY_GOLDEN = [
+# Golden metric values. The eval harness's whole purpose is measuring ranking
+# changes, so a metric drifting by even a rounding step would make comparing
+# two runs meaningless. Any change to these numbers must be deliberate.
+GOLDEN_METRICS = [
     # (retrieved, relevant, k, recall, precision, rr, ap, ndcg)
     (["a", "x", "b", "y"], ["a", "b"], 4,
      1.000000, 0.500000, 1.000000, 0.833333, 0.919721),
@@ -143,12 +142,13 @@ PORT_PARITY_GOLDEN = [
 ]
 
 
-class TestPortParityGoldenValues:
+class TestGoldenMetricValues:
     @pytest.mark.parametrize(
         "retrieved,relevant,k,want_recall,want_precision,want_rr,want_ap,want_ndcg",
-        PORT_PARITY_GOLDEN)
-    def test_matches_the_go_port(self, retrieved, relevant, k, want_recall,
-                                 want_precision, want_rr, want_ap, want_ndcg):
+        GOLDEN_METRICS)
+    def test_matches_the_golden_values(self, retrieved, relevant, k,
+                                       want_recall, want_precision, want_rr,
+                                       want_ap, want_ndcg):
         assert recall_at_k(retrieved, relevant, k) == pytest.approx(
             want_recall, abs=1e-6)
         assert precision_at_k(retrieved, relevant, k) == pytest.approx(
@@ -159,3 +159,28 @@ class TestPortParityGoldenValues:
             want_ap, abs=1e-6)
         assert ndcg_at_k(retrieved, relevant, k) == pytest.approx(
             want_ndcg, abs=1e-6)
+
+
+class TestGradedRelevance:
+    def test_grades_of_one_equal_binary_ndcg(self):
+        ids = ["x", "a", "y", "b"]
+        assert graded_ndcg_at_k(ids, {"a": 1, "b": 1}, 4) == pytest.approx(
+            ndcg_at_k(ids, ["a", "b"], 4))
+
+    def test_the_better_answer_belongs_on_top(self):
+        grades = {"a": 3, "b": 1}
+        assert graded_ndcg_at_k(["a", "b"], grades, 2) == pytest.approx(1.0)
+        assert graded_ndcg_at_k(["b", "a"], grades, 2) < 0.8
+
+    def test_duplicates_are_credited_once(self):
+        assert graded_ndcg_at_k(["a", "a"], {"a": 3, "b": 3}, 2) < 1.0
+
+    def test_empty_answer_cases_stay_out_of_the_ranking_metrics(self, fake_store):
+        mem = fake_store.remember("alpha")
+        result = evaluate(fake_store, [
+            EvalCase(query="alpha", relevant_ids=[mem.id]),
+            EvalCase(query="beta", expect_no_results=True,
+                     recall_kwargs={"min_cosine": 0.99}),
+            EvalCase(query="gamma", expect_no_results=True)])
+        assert result.recall_at_k == 1.0 and result.hit_rate_at_k == 1.0
+        assert result.no_result_accuracy == 0.5 and result.n == 3

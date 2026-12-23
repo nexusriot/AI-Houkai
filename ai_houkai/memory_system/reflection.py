@@ -40,11 +40,12 @@ from __future__ import annotations
 import math
 import time
 import uuid
-from typing import Callable, Literal
+from typing import Any, Callable, Iterable, Literal
 
 from contextlib import nullcontext
 
-from .store import Memory, MemoryStore
+from .facts import FACT_TAG
+from .store import _PREFILTER_SLACK, Memory, MemoryStore, _np
 from .trust import worst_trust
 
 
@@ -53,6 +54,15 @@ def _cosine(a: list[float], b: list[float]) -> float:
     na  = math.sqrt(sum(x * x for x in a))
     nb  = math.sqrt(sum(y * y for y in b))
     return dot / (na * nb) if na and nb else 0.0
+
+
+def _unit_rows(embeddings: list[list[float]]) -> "Any | None":
+    """The embeddings scaled to length 1, or None without NumPy."""
+    if _np is None or not embeddings:
+        return None
+    rows = _np.asarray(embeddings, dtype=_np.float64)
+    norms = _np.linalg.norm(rows, axis=1, keepdims=True)
+    return _np.divide(rows, norms, out=_np.zeros_like(rows), where=norms > 0)
 
 
 def _level_of(mem: "Memory") -> int:
@@ -116,6 +126,7 @@ class ReflectionEngine:
         self,
         dry_run: bool = False,
         consolidate: bool | Literal["hard"] = False,
+        groups: "list[list[Memory]] | None" = None,
     ) -> "list[Memory]":
         """Cluster episodic memories and create semantic reflections.
 
@@ -129,21 +140,20 @@ class ReflectionEngine:
                      are hidden from default recall/list_recent queries.
             "hard" — hard-delete: permanently remove source episodics (old
                      behaviour, data is lost).
+        groups
+            What :meth:`clusters` returned, to summarise exactly those instead
+            of clustering again.
 
         Returns
         Newly created (or candidate) semantic Memory objects, one per cluster.
         """
-        mems, embeddings = self._fetch_candidates()
-        if len(mems) < self.min_cluster_size:
-            return []
-
-        clusters = self._cluster(mems, embeddings)
+        if groups is None:
+            groups = self.clusters()
         created: "list[Memory]" = []
 
         ctx = self.store.as_actor("reflection") if not dry_run else nullcontext()
         with ctx:
-            for idx_list in clusters:
-                group = [mems[i] for i in idx_list]
+            for group in groups:
                 text  = self.summarizer(group)
 
                 # The new summary sits one tier above its deepest member, so a
@@ -207,17 +217,11 @@ class ReflectionEngine:
                     created.append(new_mem)
 
                     if consolidate == "hard":
-                        for m in group:
-                            self.store.forget(m.id)
+                        self.store.forget_many(m.id for m in group)
                     elif consolidate:
-                        for m in group:
-                            # Soft-delete: supersede + derived_from link
-                            self.store.supersede(old_id=m.id, new_id=new_mem.id)
-                            self.store.link(
-                                src_id=new_mem.id,
-                                dst_id=m.id,
-                                rel="derived_from",
-                            )
+                        # Soft-delete: supersede + derived_from link
+                        self.store._supersede_many([m.id for m in group], new_mem.id,
+                                                   derived=True)
 
         return created
 
@@ -259,6 +263,9 @@ class ReflectionEngine:
             mem = self.store._record(i, d, m)
             if mem.superseded_by:
                 continue
+            # A summary of facts would lose what makes them facts.
+            if FACT_TAG in mem.tags or mem.fact_predicate:
+                continue
             # An expired memory is on its way out — hidden from recall/list and
             # waiting for purge_expired to reclaim it. Folding it in would copy
             # its text into a fresh summary that has no TTL of its own, so a
@@ -273,7 +280,7 @@ class ReflectionEngine:
             if _level_of(mem) >= self.max_level:
                 continue
             mems.append(mem)
-            kept_embs.append(list(e))
+            kept_embs.append([float(x) for x in e])
         return mems, kept_embs
 
     def _cluster(
@@ -286,6 +293,16 @@ class ReflectionEngine:
         used  = [False] * n
         order = sorted(range(n), key=lambda i: mems[i].importance, reverse=True)
         result: list[list[int]] = []
+        # Compared one pair at a time in Python this took most of a second for a
+        # few hundred memories. The matrix only rules pairs out; what is close
+        # to the threshold is still decided by the exact sum.
+        units = _unit_rows(embeddings)
+
+        def near(seed: int) -> "Iterable[int]":
+            if units is None:
+                return range(n)
+            return _np.nonzero(units @ units[seed]
+                               >= self.similarity_threshold - _PREFILTER_SLACK)[0].tolist()
 
         for seed in order:
             if used[seed]:
@@ -296,7 +313,7 @@ class ReflectionEngine:
             # absorbed. Comparing against the seed alone would let a neutral
             # seed bridge a +1 and a -1 into one blended summary.
             cluster_polarity = mems[seed].polarity
-            for j in range(n):
+            for j in near(seed):
                 if used[j]:
                     continue
                 # Never merge memories with explicitly opposite polarities:

@@ -33,6 +33,7 @@ try:
 except ImportError:  # pragma: no cover — non-POSIX platforms degrade to no lock
     fcntl = None  # type: ignore[assignment]
 
+from .entities import normalise
 from .trust import worst_trust
 
 __all__ = [
@@ -128,6 +129,10 @@ class CurationMixin:
         if target.id == other.id:
             raise MergeError("cannot merge a memory with itself")
 
+        if (target.fact_subject, target.fact_predicate) != (
+                other.fact_subject, other.fact_predicate):
+            raise MergeError("cannot merge a fact with a memory that states something else")
+
         before = target.to_dict()
         target.text = target.text + separator + other.text
 
@@ -143,11 +148,13 @@ class CurationMixin:
         # Tags are unioned too (target's first, order kept): `other` is deleted,
         # so a tag only it carried vanished from the whole collection.
         target.tags = list(dict.fromkeys([*target.tags, *other.tags]))
+        target.entities = normalise([*target.entities, *other.entities])
 
         existing = {(lnk.to, lnk.rel) for lnk in target.links}
+        there = self.get_many(lnk.to for lnk in other.links)
         for lnk in other.links:
             # Skip self-loops and edges whose destination is already gone.
-            if lnk.to == target.id or self.get(lnk.to) is None:
+            if lnk.to == target.id or lnk.to not in there:
                 continue
             if (lnk.to, lnk.rel) in existing:
                 continue
@@ -163,9 +170,10 @@ class CurationMixin:
 
         # Text changed, so the vector must be recomputed — a merged memory that
         # kept the pre-merge embedding would not be findable by its new half.
-        self.collection.update(
-            ids=[target.id], documents=[target.text],
-            metadatas=[target.to_metadata()])
+        with self._embeds():
+            self.collection.update(
+                ids=[target.id], documents=[target.text],
+                metadatas=[target.to_metadata()])
         after = self.get(target.id)
         self._journal("edit", target.id, before=before,
                       after=(after or target).to_dict(),
@@ -175,12 +183,12 @@ class CurationMixin:
         # Rows `other` superseded are now superseded by the merged row (its
         # text contains other's). `target` itself is excluded: forget() below
         # releases it, so a merge of A into its own superseder is live.
-        for sup in self._superseded_by_rows(other.id):
-            if sup.id == target.id:
-                continue
-            sup_before = sup.to_dict()
+        moved = [m for m in self._superseded_by_rows([other.id]) if m.id != target.id]
+        befores = [m.to_dict() for m in moved]
+        for sup in moved:
             sup.superseded_by = target.id
-            self.collection.update(ids=[sup.id], metadatas=[sup.to_metadata()])
+        self._write_metadata(moved)
+        for sup, sup_before in zip(moved, befores):
             self._journal("edit", sup.id, before=sup_before, after=sup.to_dict(),
                           meta={"superseded_by_merged_into": target.id})
         self.forget(other.id)
@@ -195,10 +203,9 @@ class CurationMixin:
         A pre-existing ``new_dst -> old_dst`` edge is dropped rather than
         turned into a self-loop.
         """
-        rewritten = 0
-        for src in self._link_sources(old_dst):
-            if src.id == old_dst or not any(l.to == old_dst for l in src.links):
-                continue
+        changes = []
+        for src in self.get_many(mid for mid, _ in self._incoming_index().get(old_dst, ())
+                                 if mid != old_dst).values():
             src_before = src.to_dict()
             seen = {(l.to, l.rel) for l in src.links if l.to != old_dst}
             new_links = [l for l in src.links if l.to != old_dst]
@@ -210,14 +217,9 @@ class CurationMixin:
                         seen.add((new_dst, l.rel))
                         new_links.append(type(l)(to=new_dst, rel=l.rel))
             src.links = new_links
-            self.collection.update(ids=[src.id], metadatas=[src.to_metadata()])
-            self._journal("edit", src.id, before=src_before, after=src.to_dict())
-            rewritten += 1
-        return rewritten
-
-    def _link_sources(self, dst: str) -> list[Any]:
-        """Memories with an edge pointing at *dst* (index-backed when enabled)."""
-        return self._incoming_candidates(dst, None)
+            changes.append((src_before, src))
+        self._save_edits(changes)
+        return len(changes)
 
     def versions(self, memory_id: str, *,
                  include_archives: bool = True) -> list[Version]:
@@ -264,7 +266,7 @@ class CurationMixin:
         would leave the old spelling alive in rows a later `restore` brings back.
         Returns the number of memories changed.
         """
-        changed = 0
+        changes = []
         for m in self.list_recent(limit=10**9, include_superseded=True,
                                   include_expired=True):
             new_tags = fn(list(m.tags))
@@ -272,10 +274,9 @@ class CurationMixin:
                 continue
             before = m.to_dict()
             m.tags = new_tags
-            self.collection.update(ids=[m.id], metadatas=[m.to_metadata()])
-            self._journal("edit", m.id, before=before, after=m.to_dict())
-            changed += 1
-        return changed
+            changes.append((before, m))
+        self._save_edits(changes)
+        return len(changes)
 
     def _substitute_tags(self, sources: set[str], into: str) -> TagRename:
         """Rewrite every tag in *sources* to *into*, collection-wide.
@@ -407,19 +408,40 @@ class CurationMixin:
         its id, tags, links and timestamps intact — but not its vector, which is
         recomputed from the text on restore.
         """
-        mem = self.get(memory_id)
-        if mem is None:
-            return False
-        entry = TrashEntry(memory_id=mem.id, deleted_at=time.time(),
-                           actor=self._actor, memory=mem.to_dict(),
-                           collection=self.collection_name)
+        return bool(self.trash_many([memory_id]))
+
+    def trash_many(self, memory_ids: Iterable[str]) -> list[str]:
+        """:meth:`trash` for several memories at once; returns the ids that
+        existed and are now in the trash."""
+        return self._trash_rows(list(self.get_many(memory_ids).values()))
+
+    def _trash_rows(self, mems: "list[Any]", *, detach: bool = False) -> list[str]:
+        """:meth:`trash_many` for rows just read; *detach* parks them as no
+        longer part of their source."""
+        if not mems:
+            return []
+        lines: list[str] = []
+        gone: set[str] = set()
+        for mem in mems:
+            kept = mem.to_dict()
+            if detach:
+                kept["chunk_index"] = -1
+            if mem.superseded_by in gone:
+                # Its superseder is trashed just before it, which releases it:
+                # restored on its own it must not come back hidden.
+                kept["superseded_by"], kept["superseded_at"] = "", 0.0
+            gone.add(mem.id)
+            entry = TrashEntry(memory_id=mem.id, deleted_at=time.time(),
+                               actor=self._actor, memory=kept,
+                               collection=self.collection_name)
+            lines.append(json.dumps(entry.to_dict(), ensure_ascii=False) + "\n")
         self.trash_path.parent.mkdir(parents=True, exist_ok=True)
         with self._trash_lock(), \
                 gzip.open(self.trash_path, "at", encoding="utf-8") as f:
-            f.write(json.dumps(entry.to_dict(), ensure_ascii=False) + "\n")
+            f.writelines(lines)
         with self.as_actor("trash"):
-            self.forget(mem.id)
-        return True
+            self._forget_rows(mems)
+        return [m.id for m in mems]
 
     def _trash_visible(self, entry: TrashEntry) -> bool:
         """Whether a trash entry belongs to this store's collection.
@@ -464,8 +486,9 @@ class CurationMixin:
         # store.py imports this module for the mixin, so a module-level import
         # back the other way would be a cycle.
         mem = self._memory_from_dict(restored.memory)
-        self.collection.add(ids=[mem.id], documents=[mem.text],
-                            metadatas=[mem.to_metadata()])
+        with self._embeds():
+            self.collection.add(ids=[mem.id], documents=[mem.text],
+                                metadatas=[mem.to_metadata()])
         with self.as_actor("trash"):
             self._journal("restore", mem.id, after=mem.to_dict(),
                           meta={"from": "trash"})

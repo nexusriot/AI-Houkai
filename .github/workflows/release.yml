@@ -50,36 +50,9 @@ jobs:
           name: python-dist
           path: dist/*
 
-  binaries:
-    name: Go binaries
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: go
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.ref || github.ref }}
-          persist-credentials: false
-          # scripts/build.sh derives VERSION from `git describe`.
-          fetch-depth: 0
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
-
-      - name: Cross-compile
-        run: make release
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: go-dist
-          path: go/dist/*
-
   publish:
     name: Attach to the GitHub release
-    needs: [wheel, binaries]
+    needs: [wheel]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write

@@ -5,11 +5,34 @@ import json
 import typer
 
 from ai_houkai.cli import output as out
+from ai_houkai.memory_system.audit import AuditCheck, audit
+
+
+def _report_audit(checks: list[AuditCheck], as_json: bool, strict: bool) -> None:
+    ok = all(c.status != "attention" for c in checks)
+    if as_json:
+        typer.echo(json.dumps({"ok": ok, "audit": [c.to_dict() for c in checks]},
+                              indent=2, ensure_ascii=False))
+    else:
+        for c in checks:
+            mark = {"ok": "[ok]", "attention": "[!!]"}.get(c.status, "[--]")
+            note = str(c.count) if c.count else "" if c.status == "ok" else c.status
+            typer.echo(f"{mark} {c.name:<26} {note}".rstrip())
+            for example in c.examples:
+                typer.echo(f"       {example}")
+            if c.fix:
+                typer.echo(f"       fix: {c.fix}")
+    if strict and not ok:
+        raise typer.Exit(1)
 
 
 def doctor(
     ctx: typer.Context,
     as_json: bool = typer.Option(False, "--json", help="Emit the report as JSON"),
+    audit_only: bool = typer.Option(
+        False, "--audit", help="Report instead on how well the memories are organised"),
+    strict: bool = typer.Option(
+        False, "--strict", help="With --audit: exit 1 when something needs attention"),
 ) -> None:
     """Diagnose store, embedding backend, and configuration health.
 
@@ -20,6 +43,10 @@ def doctor(
     check fails, so it doubles as a scriptable readiness gate.
     """
     store = ctx.obj["store"]
+    if audit_only:
+        with out.friendly_errors():
+            _report_audit(audit(store), as_json, strict)
+        return
     checks: list[dict] = []
 
     def add(name: str, ok: bool, **detail: object) -> None:
@@ -80,7 +107,16 @@ def doctor(
             probe_dim=probe.get("dim"), stored_dim=stored_dim,
         )
 
-    # 5. Audit journal readable + freshness.
+    # 5. The configured embedder is the one the stored vectors came from. Two
+    #    models of the same width pass the check above and still rank noise.
+    if probe.get("ok"):
+        status = store.embedder_status()
+        add("embedder_identity", bool(status.pop("ok")), **status)
+
+    # 6. Whether a process died while writing; the checks above say what that did.
+    add("last_exit", True, last_exit=store.last_exit)
+
+    # 7. Audit journal readable + freshness.
     jp = store.journal.path
     exists = jp.exists()
     detail: dict[str, object] = {

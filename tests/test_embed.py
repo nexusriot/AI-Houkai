@@ -2,8 +2,7 @@
 
 Python previously hard-wired SentenceTransformerEmbeddingFunction with no
 override, so the library could not run without torch, could not use a hosted
-embedder, and could not be tested without loading a real model — while the Go
-port had injected `embed.Embedder` all along.
+embedder, and could not be tested without loading a real model.
 
 The HTTP-speaking embedders are exercised against a local stub server, never
 a real provider.
@@ -12,12 +11,14 @@ a real provider.
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from ai_houkai import embed
 from ai_houkai.embed import (
     DIGITALOCEAN_BASE_URL,
     EmbeddingError,
@@ -339,6 +340,63 @@ def test_one_query_embedding_for_many_collections(tmp_path):
     for s in stores:
         s.recall("how do we deploy", k=2)
     assert emb.texts.count("how do we deploy") == 1, emb.texts
+
+
+def test_one_paid_query_for_many_collections_of_a_configured_embedder(tmp_path, monkeypatch):
+    """The same promise when the embedder comes from AI_HOUKAI_EMBEDDER. Each
+    store used to build its own, and the shared cache of query vectors goes by
+    the embedder object, so every collection paid for the query again."""
+    sent: list[list[str]] = []
+
+    def post(url, payload, headers, timeout):
+        sent.append(payload["input"])
+        return {"data": [{"index": i, "embedding": [1.0, float(len(t)), 2.0]}
+                         for i, t in enumerate(payload["input"])]}
+
+    monkeypatch.setattr(embed, "_post_json", post)
+    monkeypatch.setenv("AI_HOUKAI_EMBEDDER", "openai:shared-between-stores")
+    stores = [MemoryStore(path=str(tmp_path), collection=f"col{i}") for i in range(4)]
+    for i, s in enumerate(stores):
+        s.remember(f"runbook {i} for deploys")
+    sent.clear()
+    for s in stores:
+        assert s.recall("how do we deploy", k=2)
+    assert sent == [["how do we deploy"]]
+
+
+@pytest.mark.parametrize("answer", ["never", "cut"])
+def test_a_silent_or_cut_answer_is_an_embedding_error(answer):
+    """Raised by the socket itself, past urllib's own URLError."""
+    server = socket.create_server(("127.0.0.1", 0))
+    kept = []
+
+    def serve():
+        conn, _ = server.accept()
+        conn.recv(65536)
+        conn.close() if answer == "cut" else kept.append(conn)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    emb = OpenAICompatibleEmbedder(
+        "", "m", f"http://127.0.0.1:{server.getsockname()[1]}", timeout=0.5)
+    try:
+        with pytest.raises(EmbeddingError, match="unreachable"):
+            emb(["hello"])
+    finally:
+        thread.join(5)
+        for sock in (*kept, server):
+            sock.close()
+
+
+def test_a_changed_key_or_url_builds_another_embedder(monkeypatch):
+    monkeypatch.setenv("AI_HOUKAI_EMBED_API_KEY", "one")
+    first = build_embedder("openai:m")
+    assert build_embedder("openai:m") is first
+    monkeypatch.setenv("AI_HOUKAI_EMBED_API_KEY", "two")
+    assert build_embedder("openai:m").api_key == "two"
+    monkeypatch.setenv("AI_HOUKAI_EMBED_BASE_URL", "http://elsewhere:1")
+    assert build_embedder("openai:m").base_url == "http://elsewhere:1"
+    assert first.api_key == "one"
 
 
 def test_hybrid_corpus_recall_embeds_the_query_once(tmp_path):

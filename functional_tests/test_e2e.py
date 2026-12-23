@@ -805,7 +805,7 @@ def test_cli_info_opens_no_store(tmp_path):
 def test_cli_list_limit_zero_returns_nothing(tmp_path):
     """A supplied zero means zero, through the installed CLI.
 
-    The Go port read the same zero as "unset" and returned the whole store;
+    Read as "unset" it would return the whole store;
     this pins the answer a paging caller gets from the deployed command.
     """
     store = str(tmp_path / "chroma")
@@ -817,3 +817,68 @@ def test_cli_list_limit_zero_returns_nothing(tmp_path):
 
     proc = houkai(store, "list", "--limit", "-1", check=False)
     assert proc.returncode != 0, "a negative limit must not return the store"
+
+
+def test_hooks_from_client_event_to_next_session(tmp_path, monkeypatch):
+    """The installed hook command, the queue, the drain and the wake-up block.
+
+    What a client session does: events arrive as JSON on stdin, a separate
+    process files them, and the next session starts with the result.
+    """
+    home = tmp_path / "home"
+    config = home / ".config" / "ai_houkai"
+    config.mkdir(parents=True)
+    (config / "config.toml").write_text(
+        "[hooks]\nsave_interval = 2\ningest_transcript = true\n")
+    store = str(tmp_path / "chroma")
+    monkeypatch.setenv("AI_HOUKAI_PATH", store)
+    monkeypatch.setenv("AI_HOUKAI_COLLECTION", COLLECTION)
+    monkeypatch.setenv("AI_HOUKAI_SPOOL", str(tmp_path / "spool"))
+    # The model cache stays where it is; only the hook's own files move.
+    hook_env = {**os.environ, "HOME": str(home)}
+
+    turns = [
+        ("user", "Why does the checkout test fail on the build server?"),
+        ("assistant", "The fixture assumes a UTC clock and the build server uses CET."),
+        ("user", "Freeze the clock in the fixture, please."),
+        ("assistant", "Done: the checkout fixture now freezes time at noon UTC."),
+    ]
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("".join(json.dumps({
+        "type": role, "sessionId": "func-session", "cwd": "/work/webshop",
+        "timestamp": f"2026-01-05T10:0{i}:00.000Z",
+        "message": {"role": role, "content": text},
+    }) + "\n" for i, (role, text) in enumerate(turns)))
+
+    def hook(event: str, stdin: str | None = None) -> dict:
+        payload = json.dumps({"session_id": "func-session", "cwd": "/work/webshop",
+                              "transcript_path": str(transcript)})
+        proc = subprocess.run(
+            ["ai-houkai-hook", "--event", event, "--harness", "claude-code"],
+            input=payload if stdin is None else stdin,
+            capture_output=True, text=True, env=hook_env, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    assert hook("session-start") == {}, "nothing is known yet"
+    assert hook("stop", stdin="not json") == {}, "bad input must not break a session"
+    hook("stop")
+    assert not os.path.exists(store), "a hook must never open the store"
+    assert houkai_json(store, "spool", "status", "--format", "json")["pending"] >= 2
+
+    houkai(store, "remember", "Checkout tests always run with a frozen clock", "--pin")
+    houkai(store, "spool", "drain")
+    status = houkai_json(store, "spool", "status", "--format", "json")
+    assert (status["pending"], status["failed"]) == (0, 0)
+
+    diary = houkai_json(store, "diary", "read", "claude-code", "--format", "json")
+    assert len(diary) == 1
+    assert "Freeze the clock in the fixture" in diary[0]["text"]
+    assert diary[0]["trust"] == "reported"
+
+    sources = houkai_json(store, "sources", "list", "--format", "json")
+    assert [s["source"].split(":")[0] for s in sources] == ["transcript"]
+
+    context = hook("session-start")["hookSpecificOutput"]["additionalContext"]
+    assert "Checkout tests always run with a frozen clock" in context
+    assert "Freeze the clock" in context
