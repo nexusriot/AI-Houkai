@@ -25,6 +25,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
+from ai_houkai.memory_system.sanitize import sanitize_query
+
 __all__ = [
     "recall_at_k", "precision_at_k", "reciprocal_rank", "average_precision",
     "dcg_at_k", "ndcg_at_k", "graded_ndcg_at_k", "EvalCase", "EvalResult",
@@ -244,6 +246,26 @@ class EvalResult:
                 f"MAP={self.map:.3f} nDCG@{ks}={self.ndcg_at_k:.3f}")
 
 
+# Questions embedded per call: below the number of query vectors a store keeps.
+_QUERY_BATCH = 32
+
+
+def _embed_queries(store, cases: Sequence[EvalCase], recall_kwargs: Mapping) -> float:
+    """Embed the questions of *cases* in one call, so each recall finds its vector
+    ready: one by one, a gold set of 100 was 100 requests to a hosted embedder.
+    Returns the milliseconds this took per case, which belong to its latency."""
+    embed = getattr(store, "_query_embeddings", None)
+    if embed is None:
+        return 0.0
+    texts = [sanitize_query(c.query).clean
+             if {**recall_kwargs, **c.recall_kwargs}.get("sanitize_query") else c.query
+             for c in cases if c.query.strip()]
+    started = time.perf_counter()
+    if texts:
+        embed(texts)
+    return (time.perf_counter() - started) * 1000.0 / len(cases)
+
+
 def evaluate(
     store,
     cases: Sequence[EvalCase],
@@ -266,14 +288,17 @@ def evaluate(
     latencies: list[float] = []
     per: list[dict] = []
     ks_used: set[int] = set()
-    for c in cases:
+    embedding_ms = 0.0
+    for at, c in enumerate(cases):
+        if at % _QUERY_BATCH == 0:
+            embedding_ms = _embed_queries(store, cases[at:at + _QUERY_BATCH], recall_kwargs)
         k = c.k if getattr(c, "k", None) is not None else default_k
         mode = c.mode if getattr(c, "mode", None) is not None else default_mode
         ks_used.add(k)
         started = time.perf_counter()
         hits = store.recall(c.query, k=k, mode=mode, touch=False,
                             **{**recall_kwargs, **c.recall_kwargs})
-        latencies.append((time.perf_counter() - started) * 1000.0)
+        latencies.append((time.perf_counter() - started) * 1000.0 + embedding_ms)
         ids = [m.id for m, *_ in hits]
         if c.expect_no_results:
             empty += 1

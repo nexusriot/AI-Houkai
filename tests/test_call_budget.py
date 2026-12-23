@@ -6,12 +6,17 @@ not grow with the number of memories involved.
 """
 from __future__ import annotations
 
+import random
 from collections import Counter
 
 import pytest
 
-from ai_houkai.memory_system import DecayEngine, ExpandSpec, MemoryStore
-from ai_houkai.testing import FakeEmbedder
+from ai_houkai import embed
+from ai_houkai.embed import EmbeddingError, EmbeddingRefused, OpenAICompatibleEmbedder
+from ai_houkai.eval import EvalCase, evaluate
+from ai_houkai.memory_system import (DecayEngine, ExpandSpec, Memory, MemoryStore,
+                                     ReflectionEngine, reflection)
+from ai_houkai.testing import FakeEmbedder, make_store
 
 WRITES = ("add", "update", "upsert", "delete")
 
@@ -164,6 +169,71 @@ def test_a_page_of_recent_memories_loads_only_its_own_texts(budget, monkeypatch)
     assert sum(loaded) == 4
 
 
+def _row_spy(store, monkeypatch) -> list[int]:
+    rows: list[int] = []
+    real = type(store.collection).get
+
+    def spy(collection, *args, **kwargs):
+        res = real(collection, *args, **kwargs)
+        rows.append(len(res["ids"]))
+        return res
+
+    monkeypatch.setattr(type(store.collection), "get", spy)
+    return rows
+
+
+def test_the_newest_page_does_not_read_the_whole_store(budget, monkeypatch):
+    store = budget.store
+    _fill(store, 300, "seed")
+    newest = [store.remember(f"note {i} written last").id for i in range(5)]
+    rows = _row_spy(store, monkeypatch)
+    assert {m.id for m in store.list_recent(5)} == set(newest)
+    assert sum(rows) < 60  # of 305
+    rows.clear()
+    store.list_recent(5)
+    assert sum(rows) <= 20, "a store known to be big is not measured again"
+
+
+def test_the_newest_page_after_a_big_store_became_small(budget):
+    store = budget.store
+    _fill(store, 60, "seed")
+    assert len(store.list_recent(5)) == 5
+    kept = store.list_recent(60)[-3:]
+    for m in store.list_recent(60)[:-3]:
+        store.forget(m.id)
+    assert {m.id for m in store.list_recent(5)} == {m.id for m in kept}
+
+
+def _set_dates(store, dates) -> None:
+    """Give the rows, in insertion order, these creation dates."""
+    res = store.collection.get(include=["metadatas"])
+    for meta, date in zip(res["metadatas"], dates):
+        meta["created_at"] = date
+    store.collection.update(ids=res["ids"], metadatas=res["metadatas"])
+
+
+@pytest.mark.parametrize("dates", [
+    [1000.0 + i for i in range(200)],                              # as written
+    [2000.0 - i for i in range(200)],                              # newest first
+    [5000.0 + i for i in range(150)] + [10.0 + i for i in range(50)],  # old import last
+    [1000.0 + (i * 7919) % 200 for i in range(200)],               # shuffled
+    [1000.0 + i // 40 for i in range(200)],                        # many equal
+], ids=["ordered", "reversed", "import", "shuffled", "ties"])
+@pytest.mark.parametrize("hidden", ["superseded_by", "expires_at"])
+def test_the_newest_page_equals_a_full_scan(budget, dates, hidden):
+    store = budget.store
+    _fill(store, 200, "seed")
+    _set_dates(store, dates)
+    res = store.collection.get(include=["metadatas"])
+    for i, meta in enumerate(res["metadatas"]):
+        if i % 3 == 0:
+            meta[hidden] = "other" if hidden == "superseded_by" else 1.0
+    store.collection.update(ids=res["ids"], metadatas=res["metadatas"])
+    for limit in (0, 1, 7, 20, 60):
+        everything = store.list_recent(100_000)[:limit]
+        assert store.list_recent(limit) == everything
+
+
 def test_every_row_of_a_bulk_removal_can_be_undone_alone(budget):
     store = budget.store
     ids = _fill(store, 3, "gone")
@@ -210,3 +280,85 @@ def test_get_many_keeps_the_order_asked_for(budget):
     a, b, c = _fill(budget.store, 3, "seed")
     assert list(budget.store.get_many([c, "missing", a, c])) == [c, a]
     assert budget.store.get_many([]) == {}
+
+
+def _export_of(tmp_path, n: int):
+    source = make_store(tmp_path / "source")
+    for i in range(n):
+        source.remember(f"archived note {i}")
+    path = tmp_path / "notes.ahkai"
+    source.export(path, include_vectors=False)
+    return path
+
+
+def test_an_import_stops_when_the_embedder_is_down(tmp_path, monkeypatch):
+    """It asked once more for every row, then called itself a success."""
+    path, asked = _export_of(tmp_path, 30), []
+
+    def post(*args):
+        asked.append(1)
+        raise EmbeddingError("http://embedder unreachable: refused")
+
+    monkeypatch.setattr(embed, "_post_json", post)
+    target = MemoryStore(str(tmp_path / "target"),
+                         embedding_function=OpenAICompatibleEmbedder("", "m", "http://embedder"))
+    with pytest.raises(EmbeddingError):
+        target.import_(path)
+    assert len(asked) == 1
+
+
+def test_an_import_leaves_out_only_the_text_the_embedder_refuses(tmp_path, monkeypatch):
+    path = _export_of(tmp_path, 5)
+
+    def post(url, payload, headers, timeout):
+        if any("note 3" in text for text in payload["input"]):
+            raise EmbeddingRefused("too long")
+        return {"data": [{"index": i, "embedding": [1.0, float(i), 2.0]}
+                         for i in range(len(payload["input"]))]}
+
+    monkeypatch.setattr(embed, "_post_json", post)
+    target = MemoryStore(str(tmp_path / "target"),
+                         embedding_function=OpenAICompatibleEmbedder("", "m", "http://embedder"))
+    summary = target.import_(path)
+    assert (summary.imported, len(summary.errors)) == (4, 1)
+
+
+def test_an_evaluation_embeds_its_questions_together(budget, monkeypatch):
+    store = budget.store
+    _fill(store, 5, "seed")
+    calls: list[int] = []
+    real = type(store._chroma_ef).__call__
+
+    def spy(self, input):  # noqa: A002 — Chroma's own argument name
+        calls.append(len(input))
+        return real(self, input)
+
+    monkeypatch.setattr(type(store._chroma_ef), "__call__", spy)
+    cases = [EvalCase(query=f"evaluation question {i}", relevant_ids=["x"]) for i in range(40)]
+    result = evaluate(store, cases)
+    assert result.n == 40 and sum(calls) <= 40 and len(calls) <= 2
+
+
+def test_reflection_can_summarise_clusters_already_found(tmp_path, monkeypatch):
+    store = make_store(tmp_path)
+    for i in range(6):
+        store.remember("the nightly job failed again", type="episodic")
+        store.remember(f"unrelated {i * 991} thing", type="episodic")
+    engine = ReflectionEngine(store, similarity_threshold=0.9)
+    groups = engine.clusters()
+    plain = [m.text for m in engine.reflect(dry_run=True)]
+    assert groups and plain
+    monkeypatch.setattr(engine, "_cluster", lambda *a: pytest.fail("clustered twice"))
+    assert [m.text for m in engine.reflect(dry_run=True, groups=groups)] == plain
+
+
+@pytest.mark.parametrize("threshold", [-1.0, 0.0, 0.3, 0.75])
+def test_clusters_are_the_same_without_numpy(tmp_path, monkeypatch, threshold):
+    rng = random.Random(4)
+    vectors = [[rng.gauss(0, 1) for _ in range(6)] for _ in range(60)] + [[0.0] * 6]
+    engine = ReflectionEngine(make_store(tmp_path), similarity_threshold=threshold)
+    mems = [Memory(id=str(i), text="t", type="episodic", polarity=rng.choice([-1, 0, 0, 1]),
+                   importance=rng.random()) for i in range(len(vectors))]
+    fast = engine._cluster(mems, vectors)
+    monkeypatch.setattr(reflection, "_np", None)
+    assert engine._cluster(mems, vectors) == fast

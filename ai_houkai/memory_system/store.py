@@ -43,6 +43,8 @@ except ImportError:  # pragma: no cover — the pure-Python scan still works
 
 from ai_houkai import inflight
 from ai_houkai.embed import (
+    EmbeddingError,
+    EmbeddingRefused,
     OllamaEmbedder,
     OpenAICompatibleEmbedder,
     as_chroma_embedding_function,
@@ -843,6 +845,11 @@ def _cached_query_embedding(embed_fn: Any, chroma_ef: Any, text: str) -> list[fl
     return _cached_query_embeddings(embed_fn, chroma_ef, [text])[0]
 
 
+def _is_outage(exc: Exception) -> bool:
+    """Whether the embedder failed as a whole rather than on this one text."""
+    return isinstance(exc, EmbeddingError) and not isinstance(exc, EmbeddingRefused)
+
+
 # Ids per request in a bulk read or write, so no request outgrows what the
 # database accepts.
 _BULK = 500
@@ -1169,6 +1176,9 @@ class MemoryStore(CurationMixin, SourcesMixin, DiaryMixin, WakeupMixin,
         )
 
         self._conflict_policy    = conflict_policy
+        # A number of rows this store was seen to have more than: list_recent.
+        # Only a hint, so rows deleted since do no harm.
+        self._rows_exceed = 0
         self._conflict_threshold = conflict_threshold
         self._contradiction_fn   = contradiction_fn
         self._hybrid_weights     = hybrid_weights
@@ -2779,20 +2789,34 @@ class MemoryStore(CurationMixin, SourcesMixin, DiaryMixin, WakeupMixin,
         # No count() guard: get() on an empty collection is simply empty.
         # A page needs few of the texts, so those are read once it is known.
         page = limit <= _BULK
-        res = self.collection.get(include=["metadatas"] if page
-                                  else ["documents", "metadatas"])
-        memories = [
-            self._record(i, d, m)
-            for i, d, m in zip(res["ids"], res["documents"] or repeat(""), res["metadatas"])
-        ]
-        if not include_superseded:
-            memories = [m for m in memories if not m.superseded_by]
-        if not include_expired:
-            now_ts = time.time()
-            memories = [m for m in memories
-                        if not (m.expires_at and m.expires_at <= now_ts)]
-        if before is not None:
-            memories = [m for m in memories if m.created_at < before]
+        now_ts = time.time()
+
+        def wanted(res: Any) -> list[Memory]:
+            return [
+                m for m in (
+                    self._record(i, d, meta) for i, d, meta in
+                    zip(res["ids"], res["documents"] or repeat(""), res["metadatas"]))
+                if (include_superseded or not m.superseded_by)
+                and (include_expired or not (m.expires_at and m.expires_at <= now_ts))
+                and (before is None or m.created_at < before)
+            ]
+
+        memories = None
+        if page and before is None and limit > 0:
+            # A small store is answered by this one read; only a bigger one is
+            # worth the extra trips of looking for its newest part.
+            cap = 4 * limit
+            if cap > self._rows_exceed:
+                res = self.collection.get(limit=cap + 1, include=["metadatas"])
+                if len(res["ids"]) <= cap:
+                    memories = wanted(res)
+                else:
+                    self._rows_exceed = cap
+            if memories is None:
+                memories = self._newest_page(limit, wanted)
+        if memories is None:
+            memories = wanted(self.collection.get(
+                include=["metadatas"] if page else ["documents", "metadatas"]))
         memories.sort(key=lambda m: m.created_at, reverse=True)
         memories = memories[:limit]
         if page:
@@ -2801,6 +2825,27 @@ class MemoryStore(CurationMixin, SourcesMixin, DiaryMixin, WakeupMixin,
             for mem in memories:
                 mem.text = texts[mem.id]
         return memories
+
+    def _newest_page(self, limit: int,
+                     wanted: Callable[[Any], list[Memory]]) -> list[Memory] | None:
+        """Every wanted memory at least as new as the *limit*-th one, found
+        without reading the whole store; None when that did not work out.
+
+        The rows inserted last give a date that at least *limit* wanted
+        memories reach, so no row older than it can be on the page. They need
+        not BE the page: an import inserts old memories last, which only makes
+        the date older and the second read longer.
+        """
+        tail = 2 * limit
+        dates = sorted((m.created_at for m in wanted(self.collection.get(
+            limit=tail, offset=max(self.collection.count() - tail, 0),
+            include=["metadatas"]))), reverse=True)
+        if len(dates) < limit:
+            return None
+        found = wanted(self.collection.get(
+            where={"created_at": {"$gte": dates[limit - 1]}}, include=["metadatas"]))
+        # Fewer: something was removed between the two reads.
+        return found if len(found) >= limit else None
 
     def _texts(self, ids: Sequence[str]) -> dict[str, str]:
         """The text of each of *ids* that exists."""
@@ -4195,13 +4240,19 @@ class MemoryStore(CurationMixin, SourcesMixin, DiaryMixin, WakeupMixin,
                 try:
                     call(items)
                     done = items
-                except Exception:  # noqa: BLE001 — find the row(s) that fail
+                except Exception as failure:  # noqa: BLE001 — find the row(s) that fail
+                    if _is_outage(failure):
+                        # Every row would fail the same way, one request each,
+                        # and the import would end as a success without them.
+                        raise
                     done = []
                     for item in items:
                         try:
                             call([item])
                             done.append(item)
                         except Exception as e:  # noqa: BLE001
+                            if _is_outage(e):
+                                raise
                             summary.errors.append((item[3], str(e)))
                 for action, mem, vector, _ in done:
                     self._journal("import", mem.id, after=mem.to_dict(),

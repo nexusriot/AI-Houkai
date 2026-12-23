@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
+import sys
 
 import pytest
 from typer.testing import CliRunner
@@ -95,3 +97,12 @@ def test_consent_in_the_config_file(tmp_path, monkeypatch, value, agreed):
     monkeypatch.delenv("AI_HOUKAI_LLM", raising=False)
     cfg = config.load_llm()
     assert (cfg.model, cfg.allow_external) == ("ollama:m", agreed)
+
+
+def test_the_sdks_load_only_when_a_client_is_made():
+    """They cost seconds and tens of megabytes; most stores never need one."""
+    code = ("import sys, ai_houkai.memory_system, ai_houkai.llm as llm\n"
+            "llm.build_llm('openai:m'); llm.build_llm('anthropic:m')\n"
+            "print(sorted({'openai', 'anthropic'} & set(sys.modules)))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]"

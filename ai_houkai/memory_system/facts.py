@@ -128,6 +128,10 @@ def _object_key(value: str) -> str:
     return " ".join(unicodedata.normalize("NFC", value).casefold().split())
 
 
+def _words(subject: str) -> list[str]:
+    return re.split(r"[\s_-]+", subject.strip(" \t_-")) if subject.strip(" \t_-") else []
+
+
 def _instant(value: Any, name: str) -> float | None:
     if value is None:
         return None
@@ -328,8 +332,8 @@ class FactsMixin:
         """What holds now, or held at *as_of*, about a subject and/or predicate.
 
         ``include_history`` adds what no longer holds and what does not hold
-        yet. A subject with no facts is tried as the first or last words of a
-        longer one: a single match is used and named in ``resolved_from``;
+        yet. A subject with no facts is tried with its words joined by other
+        punctuation, then as the first or last words of a longer one: a single match is used and named in ``resolved_from``;
         several are returned as ``candidates``.
         """
         ts = _instant(as_of, "as_of") or time.time()
@@ -341,9 +345,15 @@ class FactsMixin:
         rows = self._fact_rows(key, pred)
         if key is not None and not rows and not self._fact_rows(key):
             rows = self._fact_rows(None, pred)
-            names = sorted({m.fact_subject for m in rows
-                            if len(key) >= 3 and (m.fact_subject.startswith(key + " ")
-                                                  or m.fact_subject.endswith(" " + key))})
+            words = _words(key)
+            # The same words joined another way come first: "billing api" for
+            # "billing-api".
+            names = (sorted({m.fact_subject for m in rows if words == _words(m.fact_subject)})
+                     if words else [])
+            names = names or sorted(
+                {m.fact_subject for m in rows
+                 if len(key) >= 3 and (m.fact_subject.startswith(key + " ")
+                                       or m.fact_subject.endswith(" " + key))})
             if len(names) != 1:
                 result.candidates = names
                 return result

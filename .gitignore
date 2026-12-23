@@ -1,8 +1,6 @@
 # Python
 __pycache__/
 *.py[cod]
-*.pyo
-*.pyd
 *.so
 *.egg
 *.egg-info/
@@ -22,9 +20,9 @@ env/
 .env
 
 # Memory stores and their sidecar files.
-# A store at ./.chroma (the default) or a project-local ./.ai_houkai keeps
-# its journal, trash, rebuild backup and maintenance state *beside* the store
-# directory, i.e. in the repo root when run from here.
+# A store keeps its journal, trash, ledgers and records *beside* its directory,
+# so for a store at ./.chroma they land in the repo root. The patterns are
+# anchored there: tests/fixtures/ holds files with the same extensions.
 .chroma/
 *.chroma/
 .ai_houkai/
@@ -34,18 +32,22 @@ env/
 /journal-*.log.gz.tmp
 /trash.jsonl.gz
 /trash.jsonl.gz.*
-/*.rebuild.ahkai
-/maintenance_state*.json
-/maintenance_state*.lock
-/maintenance.pid
-/maintenance.log
-/backups/
+/trash.jsonl.tmp
 /embedder.*.json*
+/entities.*.json*
+/autolinks.*.json*
 /sources.*/
 /wakeup.*.md
-/entities.*.json
-/autolinks.*.json
 /.write-in-flight.*
+# Atomic writes caught half-way (.<name>.<pid>.<random>.tmp)
+/.*.tmp
+# Exports, rebuild backups and reviewed plans: all contain memory text
+/*.ahkai
+/*.plan.json
+# Maintenance files live in ~/.ai_houkai unless the config points them here
+/maintenance.state*
+/maintenance.pid
+/maintenance.log
 
 # Testing & coverage
 .pytest_cache/

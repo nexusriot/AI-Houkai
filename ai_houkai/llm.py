@@ -7,6 +7,8 @@ is, so a missing key surfaces where the caller can handle it.
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import ipaddress
 import json
 import os
@@ -15,15 +17,24 @@ import urllib.request
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import urlparse
 
-try:
-    from openai import OpenAI
-except ImportError:
-    OpenAI = None  # type: ignore
 
-try:
-    from anthropic import Anthropic
-except ImportError:
-    Anthropic = None  # type: ignore
+def _sdk_client(module: str, name: str) -> Callable[..., Any] | None:
+    """The SDK's client class behind a function that imports it when called.
+
+    ``None`` when the SDK is not installed. The two SDKs take seconds and tens
+    of megabytes to import, and most stores never talk to a language model.
+    """
+    if importlib.util.find_spec(module) is None:
+        return None
+
+    def client(**kwargs: Any) -> Any:
+        return getattr(importlib.import_module(module), name)(**kwargs)
+
+    return client
+
+
+OpenAI = _sdk_client("openai", "OpenAI")
+Anthropic = _sdk_client("anthropic", "Anthropic")
 
 __all__ = ["ExternalEndpointError", "LLM", "build_llm", "endpoint_is_local",
            "parse_json_reply", "require_consent"]

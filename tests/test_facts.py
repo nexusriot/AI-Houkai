@@ -486,3 +486,13 @@ def test_the_command_line(store, tmp_path):
     assert "Rewrote 1" in run("normalize", "apply", plan)
     assert "Ended 1" in run("retract", "api", "owns")
     assert "No facts" in run("query", "api")
+
+
+@pytest.mark.parametrize("asked", ["BILLING API", "billing_api", "Billing-API "])
+def test_a_subject_is_found_however_its_words_are_joined(store, asked):
+    store.fact_assert("billing-api", "owned_by", "team-core")
+    store.fact_assert("old billing-api", "owned_by", "nobody")
+    res = store.fact_query(asked)
+    assert objects(res.active) == ["team-core"]
+    assert store.fact_query("billing").candidates == []
+    assert store.fact_query("- -").active == []
