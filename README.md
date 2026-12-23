@@ -29,7 +29,7 @@ ai-houkai-install-opencode --install           # OpenCode
 
 For Claude Code, `ai-houkai-install-claude-code --install --hooks` also saves a
 checkpoint as you work and opens each session with what matters
-([details](docs/CONFIGURING.md#session-hooks-claude-code)).
+([details](https://github.com/nexusriot/AI-Houkai/blob/main/docs/CONFIGURING.md#session-hooks-claude-code)).
 
 Optional environment for the server:
 
@@ -58,10 +58,10 @@ for mem, score in store.recall("parallel execution", k=3):
 
 ## Documentation
 
-- [docs/CONFIGURING.md](docs/CONFIGURING.md) — install options, embedders,
+- [docs/CONFIGURING.md](https://github.com/nexusriot/AI-Houkai/blob/main/docs/CONFIGURING.md) — install options, embedders,
   config file, MCP clients, HTTP server, maintenance, CLI and library reference
-- [docs/DESIGN.md](docs/DESIGN.md) — architecture, internals, feature matrix, tests
+- [docs/DESIGN.md](https://github.com/nexusriot/AI-Houkai/blob/main/docs/DESIGN.md) — architecture, internals, feature matrix, tests
 
 ## License
 
-See [LICENSE](LICENSE).
+See [LICENSE](https://github.com/nexusriot/AI-Houkai/blob/main/LICENSE).
