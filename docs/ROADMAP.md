@@ -27,9 +27,9 @@ Effort key: **S** ≈ ½–1 day · **M** ≈ 2–4 days · **L** ≈ ≥1 week.
 
 ## ✅ Shipped
 
-### MemPalace borrow (0.32)
+### Sources, hooks, facts and entities (0.32)
 
-Ideas adapted from the MemPalace project. MCP 41→55 tools, HTTP 41→55 routes.
+MCP 41→55 tools, HTTP 41→55 routes.
 
 | Feature | Notes |
 |---|---|
@@ -54,9 +54,8 @@ the release:
 
 Considered and left out: a separate SQLite fact database and pluggable storage
 backends (§25), a daemon that routes every write (the hook queue covers the one
-case here), a lossy text dialect (it lowered recall in MemPalace's own
-measurement), link strength that decays (links carry no weight), a regex fact
-checker, and an agent-to-agent event log (a separate product).
+case here), a lossy text dialect (likely to lower recall), link strength that
+decays (links carry no weight), a regex fact checker, and an agent-to-agent event log (a separate product).
 
 ### Previous cycle (rationale for each lives in the matching [DESIGN.md](DESIGN.md) section)
 

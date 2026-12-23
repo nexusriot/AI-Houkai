@@ -2,8 +2,7 @@
 
 A name in two memories is weak evidence that they belong together, and most
 of the work here is refusing it: names that are everywhere, single shared
-names that are not rare, and a budget per memory so no node becomes a hub. The
-limits are MemPalace's.
+names that are not rare, and a budget per memory so no node becomes a hub.
 
 A link on a row carries no origin, so what was linked here is also recorded in
 a sidecar. Losing that file loses only the distinction.

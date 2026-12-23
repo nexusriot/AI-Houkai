@@ -4,7 +4,7 @@ Pure pattern matching over a table per language
 (``ai_houkai/data/entities.<lang>.json``), so the same text always gives the
 same list. What makes the result usable is mostly what it leaves out: a name
 every project has (``utils``, ``README``, ``app.js``) says nothing about which
-memories belong together. The filter and its lists follow MemPalace.
+memories belong together.
 """
 
 from __future__ import annotations
