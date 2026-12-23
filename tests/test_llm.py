@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 
@@ -99,10 +100,18 @@ def test_consent_in_the_config_file(tmp_path, monkeypatch, value, agreed):
     assert (cfg.model, cfg.allow_external) == ("ollama:m", agreed)
 
 
-def test_the_sdks_load_only_when_a_client_is_made():
+def test_the_sdks_load_only_when_a_client_is_made(tmp_path):
     """They cost seconds and tens of megabytes; most stores never need one."""
+    # Stand-ins, because the [test] extra installs neither SDK.
+    (tmp_path / "openai.py").write_text("class OpenAI: pass\n")
+    (tmp_path / "anthropic.py").write_text("class Anthropic: pass\n")
     code = ("import sys, ai_houkai.memory_system, ai_houkai.llm as llm\n"
+            "loaded = lambda: sorted({'openai', 'anthropic'} & set(sys.modules))\n"
             "llm.build_llm('openai:m'); llm.build_llm('anthropic:m')\n"
-            "print(sorted({'openai', 'anthropic'} & set(sys.modules)))")
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
-    assert out.stdout.strip() == "[]"
+            "print(loaded())\n"
+            "llm.OpenAI(); llm.Anthropic()\n"
+            "print(loaded())")
+    path = os.pathsep.join(filter(None, [str(tmp_path), os.environ.get("PYTHONPATH")]))
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                         env={**os.environ, "PYTHONPATH": path})
+    assert out.stdout.splitlines() == ["[]", "['anthropic', 'openai']"]
