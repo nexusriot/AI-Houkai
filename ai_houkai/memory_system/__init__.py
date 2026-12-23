@@ -37,11 +37,16 @@ from .decay import DecayEngine
 from .reflection import ReflectionEngine
 from .summarizers import build_summarizer
 from .importance import score_importance
-from .journal import Journal, JournalEntry
+from .journal import Journal, JournalEntry, JournalReport
+from .feedback import FeedbackSignal
+from .quota import QuotaExceededError
+from .timeline import Change, ChangePage
 
 __all__ = [
     "AsyncMemoryStore",
     "CONFLICT_POLICIES",
+    "Change",
+    "ChangePage",
     "Conflict",
     "CompressedGroup",
     "ConflictError",
@@ -51,6 +56,7 @@ __all__ = [
     "ExpandSpec",
     "ExportSummary",
     "FUSIONS",
+    "FeedbackSignal",
     "Graph",
     "HybridWeights",
     "IMPORT_POLICIES",
@@ -60,6 +66,7 @@ __all__ = [
     "ImportSummary",
     "Journal",
     "JournalEntry",
+    "JournalReport",
     "LEXICAL_INDEXES",
     "LINK_RELS",
     "Link",
@@ -69,6 +76,7 @@ __all__ = [
     "MemoryType",
     "PackResult",
     "PackedMemory",
+    "QuotaExceededError",
     "RECALL_MODES",
     "RebuildSummary",
     "ReflectionEngine",

@@ -7,10 +7,11 @@ import os
 import sys
 import time
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 import typer
 
+from ai_houkai.memory_system.quota import QuotaExceededError
 from ai_houkai.memory_system.store import Memory
 
 from rich.console import Console
@@ -25,6 +26,9 @@ def friendly_errors() -> Iterator[None]:
     a traceback."""
     try:
         yield
+    except QuotaExceededError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(3)
     except (ValueError, KeyError) as e:
         msg = e.args[0] if e.args else str(e)
         typer.echo(f"Error: {msg}", err=True)
@@ -75,15 +79,27 @@ def short_id(mid: str) -> str:
 
 def resolve_id_prefix(store, prefix: str) -> str:
     """Return the full UUID for an id prefix. Raises if ambiguous or not found."""
-    if len(prefix) == 36:  # already full UUID
-        return prefix
-    all_mems = store._get_all_memories()
-    matches = [m.id for m in all_mems if m.id.startswith(prefix)]
-    if not matches:
-        raise ValueError(f"No memory with id prefix {prefix!r}")
-    if len(matches) > 1:
-        raise ValueError(f"Ambiguous prefix {prefix!r} matches {len(matches)} memories")
-    return matches[0]
+    return resolve_id_prefixes(store, [prefix])[0]
+
+
+def resolve_id_prefixes(store, prefixes: Sequence[str]) -> list[str]:
+    """:func:`resolve_id_prefix` for several, reading the ids once."""
+    # A full UUID is taken as it is.
+    ids = ([] if all(len(p) == 36 for p in prefixes)
+           else store.collection.get(include=[])["ids"])
+    full = []
+    for prefix in prefixes:
+        matches = [prefix] if len(prefix) == 36 else [i for i in ids if i.startswith(prefix)]
+        if not matches:
+            raise ValueError(f"No memory with id prefix {prefix!r}")
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous prefix {prefix!r} matches {len(matches)} memories")
+        full += matches
+    return full
+
+
+def fmt_ts(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
 
 
 def fmt_age(ts: float) -> str:
@@ -206,6 +222,9 @@ def print_memory_detail(mem: Memory) -> None:
     meta.add_row("[bold]created[/]",      fmt_age(mem.created_at))
     meta.add_row("[bold]last_accessed[/]",fmt_age(mem.last_accessed))
     meta.add_row("[bold]access_count[/]", str(mem.access_count))
+    meta.add_row("[bold]utility[/]",
+                 f"{mem.utility:.2f}  (feedback: +{mem.fb_pos:.1f} / −{mem.fb_neg:.1f})"
+                 if mem.fb_at else "—")
     meta.add_row("[bold]source[/]",       mem.source or "—")
     meta.add_row("[bold]polarity[/]",     str(mem.polarity))
     if mem.superseded_by:
@@ -229,6 +248,7 @@ def _mem_to_dict(mem: Memory) -> dict[str, Any]:
         "created_at": mem.created_at,
         "last_accessed": mem.last_accessed,
         "access_count": mem.access_count,
+        "utility": round(mem.utility, 4),
         "polarity": mem.polarity,
         "superseded_by": mem.superseded_by or None,
         "expires_at": mem.expires_at or None,

@@ -9,7 +9,16 @@ import threading
 from typing import Any, Callable
 
 from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
+from mcp.shared.exceptions import McpError
+from mcp.types import (
+    INVALID_PARAMS,
+    INVALID_REQUEST,
+    CallToolResult,
+    ErrorData,
+    TextContent,
+    Tool,
+    ToolAnnotations,
+)
 
 from ai_houkai.capabilities import (
     Capability,
@@ -17,7 +26,24 @@ from ai_houkai.capabilities import (
     read_only_from_env,
     refusal,
     registry,
+    surface_refusal,
 )
+from ai_houkai.memory_system.quota import QuotaExceededError
+
+
+# The code the protocol gives a resource that does not exist.
+RESOURCE_NOT_FOUND = -32002
+
+
+class ResourceNotFound(LookupError):
+    """There is nothing at this resource's address."""
+
+
+def _origin(exc: BaseException) -> BaseException:
+    """The exception the SDK wrapped in its own."""
+    while (inner := exc.__cause__ or exc.__context__) is not None:
+        exc = inner
+    return exc
 
 
 def annotations_for(cap: Capability) -> ToolAnnotations:
@@ -84,11 +110,27 @@ class GatedMCP(FastMCP):
         self.after_call: Callable[[], None] | None = None
         super().__init__(*args, **kwargs)
 
+    def resource(self, uri: str, **kwargs: Any) -> Callable:
+        register = super().resource
+
+        def decorator(fn: Callable) -> Callable:
+            @functools.wraps(fn)
+            def read(*args: Any, **kw: Any) -> Any:
+                with self.store_lock:
+                    return fn(*args, **kw)
+            register(uri, **kwargs)(read)
+            return fn
+
+        return decorator
+
     def _locked(self, fn: Callable) -> Callable:
         @functools.wraps(fn)
         def call(*args: Any, **kwargs: Any) -> Any:
             with self.store_lock:
-                result = fn(*args, **kwargs)
+                try:
+                    result = fn(*args, **kwargs)
+                except QuotaExceededError as exc:
+                    return {"stored": False, **exc.to_dict()}
                 if self.after_call is not None:
                     self.after_call()
                 return result
@@ -128,3 +170,47 @@ class GatedMCP(FastMCP):
                 content=[TextContent(type="text", text=json.dumps(refused))],
                 structuredContent=refused, isError=True)
         return await super().call_tool(name, arguments)
+
+    @staticmethod
+    def _surface_refusal(name: str) -> dict[str, str] | None:
+        return surface_refusal(name, read_only=read_only_from_env(), profile=profile_from_env())
+
+    def _check_surface(self, name: str) -> None:
+        refused = self._surface_refusal(name)
+        if refused is not None:
+            raise McpError(ErrorData(code=INVALID_REQUEST, message=refused["error"], data=refused))
+
+    async def list_resources(self) -> list:
+        return [r for r in await super().list_resources()
+                if self._surface_refusal(str(r.uri)) is None]
+
+    async def list_resource_templates(self) -> list:
+        return [t for t in await super().list_resource_templates()
+                if self._surface_refusal(t.uriTemplate) is None]
+
+    async def read_resource(self, uri: Any) -> Any:
+        address = str(uri)
+        declared = address
+        if address not in {str(r.uri) for r in await super().list_resources()}:
+            declared = next((t.uri_template for t in self._resource_manager.list_templates()
+                             if t.matches(address)), "")
+            if not declared:
+                raise McpError(ErrorData(code=RESOURCE_NOT_FOUND,
+                                         message=f"no such resource: {address}"))
+        self._check_surface(declared)
+        try:
+            return await super().read_resource(uri)
+        except Exception as exc:
+            origin = _origin(exc)
+            if isinstance(origin, ResourceNotFound):
+                raise McpError(ErrorData(code=RESOURCE_NOT_FOUND, message=str(origin))) from exc
+            if isinstance(origin, ValueError):
+                raise McpError(ErrorData(code=INVALID_PARAMS, message=str(origin))) from exc
+            raise
+
+    async def list_prompts(self) -> list:
+        return [p for p in await super().list_prompts() if self._surface_refusal(p.name) is None]
+
+    async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+        self._check_surface(name)
+        return await super().get_prompt(name, arguments)

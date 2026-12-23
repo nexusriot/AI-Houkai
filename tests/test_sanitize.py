@@ -72,7 +72,7 @@ def test_a_long_prompt_recalls_what_its_question_recalls(fake_store):
 def test_a_short_query_is_unaffected(fake_store, monkeypatch, mode):
     for i in range(8):
         fake_store.remember(f"note number {i} about something")
-    monkeypatch.setattr("ai_houkai.memory_system.store.time.time",
+    monkeypatch.setattr("ai_houkai.memory_system.recall.time.time",
                         lambda now=4102444800.0: now)
     query = "q" * SAFE_QUERY_CHARS
     off = fake_store.recall(query, k=5, mode=mode, touch=False)

@@ -41,12 +41,14 @@ from __future__ import annotations
 
 import functools
 import http.client
+import importlib.util
 import json
 import logging
 import os
+import threading
 import urllib.error
 import urllib.request
-from typing import Sequence
+from typing import Any, Sequence
 
 from chromadb.api.types import EmbeddingFunction
 from chromadb.utils import embedding_functions
@@ -80,41 +82,67 @@ class EmbeddingRefused(EmbeddingError):
     class of its own because Chroma re-raises by type and drops attributes."""
 
 
+class _LocalEmbedder(embedding_functions.SentenceTransformerEmbeddingFunction):
+    """Chroma's sentence-transformers function, except that it loads the model
+    with the first text rather than at once.
+
+    Loading takes some ten seconds, nearly all of it importing torch, and most
+    commands (``houkai list``, ``stats``, ``link``) never embed anything.
+    """
+
+    def __init__(self, model_name: str) -> None:
+        self.model_name = model_name
+        self.device = "cpu"
+        self.normalize_embeddings = False
+        self.kwargs: dict[str, Any] = {}
+        self._loading = threading.Lock()
+        self._loaded: Any = None
+
+    def load(self) -> Any:
+        """The model, loaded now if it is not yet."""
+        with self._loading:
+            if self._loaded is None:
+                os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+                for name in ("huggingface_hub", "huggingface_hub.utils",
+                             "huggingface_hub.utils._http", "huggingface_hub.utils._headers"):
+                    logging.getLogger(name).setLevel(logging.ERROR)
+                self._loaded = embedding_functions.SentenceTransformerEmbeddingFunction(
+                    model_name=self.model_name)._model
+            return self._loaded
+
+    @property
+    def _model(self) -> Any:
+        return self.load()
+
+    def is_legacy(self) -> bool:
+        return False  # Chroma finds out by building another one, model and all
+
+    @staticmethod
+    def build_from_config(config: dict[str, Any]) -> "_LocalEmbedder":
+        return _LocalEmbedder(config["model_name"])
+
+
 @functools.lru_cache(maxsize=None)
 def local_embedder(model_name: str = "all-MiniLM-L6-v2"):
     """Return a cached local sentence-transformers embedding function.
 
-    Loaded once per process per model name — subsequent calls return the same
-    instance, avoiding redundant disk reads and RAM allocation.
-
-    Side-effects applied before the first load:
-      • HF_HUB_DISABLE_PROGRESS_BARS=1  — suppress "Loading weights" bars
-      • huggingface_hub loggers → ERROR  — suppress unauthenticated-request
-        warnings (the model lives in the local cache; no auth is needed)
+    One per process and model name, so the model is read and held once. It is
+    loaded when the first text is embedded, or by ``load()``. Progress bars and
+    the warnings of huggingface_hub about unauthenticated requests are turned
+    off then: the model lives in the local cache and no auth is needed.
 
     sentence-transformers is an optional dependency (it pulls torch, ~2 GB):
-    installs that skip it must supply a different embedder instead.
+    installs that skip it must supply a different embedder instead, and are
+    told so here.
     """
-    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-    for _logger_name in (
-        "huggingface_hub",
-        "huggingface_hub.utils",
-        "huggingface_hub.utils._http",
-        "huggingface_hub.utils._headers",
-    ):
-        logging.getLogger(_logger_name).setLevel(logging.ERROR)
-
-    try:
-        return embedding_functions.SentenceTransformerEmbeddingFunction(
-            model_name=model_name
-        )
-    except ImportError as exc:
+    if importlib.util.find_spec("sentence_transformers") is None:
         raise ImportError(
             "The default local embedder needs sentence-transformers, which is "
             "not installed. Either `pip install \"ai-houkai[local]\"`, or pass "
             "an embedding_function= (see ai_houkai.embed for stdlib OpenAI / "
             "Ollama backends) or set AI_HOUKAI_EMBEDDER=provider:model."
-        ) from exc
+        )
+    return _LocalEmbedder(model_name)
 
 
 def _post_json(url: str, payload: dict, headers: dict, timeout: float) -> dict:

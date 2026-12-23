@@ -97,6 +97,41 @@ def test_scores_do_not_depend_on_the_date(scores, tmp_path, monkeypatch):
         assert again[config] == pytest.approx(metrics, abs=1e-3)
 
 
+def _with_feedback(store):
+    return evaluate(store, _cases("test"), **{
+        **EVAL_CONFIGS["hybrid"], "weights": HybridWeights(utility=0.05)})
+
+
+def test_the_feedback_weight_does_nothing_without_feedback(scores, fixture_store):
+    assert _with_feedback(fixture_store).metrics() == pytest.approx(scores["hybrid"], abs=1e-6)
+
+
+def test_feedback_on_the_right_answers_helps(fixture_store):
+    """The quarter of the cases with the worst first hit, told what was right."""
+    before = _with_feedback(fixture_store)
+    relevant = {c.query: c.relevant for c in _cases("test")}
+    ranked = sorted((c for c in before.per_case if "rr" in c), key=lambda c: c["rr"])
+    for case in ranked[:len(ranked) // 4]:
+        fixture_store.feedback(relevant[case["query"]][:1], "helpful")
+    after = _with_feedback(fixture_store)
+    print(f"lift: nDCG {before.ndcg_at_k:.4f} -> {after.ndcg_at_k:.4f}, "
+          f"MRR {before.mrr:.4f} -> {after.mrr:.4f}")
+    assert after.ndcg_at_k >= before.ndcg_at_k and after.mrr >= before.mrr
+
+
+def test_mistaken_feedback_does_little_harm(fixture_store):
+    """One wrong answer per case is called helpful: the best-ranked one."""
+    before = _with_feedback(fixture_store)
+    relevant = {c.query: set(c.relevant) for c in _cases("test")}
+    for case in before.per_case:
+        if "rr" in case:
+            wrong = [i for i in case["retrieved"] if i not in relevant[case["query"]]]
+            fixture_store.feedback(wrong[:1], "helpful")
+    after = _with_feedback(fixture_store)
+    print(f"harm: nDCG {before.ndcg_at_k:.4f} -> {after.ndcg_at_k:.4f}")
+    assert before.ndcg_at_k - after.ndcg_at_k <= 0.01
+
+
 def test_the_fixture_has_the_documented_shape():
     cases = load_goldset(FIXTURE / "goldset.jsonl")
     assert len(cases) >= 60 and len(_cases("dev")) >= 20 and len(_cases("test")) >= 40

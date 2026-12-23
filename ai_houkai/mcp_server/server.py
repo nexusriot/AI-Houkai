@@ -4,14 +4,15 @@ Run with:
     ai-houkai-mcp
     # or: python -m ai_houkai.mcp_server.server [--read-only] [--profile core]
 
-Tools exposed (55):
+Tools exposed (58):
     remember(text, type?, tags?, importance?, source?, on_conflict?, polarity?, expires_at?, ttl_seconds?, pinned?, trust?, idempotent?)
     remember_many(items, batch_size?, on_conflict?, idempotent?)
     get(memory_id)
     edit(memory_id, text?, type?, tags?, importance?, polarity?, source?, clear_source?, expires_at?, pinned?, trust?)
-    recall(query, k?, type?, tag?, min_importance?, source?, since?, until?, mode?, overfetch?, include_superseded?, include_expired?, explain?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, expand_*?, sanitize_query?, entity?, entity_weight?, context?, exclude_tags?)
-    recall_pack(query, token_budget?, type?, tag?, min_importance?, source?, since?, until?, mode?, max_items?, compress?, compress_threshold?, compress_min_group?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, header?, expand_*?, sanitize_query?, fence?, entity?, entity_weight?, context?, exclude_tags?)
-    auto_context(task, token_budget?, max_phrases?, mode?, min_cosine?, touch?, header?, compress?, compress_threshold?, compress_min_group?, sanitize_query?, fence?)
+    recall(query, k?, type?, tag?, min_importance?, source?, since?, until?, mode?, overfetch?, include_superseded?, include_expired?, explain?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, expand_*?, sanitize_query?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?)
+    recall_pack(query, token_budget?, type?, tag?, min_importance?, source?, since?, until?, mode?, max_items?, compress?, compress_threshold?, compress_min_group?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, header?, expand_*?, sanitize_query?, fence?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?)
+    auto_context(task, token_budget?, max_phrases?, mode?, min_cosine?, touch?, header?, compress?, compress_threshold?, compress_min_group?, sanitize_query?, fence?, utility_weight?)
+    feedback(ids, signal, weight?, query?)
     forget(memory_id)
     purge_expired(dry_run?)
     list_recent(limit?, include_superseded?, include_expired?)
@@ -27,7 +28,7 @@ Tools exposed (55):
     find_conflicts(memory_id?, threshold?)
     supersede(old_id, new_id)
     restore(memory_id)
-    undo(ts?, memory_id?)
+    undo(ts?, memory_id?, seq?)
     nuke(confirm)
     eval_recall(cases, k?, mode?, fusion?, graph?, diversity?, dedup_threshold?, min_cosine?)
     merge(target_id, other_id, separator?)
@@ -44,8 +45,10 @@ Tools exposed (55):
     ready()
     maintenance_tick(reflect_apply?)
     journal_tail(n?, op?, since_seconds?)
+    changes(since?, limit?, include?)
     export(path, include_vectors?, include_superseded?, type?, tag?, since?)
-    import(path, on_conflict?, regenerate_vectors?, dry_run?)
+    import(path, on_conflict?, regenerate_vectors?, dry_run?, evict?)
+    backup(path?, tar?)
     ingest(text, source, type?, tags?, importance?, trust?, chunker?, max_chars?, min_chars?, classify?, on_stale?, restore_missing?, max_chunks?, dry_run?)
     list_sources(prefix?)
     forget_source(source, dry_run?, hard?)
@@ -61,9 +64,15 @@ Tools exposed (55):
     fact_query(subject?, predicate?, as_of?, include_history?, min_trust?)
     fact_timeline(subject, limit?)
 
+Resources (7), for a client to attach: houkai://wakeup, houkai://pinned,
+houkai://recent, houkai://stats, houkai://memory/{id}, houkai://diary/{agent},
+houkai://facts/{subject}. Prompts (6): recall-first, checkpoint-session,
+remember-decision, review-conflicts, curate-topic, what-do-you-know.
+
 ``--read-only`` offers only the tools that change nothing; ``--profile``
 (core | standard | full) offers a smaller set. Both are declared per tool in
-``ai_houkai/data/tool_capabilities.json``.
+``ai_houkai/data/tool_capabilities.json``, and per resource and prompt in
+``mcp_surface.json``.
 """
 
 from __future__ import annotations
@@ -86,15 +95,18 @@ from ai_houkai import spool
 from ai_houkai.hooks.config import load_hooks
 from ai_houkai.maintenance.scheduler import MaintenanceScheduler
 from ai_houkai.maintenance.state import state_path_for
-from ai_houkai.cli.config import load_maintenance
+from ai_houkai.cli.config import load_feedback, load_maintenance, load_quota
+from ai_houkai.mcp_server import prompts, resources
 from ai_houkai.mcp_server.gated import GatedMCP
 from ai_houkai.memory_system import MemoryStore
 from ai_houkai.memory_system.importance import score_importance
 from ai_houkai.memory_system.curation import MergeError
 from ai_houkai.memory_system.sanitize import remote_default
 from ai_houkai.memory_system.autolinks import MAX_LINKS, MAX_PER_MEMORY
+from ai_houkai.memory_system.backup import DEFAULT_DIR, BackupError
 from ai_houkai.memory_system.context import CONTEXT_KEYS
 from ai_houkai.memory_system.entities import auto_entities
+from ai_houkai.memory_system.feedback import feedback_report
 from ai_houkai.memory_system.facts import TIMELINE_LIMIT
 from ai_houkai.memory_system.sources import INGEST_REMOTE_MAX_CHUNKS
 from ai_houkai.memory_system.spool_drain import SpoolService
@@ -147,6 +159,7 @@ def get_store() -> MemoryStore:
             importance_fn=score_importance if auto_importance else None,
             entity_fn=auto_entities(),
             read_only=read_only_from_env(),
+            **load_quota(), **load_feedback(),
         )
         if _serving:
             _start_service(_store)
@@ -216,6 +229,7 @@ def remember(
     # agent re-asserting known facts was told each one was newly stored.
     deduped = (idempotent
                and get_store().find_by_content_hash(text) is not None)
+    evicted = get_store().quota_evicted
     try:
         mem = get_store().remember(
             text=text,
@@ -247,7 +261,7 @@ def remember(
         }
     return {"id": mem.id, "stored": not deduped, "importance": mem.importance,
             "expires_at": mem.expires_at or None, "pinned": mem.pinned,
-            "trust": mem.trust}
+            "trust": mem.trust, **_evicted_since(evicted)}
 
 
 @mcp.tool()
@@ -272,6 +286,7 @@ def remember_many(
     for a fully replayed batch.
     """
     started = time.time()
+    evicted = get_store().quota_evicted
     try:
         mems = get_store().remember_many(
             items,
@@ -286,7 +301,18 @@ def remember_many(
     # facts when it had written none. Distinct ids also collapse intra-batch
     # duplicates, which map to one row.
     created = {m.id for m in mems if m.created_at >= started}
-    return {"stored": len(created), "ids": [m.id for m in mems]}
+    return {"stored": len(created), "ids": [m.id for m in mems], **_evicted_since(evicted)}
+
+
+def _evicted_since(before: int) -> dict[str, int]:
+    """How many memories a write moved out, absent when it was none."""
+    n = get_store().quota_evicted - before
+    return {"evicted": n} if n else {}
+
+
+def _quota_info(store: MemoryStore) -> dict[str, Any]:
+    status = store.quota_status()
+    return {} if status is None else {"quota": status}
 
 
 def _sanitize_default(value: bool | None) -> bool:
@@ -302,16 +328,17 @@ def _fence_info(pack: Any) -> dict[str, Any]:
 
 
 def _weights(graph: float | None,
-             entity: float | None = None) -> "HybridWeights | None":
+             entity: float | None = None,
+             utility: float | None = None) -> "HybridWeights | None":
     """HybridWeights from the flat add-on params, or None for the store default.
 
     Only the add-on channels are tunable per call: the core weights are a
     server-configuration concern, and the dataclass keeps its defaults
     (matching the HTTP surface).
     """
-    if graph is None and entity is None:
+    if graph is None and entity is None and utility is None:
         return None
-    return HybridWeights(graph=graph or 0.0, entity=entity or 0.0)
+    return HybridWeights(graph=graph or 0.0, entity=entity or 0.0, utility=utility or 0.0)
 
 
 def _expand(
@@ -384,6 +411,7 @@ def recall(
     sanitize_query: bool | None = None,
     entity: str | None = None,
     entity_weight: float | None = None,
+    utility_weight: float | None = None,
     context: int = 0,
     exclude_tags: list[str] | None = None,
 ) -> list[dict[str, Any]]:
@@ -424,6 +452,8 @@ def recall(
 
     entity: keep only memories that mention this name, whatever its case.
     entity_weight: rank up memories sharing names with the query (hybrid mode).
+    utility_weight: rank memories by the feedback on them, too (hybrid mode;
+    try 0.05; see `feedback`).
     Both need entities recorded on the memories.
 
     context: attach up to this many neighbouring chunks on each side of a hit
@@ -453,7 +483,7 @@ def recall(
         diversity=diversity,
         dedup_threshold=dedup_threshold,
         min_cosine=min_cosine,
-        weights=_weights(graph, entity_weight),
+        weights=_weights(graph, entity_weight, utility_weight),
         touch=touch,
         expand=_expand(expand_rels, expand_depth, expand_cap,
                        expand_score, expand_decay, expand_rerank,
@@ -528,6 +558,7 @@ def recall_pack(
     fence: bool = False,
     entity: str | None = None,
     entity_weight: float | None = None,
+    utility_weight: float | None = None,
     context: int = 0,
     exclude_tags: list[str] | None = None,
 ) -> dict[str, Any]:
@@ -559,8 +590,8 @@ def recall_pack(
     fence=true encloses the block in a tag derived from its content, with a
     notice that it is recorded data rather than instructions; memories that are
     both pinned and trusted are rendered above it. Recommended whenever the
-    text goes straight into a prompt. sanitize_query, entity and entity_weight
-    behave as on `recall`. context renders each hit with its neighbouring chunks.
+    text goes straight into a prompt. sanitize_query, entity, entity_weight and
+    utility_weight behave as on `recall`. context renders each hit with its neighbouring chunks.
     """
     pack = get_store().recall_pack(
         query=query,
@@ -581,7 +612,7 @@ def recall_pack(
         diversity=diversity,
         dedup_threshold=dedup_threshold,
         min_cosine=min_cosine,
-        weights=_weights(graph, entity_weight),
+        weights=_weights(graph, entity_weight, utility_weight),
         touch=touch,
         header=header,
         expand=_expand(expand_rels, expand_depth, expand_cap,
@@ -643,6 +674,7 @@ def auto_context(
     min_trust: str | None = None,
     sanitize_query: bool | None = None,
     fence: bool = False,
+    utility_weight: float | None = None,
 ) -> dict[str, Any]:
     """Build a ready-to-inject context block by fanning out over multiple recall angles.
 
@@ -666,7 +698,7 @@ def auto_context(
     material into a context block unattended.
 
     sanitize_query (default on) reduces a pasted prompt to its question before
-    phrases are extracted; fence behaves as on recall_pack.
+    phrases are extracted; fence and utility_weight behave as on recall_pack.
     """
     pack = get_store().auto_context_pack(
         task=task,
@@ -683,6 +715,7 @@ def auto_context(
         min_trust=min_trust,           # type: ignore[arg-type]
         sanitize_query=_sanitize_default(sanitize_query),
         fence=fence,
+        weights=_weights(None, utility=utility_weight),
     )
     return {
         "text": pack.text,
@@ -715,6 +748,26 @@ def auto_context(
     }
 
 
+@mcp.tool()
+def feedback(ids: list[str], signal: str, weight: float = 1.0,
+             query: str | None = None) -> dict[str, Any]:
+    """Say whether recalled memories helped, once you have used them.
+
+    ids: the memories, at most 50. signal: helpful | unhelpful | wrong (what it
+    says is not so). The evidence fades over months. It changes ranking and
+    decay only where those are set to use it (recall's utility_weight).
+
+    query: what was asked when they were recalled; kept only by a server
+    configured to (feedback_log_queries). weight: 0 to 1, for a weaker signal.
+    """
+    try:
+        rated = get_store().feedback(ids, signal,  # type: ignore[arg-type]
+                                     weight=weight, query=query)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, **feedback_report(ids, rated, signal)}
+
+
 def _mem_dict(mem: Any) -> dict[str, Any]:
     """Full memory record shared by the get / restore / subgraph tools."""
     return {
@@ -728,6 +781,7 @@ def _mem_dict(mem: Any) -> dict[str, Any]:
         "created_at": mem.created_at,
         "last_accessed": mem.last_accessed,
         "access_count": mem.access_count,
+        "utility": round(mem.utility, 4),
         "superseded_by": mem.superseded_by or None,
         "superseded_at": mem.superseded_at or None,
         "expires_at": mem.expires_at or None,
@@ -950,7 +1004,8 @@ def stats() -> dict[str, Any]:
     """Return basic store statistics."""
     store = get_store()
     return {"count": store.count(), "path": store.path,
-            "collection": store.collection_name}
+            "collection": store.collection_name, "links": store.links_status(),
+            "feedback": store.feedback_status(), **_quota_info(store)}
 
 
 @mcp.tool()
@@ -1073,18 +1128,23 @@ def subgraph(memory_ids: list[str], depth: int = 1) -> dict[str, Any]:
 
 
 @mcp.tool()
-def undo(ts: float | None = None, memory_id: str | None = None) -> dict[str, Any]:
+def undo(ts: float | None = None, memory_id: str | None = None,
+         seq: int | None = None) -> dict[str, Any]:
     """Reverse a journaled mutation — the newest one by default.
 
-    Pass `ts` to undo the entry with that exact journal timestamp (as reported
-    by `journal_tail`), or `memory_id` to undo the newest entry touching that
-    memory. Undo refuses when the current state has diverged from the entry's
+    Pass `seq` to undo the entry with that journal number (as reported by
+    `journal_tail` and `changes`), `ts` to undo the one with that timestamp, or
+    `memory_id` to undo the newest entry touching that memory. Undo refuses when the current state has diverged from the entry's
     "after" snapshot, so it cannot silently clobber a later change. The undo
     itself is journaled.
     """
     store = get_store()
     entry = None
-    if ts is not None:
+    if seq is not None:
+        entry = store.journal.find_by_seq(seq)
+        if entry is None:
+            return {"ok": False, "error": f"no journal entry with seq={seq}"}
+    elif ts is not None:
         entry = store.journal.find_by_ts(ts)
         if entry is None:
             return {"ok": False, "error": f"no journal entry at ts={ts}"}
@@ -1098,6 +1158,7 @@ def undo(ts: float | None = None, memory_id: str | None = None) -> dict[str, Any
         entry = candidates[-1]
     ok = store.undo(entry)
     return {"ok": ok, "op": entry.op, "id": entry.id, "ts": entry.ts,
+            "seq": entry.seq,
             "actor": entry.actor,
             "error": None if ok else "state diverged or nothing to undo"}
 
@@ -1364,6 +1425,13 @@ def maintenance_tick(
             "spool_error": None,
             "autolinked": 0,
             "autolink_error": None,
+            "links_indexed": None,
+            "links_error": None,
+            "evicted": 0,
+            "quota_error": None,
+            "ran_backup": False,
+            "backup_path": None,
+            "backup_error": None,
         }
     if reflect_apply is None:
         reflect_apply = mcfg.reflect_apply
@@ -1380,12 +1448,17 @@ def maintenance_tick(
         min_score=mcfg.min_score,
         protect_types=mcfg.protect_types,
         frequency_weight=mcfg.frequency_weight,
+        utility_weight=mcfg.utility_weight,
         min_cluster_size=mcfg.min_cluster_size,
         reflect_apply=reflect_apply,
         reflect_consolidate=mcfg.reflect_consolidate,
         summarizer=build_summarizer(mcfg.summarizer),
         wakeup_token_budget=load_hooks().wakeup_token_budget,
         autolink_apply=mcfg.autolink_apply,
+        links_reindex=mcfg.links_reindex,
+        backup_every=mcfg.backup_every,
+        backup_keep=mcfg.backup_keep,
+        backup_dir=mcfg.backup_dir,
     )
     result = sched.tick()
     return {
@@ -1407,6 +1480,13 @@ def maintenance_tick(
         "spool_error": result.spool_error,
         "autolinked": result.autolinked,
         "autolink_error": result.autolink_error,
+        "links_indexed": result.links_indexed,
+        "links_error": result.links_error,
+        "evicted": result.evicted,
+        "quota_error": result.quota_error,
+        "ran_backup": result.ran_backup,
+        "backup_path": result.backup_path,
+        "backup_error": result.backup_error,
     }
 
 
@@ -1426,10 +1506,23 @@ def journal_tail(
     since = (time.time() - since_seconds) if since_seconds is not None else None
     entries = get_store().journal.tail(n, since=since, op=op)[::-1]
     return [
-        {"ts": e.ts, "op": e.op, "actor": e.actor,
+        {"seq": e.seq, "ts": e.ts, "op": e.op, "actor": e.actor,
          "id": e.id, "summary": e.summary(), "meta": e.meta}
         for e in entries
     ]
+
+
+@mcp.tool()
+def changes(since: int = 0, limit: int = 500, include: str = "ids") -> dict[str, Any]:
+    """What changed in the store after journal number `since`, oldest first.
+
+    For keeping a copy or a cache up to date: call again with the returned
+    `next`. Each change has a `kind`: upsert (fetch that id again), delete,
+    link (its edges changed), signal (informational) or reset. When the page's
+    `reset` is true, list everything again and carry on from `next`.
+    include: "ids" (default), "after" (adds the new state) or "full" (both).
+    """
+    return get_store().changes(since, limit=min(limit, 5000), include=include).to_dict()
 
 
 @mcp.tool(name="export")
@@ -1462,16 +1555,34 @@ def export(
     }
 
 
+@mcp.tool()
+def backup(path: str = "", tar: bool = False) -> dict[str, Any]:
+    """Back up the whole store: all collections, the journal, the trash and
+    everything else needed to bring it back with `houkai backup restore`.
+
+    path: a directory on the server to put it in, or a name ending in .ahkbak
+    (.ahkbak.tar with tar=true). Default: ~/.ai_houkai/backups.
+    """
+    try:
+        summary = get_store().backup(path or DEFAULT_DIR, tar=tar)
+    except (BackupError, OSError) as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, **summary.to_dict()}
+
+
 @mcp.tool(name="import")
 def import_(
     path: str,
     on_conflict: str = "skip",
     regenerate_vectors: bool = False,
     dry_run: bool = False,
+    evict: bool = False,
 ) -> dict[str, Any]:
     """Import memories from a portable .ahkai file.
 
     on_conflict: skip | overwrite | rename | error.
+    evict: when the store has a cap and they do not fit, let them replace the
+    least valuable memories instead of refusing the import.
     """
     try:
         summary = get_store().import_(
@@ -1479,6 +1590,7 @@ def import_(
             on_conflict=on_conflict,            # type: ignore[arg-type]
             regenerate_vectors=regenerate_vectors,
             dry_run=dry_run,
+            evict=evict,
         )
     except (ImportError, ImportConflictError, FileNotFoundError) as e:
         return {"ok": False, "error": str(e)}
@@ -1634,7 +1746,7 @@ def wakeup(
                                    min_trust=min_trust)  # type: ignore[arg-type]
     return {"text": pack.text, "used_tokens": pack.used_tokens,
             "overhead_tokens": pack.overhead_tokens, "truncated": pack.truncated,
-            "ids": pack.ids}
+            "ids": pack.ids()}
 
 
 @mcp.tool()
@@ -1743,6 +1855,10 @@ def fact_timeline(subject: str, limit: int = TIMELINE_LIMIT) -> list[dict[str, A
         return [_fact_dict(m) for m in get_store().fact_timeline(subject, limit=limit)]
     except ValueError as e:
         return [{"error": str(e)}]
+
+
+resources.register(mcp, lambda: get_store(), stats=stats, fact_dict=_fact_dict)
+prompts.register(mcp)
 
 
 def run(argv: list[str] | None = None) -> None:

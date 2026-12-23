@@ -12,10 +12,11 @@ from collections import Counter
 import pytest
 
 from ai_houkai import embed
+from ai_houkai.cli import output
 from ai_houkai.embed import EmbeddingError, EmbeddingRefused, OpenAICompatibleEmbedder
 from ai_houkai.eval import EvalCase, evaluate
 from ai_houkai.memory_system import (DecayEngine, ExpandSpec, Memory, MemoryStore,
-                                     ReflectionEngine, reflection)
+                                     ReflectionEngine, journal, reflection)
 from ai_houkai.testing import FakeEmbedder, make_store
 
 WRITES = ("add", "update", "upsert", "delete")
@@ -134,8 +135,8 @@ def test_a_graph_walk_reads_once_per_hop_not_per_node(budget, n):
     assert budget.spent(lambda: found.extend(
         store.neighbors(hub, direction="out")))["get"] == 2
     assert len(found) == n
-    # both: one pass for incoming edges, the start, and the one hop's nodes
-    assert budget.spent(lambda: store.neighbors(hub, depth=2))["get"] == 3
+    # both: a row lists its incoming links too, so nothing more is read
+    assert budget.spent(lambda: store.neighbors(hub, depth=2))["get"] == 2
     assert budget.spent(lambda: store.subgraph([hub], depth=2))["get"] == 2
     assert budget.spent(lambda: store.recall(
         "node fact", k=2, expand=ExpandSpec(depth=1, cap=n))).get("get", 0) <= 1
@@ -362,3 +363,127 @@ def test_clusters_are_the_same_without_numpy(tmp_path, monkeypatch, threshold):
     fast = engine._cluster(mems, vectors)
     monkeypatch.setattr(reflection, "_np", None)
     assert engine._cluster(mems, vectors) == fast
+
+
+def _locks(monkeypatch) -> list[str]:
+    taken: list[str] = []
+    real = journal.exclusive_lock
+    monkeypatch.setattr(journal, "exclusive_lock",
+                        lambda path, **kw: (taken.append(path.name), real(path, **kw))[1])
+    return taken
+
+
+@pytest.mark.parametrize("n", [3, 40])
+def test_a_bulk_write_takes_the_journal_lock_once(budget, monkeypatch, n):
+    store = budget.store
+    locks = _locks(monkeypatch)
+    ids = _fill(store, n, "row")
+    assert len(locks) == 1
+    store.feedback(ids, "helpful")
+    assert len(locks) == 2
+    store.rename_tag("none", "other")
+    store.forget_many(ids)
+    assert len(locks) == 3
+    assert [e.op for e in store.journal.tail(3 * n)].count("forget") == n
+
+
+@pytest.mark.parametrize("n", [1, 30])
+def test_links_are_written_with_the_ends_they_point_at(budget, n):
+    store = budget.store
+    new, *old = _fill(store, n + 1, "chain")
+    assert budget.spent(lambda: store._supersede_pairs([(i, new) for i in old])) == {
+        "get": 2, "update": 1, "embed": 0}
+    a, b = _fill(store, 2, "pair")
+    assert budget.spent(lambda: store.link(a, b)) == {"get": 2, "update": 1, "embed": 0}
+    assert budget.spent(lambda: store.unlink(a, b)) == {"get": 2, "update": 1, "embed": 0}
+
+
+@pytest.mark.parametrize("n", [3, 40])
+def test_bringing_a_row_back_reads_only_rows_with_links(budget, monkeypatch, n):
+    store = budget.store
+    a, b, *_ = _fill(store, n, "row")
+    store.link(a, b)
+    rows = []
+    cls = type(store.collection)
+    real = cls.get
+    monkeypatch.setattr(cls, "get", lambda self, *args, **kw: (
+        got := real(self, *args, **kw), rows.append(len(got["ids"])))[0])
+    store.trash(b)
+    rows.clear()
+    assert store.trash_restore(b)
+    assert sum(rows) <= 3
+    store.forget(b)
+    entry = next(e for e in store.journal.tail(5) if e.op == "forget")
+    rows.clear()
+    assert store.undo(entry)
+    assert sum(rows) <= 3
+    assert [m.id for m, _ in store.neighbors(b, direction="in")] == [a]
+
+
+@pytest.mark.parametrize("items", [0, 4])
+def test_a_checkpoint_embeds_its_diary_entry_with_the_items(budget, items):
+    store = budget.store
+    spent = budget.spent(lambda: store.checkpoint(
+        _items(items, "note"), diary={"agent": "x", "entry": "what happened"}))
+    assert spent["embed"] == spent["add"] == 1
+    assert store.count() == items + 1
+
+
+def test_undoing_an_edit_embeds_only_a_changed_text(budget):
+    store = budget.store
+    (mid,) = _fill(store, 1, "row")
+    store.edit(mid, importance=0.9)
+    assert budget.spent(lambda: store.undo(store.journal.tail(1)[0]))["embed"] == 0
+    store.edit(mid, text="another text")
+    assert budget.spent(lambda: store.undo(store.journal.tail(1)[0]))["embed"] == 1
+
+
+@pytest.mark.parametrize("n", [3, 40])
+def test_an_import_looks_for_collisions_in_one_read(budget, tmp_path, n):
+    store = budget.store
+    ids = _fill(store, n, "row")
+    store.export(tmp_path / "x.ahkai")
+    store.forget_many(ids)
+    assert budget.spent(lambda: store.import_(
+        tmp_path / "x.ahkai", on_conflict="error"))["get"] <= 6
+
+
+@pytest.mark.parametrize("consolidate", [False, True, "hard"])
+def test_reflection_embeds_its_summaries_together(budget, consolidate):
+    store = budget.store
+    groups = [store.remember_many([
+        {"text": f"group {g} note {i}", "type": "episodic"} for i in range(3)]) for g in range(10)]
+    engine = ReflectionEngine(store)
+    made: list = []
+    spent = budget.spent(lambda: made.extend(
+        engine.reflect(consolidate=consolidate, groups=groups)))
+    assert len(made) == 10 and spent["embed"] == spent["add"] == 1
+    if consolidate is True:
+        assert all(store.get(m.id).superseded_by == new.id
+                   for new, group in zip(made, groups) for m in group)
+
+
+def test_summaries_made_before_a_failure_are_kept_once(budget):
+    store = budget.store
+    groups = [store.remember_many([
+        {"text": f"group {g} note {i}", "type": "episodic"} for i in range(3)]) for g in range(4)]
+    made = iter(["first", "second"])
+    with pytest.raises(StopIteration):
+        ReflectionEngine(store, summarizer=lambda _: next(made)).reflect(groups=groups)
+    assert sorted(m.text for m in store.list_recent(20) if m.source == "reflection") == [
+        "first", "second"]
+
+
+def test_short_ids_are_found_in_one_read_of_the_ids(budget, monkeypatch):
+    store = budget.store
+    ids = _fill(store, 30, "row")
+    monkeypatch.setattr(MemoryStore, "_get_all_memories",
+                        lambda self: pytest.fail("loads every memory"))
+    full: list = []
+    assert budget.spent(lambda: full.extend(output.resolve_id_prefixes(
+        store, [i[:13] for i in ids]))) == {"get": 1, "embed": 0}
+    assert full == ids
+    with pytest.raises(ValueError, match="No memory"):
+        output.resolve_id_prefixes(store, ["zzzz"])
+    with pytest.raises(ValueError, match="Ambiguous"):
+        output.resolve_id_prefixes(store, [""])

@@ -53,6 +53,29 @@ def apply_cmd(
     typer.echo(f"Linked {res['applied']} pair(s), skipped {res['skipped']}.")
 
 
+@links_app.command("reindex")
+def reindex_cmd(
+    ctx: typer.Context,
+    check: bool = typer.Option(False, "--check",
+                               help="Only compare the index with the links; exit 1 if it differs"),
+) -> None:
+    """Index incoming links, so that asking what points at a memory is quick."""
+    store = ctx.obj["store"]
+    with out.friendly_errors():
+        report = store.links_reindex(check=check)
+    if not check:
+        typer.echo(f"Indexed {report.edges} link(s); {len(report.differing)} memories updated.")
+        return
+    if not report.built:
+        typer.echo("Not indexed yet: run `houkai links reindex`.")
+        raise typer.Exit(1)
+    if report.differing:
+        typer.echo(f"{len(report.differing)} memories list the wrong incoming links: "
+                   + ", ".join(map(out.short_id, report.differing[:10])))
+        raise typer.Exit(1)
+    typer.echo(f"{report.edges} link(s), index is right.")
+
+
 @links_app.command("prune-auto")
 def prune_cmd(
     ctx: typer.Context,

@@ -1,0 +1,16 @@
+{
+  "conversation_id": "5f0c7f1e-8c3e-4a55-9a53-2f1f6f4b7f10",
+  "generation_id": "0b9c1c2a-4b1e-4a39-8b52-0a4f0a1f9d11",
+  "model": "default",
+  "prompt": "fix the login page",
+  "attachments": [],
+  "composer_mode": "agent",
+  "session_id": "5f0c7f1e-8c3e-4a55-9a53-2f1f6f4b7f10",
+  "hook_event_name": "beforeSubmitPrompt",
+  "cursor_version": "3.32.25",
+  "workspace_roots": [
+    "/work/app"
+  ],
+  "user_email": null,
+  "transcript_path": null
+}

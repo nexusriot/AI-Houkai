@@ -51,6 +51,29 @@ def registry() -> dict[str, Capability]:
             for name, raw in load("tool_capabilities").items()}
 
 
+@functools.lru_cache(maxsize=1)
+def surface() -> dict[str, Mapping[str, Any]]:
+    """The declarations of the MCP resources (by URI) and prompts (by name)."""
+    declared = load("mcp_surface")
+    return {**declared["resources"], **declared["prompts"]}
+
+
+def surface_refusal(name: str, *, read_only: bool = False,
+                    profile: str = "full") -> dict[str, str] | None:
+    """Like :func:`refusal`, for a resource or a prompt. A prompt goes with the
+    tools it asks for: without one of them it is not offered either."""
+    declared = surface().get(name)
+    if declared is None:
+        return None
+    for tool in declared.get("requires", ()):
+        refused = refusal(registry()[tool], read_only=read_only, profile=profile)
+        if refused is not None:
+            return {**refused, "error": f"{name} needs a tool this server does not offer: "
+                                        f"{refused['error']}"}
+    return refusal(Capability(name=name, klass="read", profiles=tuple(declared["profile"])),
+                   read_only=read_only, profile=profile)
+
+
 def capability_for_route(route: str) -> Capability | None:
     """The tool behind ``METHOD /path/{param}``; ``None`` for plain liveness."""
     return _by_route().get(route)

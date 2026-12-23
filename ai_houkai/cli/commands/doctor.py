@@ -82,22 +82,28 @@ def doctor(
     # 4. Vector index readable, and its dimension matching the probe's — a
     #    mismatch makes cosine similarity silently meaningless, and an index
     #    that cannot be read at all makes every query answer with nothing
-    #    while the collection still counts and lists its memories. Reading one
-    #    row's embedding settles both. This used to swallow the read error and
+    #    while the collection still counts and lists its memories. This used to swallow the read error and
     #    skip the check, so a collection that could not answer a single query
     #    was diagnosed "OK — ready".
     stored_dim: int | None = None
     if count:
         hint = "run `houkai rebuild-vectors` to rebuild it from the stored text"
         try:
-            res = store.collection.get(limit=1, include=["embeddings"])
-            embs = res.get("embeddings")
-            if embs is None or len(embs) == 0:
+            missing = set(store.unindexed())
+            if len(missing) >= count:
                 add("vector_index", False, memories=count,
                     error=f"the collection holds text but no vectors — {hint}")
             else:
-                stored_dim = len(embs[0])
-                add("vector_index", True, memories=count)
+                whole = next(i for i in store.collection.get(include=[])["ids"]
+                             if i not in missing)
+                stored_dim = len(store.collection.get(
+                    ids=[whole], include=["embeddings"])["embeddings"][0])
+                if missing:
+                    add("vector_index", False, memories=count, missing=len(missing),
+                        error=f"{len(missing)} memories have no vector, so no recall finds "
+                              f"them — run `houkai rebuild-vectors --missing`")
+                else:
+                    add("vector_index", True, memories=count)
         except Exception as exc:  # noqa: BLE001 — report, don't crash the diagnosis
             add("vector_index", False, memories=count,
                 error=f"{type(exc).__name__}: {exc} — {hint}")
@@ -127,6 +133,23 @@ def doctor(
         detail["size_bytes"] = st.st_size
         detail["last_write_age"] = out.fmt_age(st.st_mtime)
     add("journal", True, **detail)
+
+    # 8. Whether incoming links are indexed. Without it reads are slower, not
+    #    wrong, so it never fails the check.
+    links = store.links_status()
+    if links["indexed"] and not store._journal_enabled:
+        links["note"] = "journaling is off: writes by an older version would go unnoticed"
+    elif not links["indexed"]:
+        links["note"] = "run `houkai links reindex`"
+    add("link_index", True, **links)
+
+    # 9. A cap that writes are about to hit.
+    quota = store.quota_status()
+    if quota is not None:
+        if quota["policy"] == "reject" and quota["pct"] >= 90:
+            quota["note"] = ("new memories will soon be refused: raise the cap, or see "
+                             "`houkai quota plan`")
+        add("quota", True, **quota)
 
     ok = all(c["ok"] for c in checks)
     report = {"ok": ok, "checks": checks}

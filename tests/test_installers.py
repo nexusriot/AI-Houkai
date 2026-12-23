@@ -6,6 +6,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from ai_houkai.cli import config as cfg_mod
+from ai_houkai.hooks.harness import HARNESSES
 from ai_houkai.installers import claude_code as cc_mod
 from ai_houkai.installers import common
 from ai_houkai.installers import cursor as cur_mod
@@ -427,3 +430,118 @@ class TestClaudeCodeHooks:
         assert "saved for you" in capsys.readouterr().out
         assert cc_mod._main(["--claudemd"]) == 0
         assert "saved for you" not in capsys.readouterr().out
+
+
+class TestCursorHooks:
+    ORIGINAL = {"version": 1, "hooks": {
+        "stop": [{"command": "notify-send done"}], "afterFileEdit": [{"command": "fmt"}]}}
+
+    def installer(self, path, **kw):
+        return cur_mod.CursorInstaller(hooks_path=str(path), **kw)
+
+    @pytest.mark.parametrize("original", [{"version": 1}, ORIGINAL])
+    def test_install_is_repeatable_and_removable(self, tmp_path, original):
+        path = tmp_path / "hooks.json"
+        path.write_text(json.dumps(original))
+        inst = self.installer(path)
+        inst.install_hooks()
+        once = path.read_text()
+        inst.install_hooks()
+        assert path.read_text() == once
+        hooks = json.loads(once)["hooks"]
+        assert set(cur_mod.HOOK_EVENTS) <= set(hooks)
+        for event, entries in original.get("hooks", {}).items():
+            assert hooks[event][:len(entries)] == entries
+        assert inst.remove_hooks()
+        assert json.loads(path.read_text()) == original
+        assert not inst.remove_hooks()
+
+    def test_a_new_file_has_a_version_and_quoted_commands(self, tmp_path):
+        path = tmp_path / ".cursor" / "hooks.json"
+        self.installer(path, memory_path="/my data/it's", collection="docs").install_hooks()
+        config = json.loads(path.read_text())
+        assert config["version"] == 1
+        args = shlex.split(config["hooks"]["beforeSubmitPrompt"][0]["command"])
+        assert args[1:] == ["--event", "prompt", "--harness", "cursor",
+                            "--store", "/my data/it's", "--collection", "docs"]
+
+    @pytest.mark.parametrize("text", ["{bad", '{"hooks": []}', '{"hooks": {"stop": {}}}'])
+    def test_a_file_we_do_not_understand_is_left_alone(self, tmp_path, text):
+        path = tmp_path / "hooks.json"
+        path.write_text(text)
+        assert cur_mod._main(["--hooks", "--hooks-path", str(path)]) == 1
+        assert path.read_text() == text
+
+    def test_events_agree_with_the_runner(self):
+        assert {e: name for e, (name, _) in cur_mod.HOOK_EVENTS.items()} \
+            == HARNESSES["cursor"].events
+        assert {e: name for e, (name, _) in cc_mod.HOOK_EVENTS.items()} \
+            == HARNESSES["claude-code"].events
+
+    def test_verify_says_where_hooks_do_not_run(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        config = tmp_path / ".config" / "ai_houkai" / "config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("[hooks]\ningest_transcript = true\n")
+        inst = self.installer(tmp_path / "hooks.json")
+        out = io.StringIO()
+        inst._verify_hooks(out)
+        assert "not installed" in out.getvalue()
+        inst.install_hooks()
+        out = io.StringIO()
+        inst._verify_hooks(out)
+        assert "cloud agents" in out.getvalue() and "ingest_transcript" in out.getvalue()
+
+
+class TestOpenCodeHooks:
+    def installer(self, path, **kw):
+        return oc_mod.OpenCodeInstaller(hooks_path=str(path), **kw)
+
+    def test_install_replace_and_remove(self, tmp_path):
+        path = tmp_path / "plugins" / "ai-houkai.js"
+        inst = self.installer(path, collection="one")
+        assert not inst.remove_hooks()
+        inst.install_hooks()
+        assert '"collection": "one"' in path.read_text()
+        out = io.StringIO()
+        inst._verify_hooks(out)
+        assert "ok   plugin installed" in out.getvalue()
+        other = self.installer(path, collection="two")
+        out = io.StringIO()
+        other._verify_hooks(out)
+        assert "rerun --hooks" in out.getvalue()
+        other.install_hooks()
+        assert '"collection": "two"' in path.read_text()
+        assert [p.name for p in path.parent.iterdir()] == ["ai-houkai.js"]
+        assert other.remove_hooks()
+        assert not path.exists()
+
+    def test_someone_elses_plugin_is_kept(self, tmp_path):
+        path = tmp_path / "ai-houkai.js"
+        path.write_text("export default {}")
+        for flag in ("--hooks", "--remove-hooks"):
+            assert oc_mod._main([flag, "--hooks-path", str(path)]) == 1
+        assert path.read_text() == "export default {}"
+
+    @pytest.mark.parametrize("store", ['/a"b', "/back\\slash", "/new\nline", "/it's/*end*/"])
+    def test_any_path_is_quoted(self, tmp_path, store):
+        text = self.installer(tmp_path / "x.js", memory_path=store).build_plugin()
+        line = next(x for x in text.splitlines() if x.startswith("const CONFIG = "))
+        assert json.loads(line[len("const CONFIG = "):-1])["store"] == store
+
+    @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+    def test_the_plugin_is_valid_javascript(self, tmp_path):
+        path = tmp_path / "ai-houkai.mjs"
+        self.installer(path, memory_path='/a"b\\').install_hooks()
+        proc = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("mod, flag", [(cur_mod, "--rule"), (oc_mod, "--agents")])
+def test_the_snippet_changes_with_hooks(mod, flag, tmp_path, capsys):
+    path = str(tmp_path / "hooks")
+    assert mod._main([flag]) == 0
+    assert "no `checkpoint` call" not in capsys.readouterr().out
+    assert mod._main([flag, "--hooks", "--hooks-path", path]) == 0
+    assert "no `checkpoint` call" in capsys.readouterr().out
+    assert mod._main(["--hooks", "--remove-hooks", "--hooks-path", path]) == 1

@@ -476,3 +476,17 @@ def test_blank_text_is_rejected(store, text):
     with pytest.raises(ValueError):
         store.remember_many([text])
     assert store.count() == 0
+
+
+@pytest.mark.parametrize("field", ["importance", "expires_at", "ttl_seconds", "valid_from",
+                                   "valid_until"])
+def test_nan_is_not_a_number_to_store(store, field):
+    """It passes every range check, and JSON as Python reads it can carry it."""
+    kept = store.remember("kept", importance=0.4)
+    with pytest.raises(ValueError, match="number"):
+        store.remember("refused", **{field: float("nan")})
+    if field != "ttl_seconds":
+        with pytest.raises(ValueError, match="number"):
+            store.edit(kept.id, **{field: float("nan")})
+    assert store.count() == 1 and store.get(kept.id).importance == 0.4
+    assert store.edit(kept.id, importance=float("inf")).importance == 1.0

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -15,6 +16,8 @@ import pytest
 from ai_houkai import spool
 from ai_houkai.hooks import runner
 from ai_houkai.hooks.config import HooksConfig, load_hooks
+from ai_houkai.hooks.harness import CURSOR_CONTEXT_CHARS, HARNESSES
+from ai_houkai.installers import OpenCodeInstaller, opencode
 from ai_houkai.memory_system.spool_drain import drain
 from ai_houkai.testing import make_store
 
@@ -265,3 +268,259 @@ def test_recorded_payloads_end_to_end(env, capsys):
     out = env.fire("session-start", capsys)
     if out:
         assert "fix the login page 2" in out["hookSpecificOutput"]["additionalContext"]
+
+
+FIXTURES = ROOT / "tests" / "fixtures" / "hooks"
+
+
+def host_payload(host, event):
+    return json.loads((FIXTURES / host / f"{event}.json").read_text())
+
+
+class TestCursor:
+    """Hosts that announce the prompt instead of naming a transcript."""
+
+    CHAT = host_payload("cursor", "stop")["conversation_id"]
+
+    def fire(self, env, capsys, host_event, data=None, **extra):
+        event = HARNESSES["cursor"].events[host_event]
+        raw = data if data is not None else json.dumps(
+            {**host_payload("cursor", host_event), **extra}).encode()
+        env._mp.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw)))
+        assert runner.main(["--event", event, "--harness", "cursor"]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    def ask(self, env, capsys, n, text="request"):
+        for i in range(n):
+            assert self.fire(env, capsys, "beforeSubmitPrompt",
+                             prompt=f"{text} {i}") == {"continue": True}
+
+    def keys(self, env):
+        return [j.payload["idempotency_key"] for j in env.jobs()]
+
+    def test_every_fixture_has_a_handler(self):
+        for host in ("cursor", "opencode"):
+            names = {p.stem for p in (FIXTURES / host).glob("*.json")}
+            assert names and names <= set(HARNESSES[host].events)
+            assert set(HARNESSES[host].events.values()) <= set(runner.EVENTS)
+
+    def test_fifteen_prompts_make_one_checkpoint(self, env, capsys):
+        self.ask(env, capsys, 14)
+        assert self.fire(env, capsys, "stop") == {}
+        assert env.jobs() == []
+        self.ask(env, capsys, 1, text="the last")
+        for _ in range(3):
+            assert self.fire(env, capsys, "stop") == {}
+        assert self.keys(env) == [f"{self.CHAT}:15"]
+        job = env.jobs()[0].payload
+        assert (job["agent"], job["project"]) == ("cursor", "app")
+        assert job["entry"].endswith("- the last 0")
+
+    def test_a_short_session_is_saved_when_it_ends(self, env, capsys):
+        self.ask(env, capsys, 3)
+        self.fire(env, capsys, "sessionEnd")
+        self.fire(env, capsys, "sessionEnd")
+        assert self.keys(env) == [f"{self.CHAT}:3"]
+        assert env.spawned
+
+    def test_a_reopened_chat_goes_on_counting(self, env, capsys):
+        """Counting from zero would repeat an idempotency key, and the second
+        checkpoint would be dropped as a copy of the first."""
+        self.ask(env, capsys, 3)
+        self.fire(env, capsys, "sessionEnd")
+        self.ask(env, capsys, 3, text="later")
+        self.fire(env, capsys, "sessionEnd")
+        assert self.keys(env) == [f"{self.CHAT}:3", f"{self.CHAT}:6"]
+        assert "request" not in env.jobs()[1].payload["entry"].split("\n", 2)[2]
+
+    def test_ending_forgets_the_prompts_and_old_sessions(self, env, capsys):
+        self.ask(env, capsys, 1, text="private words")
+        states = env.home / ".ai_houkai" / "hook_state"
+        old = states / "old.cursor.json"
+        old.write_text("{}")
+        os.utime(old, (1, 1))
+        self.fire(env, capsys, "sessionEnd")
+        left = list(states.iterdir())
+        assert len(left) == 1 and "private" not in left[0].read_text()
+
+    def test_compaction_saves(self, env, capsys):
+        self.ask(env, capsys, 2)
+        assert self.fire(env, capsys, "preCompact") == {}
+        assert self.keys(env) == [f"{self.CHAT}:2"]
+
+    def test_secrets_are_redacted_before_they_are_written(self, env, capsys):
+        key = "sk-" + "abcdefghij1234567890"
+        self.fire(env, capsys, "beforeSubmitPrompt", prompt=f"use {key} for this")
+        written = "".join(p.read_text() for p in (env.home / ".ai_houkai").rglob("*.json"))
+        assert "REDACTED" in written and key not in written
+
+    def test_session_start_offers_the_snapshot(self, env, capsys):
+        assert self.fire(env, capsys, "sessionStart") == {}
+        spool.write_snapshot(env.db, "docs", "likes tabs")
+        assert self.fire(env, capsys, "sessionStart") == {"additional_context": "likes tabs"}
+        spool.write_snapshot(env.db, "docs", "x" * 20_000)
+        out = self.fire(env, capsys, "sessionStart")["additional_context"]
+        assert len(out) == CURSOR_CONTEXT_CHARS
+        env._mp.setattr(time, "time", lambda now=time.time(): now + 30 * 86400)
+        assert self.fire(env, capsys, "sessionStart") == {}
+
+    @pytest.mark.parametrize("data", [
+        b"", b"{bad", b"[]", b'{"prompt": 7}', b'"' + b"x" * (runner.STDIN_BYTES + 9) + b'"',
+    ], ids=["empty", "malformed", "list", "no session", "oversized"])
+    def test_a_prompt_is_never_held_up(self, env, capsys, data):
+        assert self.fire(env, capsys, "beforeSubmitPrompt", data=data) == {"continue": True}
+        assert env.jobs() == []
+
+    def test_nor_by_a_failure_inside(self, env, capsys, monkeypatch):
+        def boom(*a, **k):
+            raise RuntimeError("disk full")
+        monkeypatch.setattr(runner, "save_cursor", boom)
+        assert self.fire(env, capsys, "beforeSubmitPrompt") == {"continue": True}
+        log = (env.home / ".ai_houkai" / "hooks.log").read_text()
+        assert log.count("Traceback") == 1 and "disk full" in log
+
+    def test_nor_when_hooks_are_off(self, env, capsys):
+        env.config("enabled = false\n")
+        assert self.fire(env, capsys, "beforeSubmitPrompt") == {"continue": True}
+        assert not (env.home / ".ai_houkai").exists()
+
+    def test_ingest_transcript_is_refused_once(self, env, capsys):
+        env.config("ingest_transcript = true\nsave_interval = 1\n")
+        for _ in range(2):
+            self.ask(env, capsys, 1)
+            self.fire(env, capsys, "stop")
+        assert {j.kind for j in env.jobs()} == {"checkpoint"}
+        log = (env.home / ".ai_houkai" / "hooks.log").read_text()
+        assert log.count("ingest_transcript is not supported for cursor") == 1
+
+
+def test_the_command_line_names_the_store(env, capsys, tmp_path):
+    env.say(3)
+    env._mp.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(
+        {"session_id": "s", "transcript_path": str(env.transcript)}).encode())))
+    other = tmp_path / "other"
+    assert runner.main(["--event", "session-end", "--store", str(other),
+                        "--collection", "elsewhere"]) == 0
+    assert env.jobs() == []
+    assert len(spool.pending(other, "elsewhere")) == 1
+    assert env.spawned == [(str(other), "elsewhere")]
+
+
+NODE = shutil.which("node")
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+class TestOpenCodePlugin:
+    """The module the installer writes, driven by a stand-in for OpenCode."""
+
+    HOST = """
+import plugin from "./ai-houkai.js";
+const listeners = {}, events = [], wait = (ms) => new Promise((r) => setTimeout(r, ms));
+let wake;
+const push = (e) => { events.push(e); wake?.(); };
+const ctx = {
+  location: { directory: "/work/app" },
+  session: {
+    hook: async (name, fn) => { listeners[name] = fn; },
+    get: async ({ sessionID }) => (sessionID === "child" ? { parentID: "s1" } : {}),
+  },
+  event: { subscribe: async function* () {
+    for (;;) { while (events.length) yield events.shift(); await new Promise((r) => { wake = r; }); }
+  } },
+};
+const close = await plugin.setup(ctx);
+const done = (type, id) => push({ type, data: { sessionID: id } });
+"""
+
+    @pytest.fixture
+    def host(self, tmp_path):
+        calls = tmp_path / "calls.jsonl"
+        command = tmp_path / 'my "hook" \\ dir'
+        command.mkdir()
+        command /= "ai-houkai-hook"
+        command.write_text(
+            f"#!{sys.executable}\nimport json, sys\n"
+            "event = sys.argv[sys.argv.index('--event') + 1]\n"
+            f"with open({str(calls)!r}, 'a') as f:\n"
+            "    f.write(json.dumps([event, json.load(sys.stdin), sys.argv[1:]]) + '\\n')\n"
+            "print(json.dumps({'context': 'REMEMBERED'} if event == 'session-start' else {}))\n")
+        command.chmod(0o755)
+
+        def run(script, command=command):
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(opencode, "resolve_hook_command", lambda: str(command))
+                OpenCodeInstaller(memory_path='/data/a"b\\c', collection="docs",
+                                  hooks_path=str(tmp_path / "ai-houkai.js")).install_hooks()
+            (tmp_path / "package.json").write_text('{"type": "module"}')
+            (tmp_path / "host.js").write_text(self.HOST + script + "\nprocess.exit(0);\n")
+            proc = subprocess.run([NODE, "host.js"], cwd=tmp_path, capture_output=True,
+                                  text=True, timeout=60)
+            assert proc.returncode == 0, proc.stderr
+            made = [json.loads(line) for line in calls.read_text().splitlines()] \
+                if calls.exists() else []
+            return made, proc.stdout
+        return run
+
+    def test_prompts_turns_and_the_end(self, host):
+        prompt = json.dumps(host_payload("opencode", "prompt"))
+        sid = host_payload("opencode", "prompt")["sessionID"]
+        calls, _ = host(f"""
+await listeners.prompt({prompt});
+done("session.execution.succeeded", "{sid}");
+done("session.execution.succeeded", "someone-elses");
+await wait(50);
+await close();
+""")
+        assert [c[0] for c in calls] == ["prompt", "stop", "session-end"]
+        assert {c[1]["session_id"] for c in calls} == {sid}
+        assert calls[0][1] == {"session_id": sid, "cwd": "/work/app",
+                               "prompt": '"remember that we use tabs"'}
+        assert calls[0][2][-4:] == ["--collection", "docs", "--store", '/data/a"b\\c']
+
+    def test_context_is_fetched_once_and_added_every_turn(self, host):
+        calls, out = host("""
+for (let i = 0; i < 2; i++) {
+  const e = { sessionID: "s1", system: [] };
+  await listeners.context(e);
+  console.log(JSON.stringify(e.system));
+}
+""")
+        assert [c[0] for c in calls] == ["session-start"]
+        assert out.splitlines() == ['[{"type":"text","text":"REMEMBERED"}]'] * 2
+
+    def test_a_subagent_is_left_alone(self, host):
+        calls, out = host("""
+await listeners.prompt({ sessionID: "child", prompt: { text: "do it" } });
+const e = { sessionID: "child", system: [] };
+await listeners.context(e);
+console.log(e.system.length);
+await close();
+""")
+        assert (calls, out.strip()) == ([], "0")
+
+    def test_nothing_is_thrown_without_the_command(self, host):
+        calls, out = host("""
+await listeners.prompt({});
+await listeners.prompt({ sessionID: "s1", prompt: { text: "hello" } });
+await listeners.context({ sessionID: "s1" });
+await listeners.compaction({ sessionID: "s1", system: [] });
+await close();
+console.log(await plugin.setup({}) === undefined, "fine");
+""", command="/nowhere/ai-houkai-hook")
+        assert calls == [] and out.strip().endswith("fine")
+
+    def test_version_one_hooks(self, host):
+        calls, out = host("""
+const h = await plugin.server({ directory: "/work/app", client: { session: { get: async () => ({ data: {} }) } } });
+await h["chat.message"]({ sessionID: "s1" }, { parts: [
+  { type: "text", text: "hello" }, { type: "text", text: "noise", synthetic: true }] });
+await h.event({ event: { type: "session.idle", properties: { sessionID: "s1" } } });
+const output = { system: [] };
+await h["experimental.chat.system.transform"]({ sessionID: "s1" }, output);
+await h["experimental.session.compacting"]({ sessionID: "s1" }, { context: [] });
+await h.event({ event: { type: "session.deleted", properties: { info: { id: "s1" } } } });
+console.log(output.system);
+""")
+        assert [c[0] for c in calls] == ["prompt", "stop", "session-start", "pre-compact",
+                                         "session-end"]
+        assert calls[0][1]["prompt"] == "hello" and "REMEMBERED" in out

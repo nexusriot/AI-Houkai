@@ -1,0 +1,19 @@
+{
+  "sessionID": "ses_d5bd1dcdcffeHhVbRD4B8YSi7s",
+  "model": {
+    "id": "m",
+    "providerID": "fake"
+  },
+  "system": [
+    {
+      "type": "text",
+      "text": "…"
+    }
+  ],
+  "messages": [],
+  "options": {
+    "maxTokens": 30000
+  },
+  "agent": "build",
+  "tools": {}
+}

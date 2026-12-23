@@ -22,7 +22,7 @@ import gzip
 import json
 import threading
 import time
-from collections import deque
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +33,10 @@ try:
 except ImportError:  # pragma: no cover — non-POSIX platforms degrade to no lock
     fcntl = None  # type: ignore[assignment]
 
+from ai_houkai.sidecar import DAMAGED, quarantine
+
 from .entities import normalise
+from .gateway import whole
 from .trust import worst_trust
 
 __all__ = [
@@ -102,9 +105,56 @@ class TrashEntry:
         }
 
 
+class _Side:
+    """One end of a search for a path between two memories."""
+
+    def __init__(self, start: str, rows: Mapping[str, Any]) -> None:
+        self.depth = 0
+        self.frontier = [start]
+        self.rows = dict(rows)
+        self.steps: dict[str, tuple[str, str, int]] = {start: ("", "", 0)}
+
+    def load(self, get_many: "Callable[[Iterable[str]], Mapping[str, Any]]") -> None:
+        missing = [mid for mid in self.frontier if mid not in self.rows]
+        self.rows = {mid: self.rows[mid] for mid in self.frontier if mid in self.rows}
+        if missing:
+            self.rows.update(get_many(missing))
+
+    def step(self, incoming: "Any") -> list[str]:
+        """Move one hop outwards; returns what was newly reached."""
+        self.depth += 1
+        reached = []
+        for mid in self.frontier:
+            mem = self.rows.get(mid)
+            links = [(lnk.to, lnk.rel) for lnk in mem.links] if mem is not None else []
+            for nxt, rel in sorted([*links, *incoming.of(mid, mem)]):
+                if nxt not in self.steps:
+                    self.steps[nxt] = (mid, rel, self.depth)
+                    reached.append(nxt)
+        self.frontier = reached
+        return reached
+
+    def path_from_start(self, mid: str) -> list[tuple[str, str]]:
+        path = []
+        while mid:
+            prev, rel, _ = self.steps[mid]
+            path.append((mid, rel))
+            mid = prev
+        return path[::-1]
+
+    def path_to_start(self, mid: str) -> list[tuple[str, str]]:
+        """The rest of the way from *mid*, which itself is left out."""
+        path = []
+        while (step := self.steps[mid])[0]:
+            path.append((step[0], step[1]))
+            mid = step[0]
+        return path
+
+
 class CurationMixin:
     """Curation methods mixed into :class:`MemoryStore`."""
 
+    @whole
     def merge(self, target_id: str, other_id: str, *,
               separator: str = "\n\n") -> "Any":
         """Fold ``other`` into ``target`` and return the updated target.
@@ -170,10 +220,7 @@ class CurationMixin:
 
         # Text changed, so the vector must be recomputed — a merged memory that
         # kept the pre-merge embedding would not be findable by its new half.
-        with self._embeds():
-            self.collection.update(
-                ids=[target.id], documents=[target.text],
-                metadatas=[target.to_metadata()])
+        self._rows_update([target], reembed=True)
         after = self.get(target.id)
         self._journal("edit", target.id, before=before,
                       after=(after or target).to_dict(),
@@ -187,10 +234,7 @@ class CurationMixin:
         befores = [m.to_dict() for m in moved]
         for sup in moved:
             sup.superseded_by = target.id
-        self._write_metadata(moved)
-        for sup, sup_before in zip(moved, befores):
-            self._journal("edit", sup.id, before=sup_before, after=sup.to_dict(),
-                          meta={"superseded_by_merged_into": target.id})
+        self._save_edits(list(zip(befores, moved)), {"superseded_by_merged_into": target.id})
         self.forget(other.id)
         return self.get(target.id)
 
@@ -204,8 +248,8 @@ class CurationMixin:
         turned into a self-loop.
         """
         changes = []
-        for src in self.get_many(mid for mid, _ in self._incoming_index().get(old_dst, ())
-                                 if mid != old_dst).values():
+        pointing = self._incoming().of(old_dst, self.get(old_dst))
+        for src in self.get_many(mid for mid, _ in pointing if mid != old_dst).values():
             src_before = src.to_dict()
             seen = {(l.to, l.rel) for l in src.links if l.to != old_dst}
             new_links = [l for l in src.links if l.to != old_dst]
@@ -329,43 +373,27 @@ class CurationMixin:
         ``max_depth``. Undirected because "how are these two related?" does not
         care which way the author happened to draw the arrow.
 
-        Adjacency requires reading every memory, because Chroma cannot query
-        the link metadata; it is
-        built from a single full scan — one scan, not one per hop.
+        Searches from both ends, one read per step. A collection that has no
+        index of incoming links yet is scanned once (see :meth:`links_reindex`).
         """
-        if self.get(from_id) is None or self.get(to_id) is None:
+        ends = self.get_many([from_id, to_id])
+        if from_id not in ends or to_id not in ends:
             return []
         if from_id == to_id:
             return [(from_id, "")]
-
-        adjacency = self._undirected_adjacency()
-        queue: deque[list[tuple[str, str]]] = deque([[(from_id, "")]])
-        visited = {from_id}
-        while queue:
-            path = queue.popleft()
-            if len(path) > max_depth:
-                break
-            for nxt, rel in adjacency.get(path[-1][0], []):
-                if nxt in visited:
-                    continue
-                extended = path + [(nxt, rel)]
-                if nxt == to_id:
-                    return extended
-                visited.add(nxt)
-                queue.append(extended)
+        incoming = self._incoming()
+        # Per side: how each node was reached (its neighbour towards the end
+        # the side started from, and the rel between them), and how far it is.
+        sides = [_Side(from_id, ends), _Side(to_id, ends)]
+        while sides[0].depth + sides[1].depth < max_depth and all(s.frontier for s in sides):
+            side, other = sorted(sides, key=lambda s: len(s.frontier))
+            side.load(self.get_many)
+            reached = side.step(incoming)
+            met = [mid for mid in reached if mid in other.steps]
+            if met:
+                middle = min(met, key=lambda mid: (other.steps[mid][2], mid))
+                return sides[0].path_from_start(middle) + sides[1].path_to_start(middle)
         return []
-
-    def _undirected_adjacency(self) -> dict[str, list[tuple[str, str]]]:
-        """Both-directions adjacency built from one pass over the link graph."""
-        adjacency: dict[str, list[tuple[str, str]]] = {}
-        for m in self.list_recent(limit=10**9, include_superseded=True,
-                                  include_expired=True):
-            for lnk in m.links:
-                adjacency.setdefault(m.id, []).append((lnk.to, lnk.rel))
-                adjacency.setdefault(lnk.to, []).append((m.id, lnk.rel))
-        for edges in adjacency.values():
-            edges.sort()
-        return adjacency
 
     @property
     def trash_path(self) -> Path:
@@ -388,7 +416,9 @@ class CurationMixin:
         """
         with _TRASH_MUTEX:
             if fcntl is None:
+                self._mend_trash()
                 yield
+                self._trash_whole = self._trash_state()
                 return
             lock_path = self.trash_path.with_name(
                 self.trash_path.name + ".lock")
@@ -396,9 +426,38 @@ class CurationMixin:
             with open(lock_path, "a") as lf:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
                 try:
+                    self._mend_trash()
                     yield
+                    self._trash_whole = self._trash_state()
                 finally:
                     fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    # The trash file as this object last left it, which is readable to its end.
+    _trash_whole: tuple[int, int, int] | None = None
+
+    def _trash_state(self) -> tuple[int, int, int] | None:
+        try:
+            stat = self.trash_path.stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def _mend_trash(self) -> None:
+        """Before the trash is written: if a crash left it cut short, move it
+        aside and start again from the entries that can be read. Nothing added
+        after the damage would ever be found again."""
+        now = self._trash_state()
+        if now is None or now == self._trash_whole:
+            return
+        try:
+            with gzip.open(self.trash_path, "rt", encoding="utf-8") as f:
+                while f.read(1 << 20):
+                    pass
+        except DAMAGED:
+            entries = self._read_trash()
+            if quarantine(self.trash_path) is None:
+                raise
+            self._write_trash(entries)
 
     def trash(self, memory_id: str) -> bool:
         """Soft-delete: park the memory in the trash, then remove it.
@@ -415,7 +474,9 @@ class CurationMixin:
         existed and are now in the trash."""
         return self._trash_rows(list(self.get_many(memory_ids).values()))
 
-    def _trash_rows(self, mems: "list[Any]", *, detach: bool = False) -> list[str]:
+    @whole
+    def _trash_rows(self, mems: "list[Any]", *, detach: bool = False,
+                    actor: str = "trash") -> list[str]:
         """:meth:`trash_many` for rows just read; *detach* parks them as no
         longer part of their source."""
         if not mems:
@@ -439,7 +500,7 @@ class CurationMixin:
         with self._trash_lock(), \
                 gzip.open(self.trash_path, "at", encoding="utf-8") as f:
             f.writelines(lines)
-        with self.as_actor("trash"):
+        with self.as_actor(actor):
             self._forget_rows(mems)
         return [m.id for m in mems]
 
@@ -455,6 +516,7 @@ class CurationMixin:
         """This collection's trash, oldest first."""
         return [e for e in self._read_trash() if self._trash_visible(e)]
 
+    @whole
     def trash_restore(self, memory_id: str) -> "Any":
         """Bring a trashed memory back, or None when it cannot be restored.
 
@@ -486,15 +548,16 @@ class CurationMixin:
         # store.py imports this module for the mixin, so a module-level import
         # back the other way would be a cycle.
         mem = self._memory_from_dict(restored.memory)
-        with self._embeds():
-            self.collection.add(ids=[mem.id], documents=[mem.text],
-                                metadatas=[mem.to_metadata()])
+        with self._quota_waived():
+            self._rows_add([mem])
+        self._links_restore([mem])
         with self.as_actor("trash"):
             self._journal("restore", mem.id, after=mem.to_dict(),
                           meta={"from": "trash"})
         self._write_trash(entries)
         return mem
 
+    @whole
     def trash_purge(self, memory_id: str | None = None) -> int:
         """Permanently drop one trashed memory, or empty this collection's trash.
 
@@ -515,6 +578,7 @@ class CurationMixin:
                 self._write_trash(keep)
         return purged
 
+    @whole
     def trash_purge_expired(self, ttl_days: float, *,
                             now: float | None = None) -> int:
         """Drop trashed memories deleted more than *ttl_days* ago.
@@ -547,7 +611,7 @@ class CurationMixin:
             while True:
                 try:
                     line = f.readline()
-                except (EOFError, OSError):
+                except DAMAGED:
                     # A gzip member truncated by a crash mid-append raises
                     # here, before any JSON is seen — it must not make the
                     # whole trash unreadable. Keep what parsed so far.
@@ -562,6 +626,8 @@ class CurationMixin:
                 except json.JSONDecodeError:
                     # A truncated tail (crash mid-write) must not make the
                     # whole trash unreadable.
+                    continue
+                if not isinstance(d, dict):
                     continue
                 out.append(TrashEntry(
                     memory_id=d.get("memory_id", ""),

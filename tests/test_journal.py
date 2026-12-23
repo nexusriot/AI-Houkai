@@ -553,3 +553,16 @@ def test_tail_skips_damaged_lines_and_never_reads_everything(store, monkeypatch)
 
 def test_tail_of_a_missing_journal_is_empty(tmp_path):
     assert Journal(tmp_path / "absent.log").tail(5) == []
+
+
+def test_an_edit_is_undone_whatever_its_timestamps(store):
+    """Chroma returned one float in eight with its last digit changed, and undo
+    then took the memory for changed since."""
+    mem = store.remember("holds for a while")
+    for i in range(40):
+        store.edit(mem.id, valid_until=1798055961.4497855 + i * 0.0137)
+        assert store.undo(store.journal.tail(1)[0]), i
+    store.edit(mem.id, importance=0.9)
+    entry = store.journal.tail(1)[0]
+    store.edit(mem.id, valid_until=1798055961.0)
+    assert not store.undo(entry), "a real later change still counts"

@@ -59,12 +59,17 @@ def _make_scheduler(store, mcfg) -> MaintenanceScheduler:
         min_score=mcfg.min_score,
         protect_types=mcfg.protect_types,
         frequency_weight=mcfg.frequency_weight,
+        utility_weight=mcfg.utility_weight,
         min_cluster_size=mcfg.min_cluster_size,
         reflect_apply=mcfg.reflect_apply,
         reflect_consolidate=mcfg.reflect_consolidate,
         summarizer=summarizer,
         wakeup_token_budget=load_hooks().wakeup_token_budget,
         autolink_apply=mcfg.autolink_apply,
+        links_reindex=mcfg.links_reindex,
+        backup_every=mcfg.backup_every,
+        backup_keep=mcfg.backup_keep,
+        backup_dir=mcfg.backup_dir,
     )
 
 
@@ -118,10 +123,16 @@ def tick_cmd(ctx: typer.Context) -> None:
 
     if result.autolink_error:
         typer.echo(f"  Auto-link error: {result.autolink_error}", err=True)
+    if result.quota_error:
+        typer.echo(f"  Quota error: {result.quota_error}", err=True)
+    if result.backup_error:
+        typer.echo(f"  Backup error: {result.backup_error}", err=True)
+    if result.links_error:
+        typer.echo(f"  Link index error: {result.links_error}", err=True)
     if result.spool_error:
         typer.echo(f"  Spool error: {result.spool_error}", err=True)
 
-    if result.decay_error or result.reflect_error or purge_error:
+    if result.decay_error or result.reflect_error or purge_error or result.backup_error:
         raise typer.Exit(1)
 
 
@@ -241,6 +252,7 @@ def status_cmd(ctx: typer.Context) -> None:
     typer.echo("─" * width)
     typer.echo(f"  Next decay:     {_fmt_next(state.last_decay_at, mcfg.decay_every)}")
     typer.echo(f"  Next reflect:   {_fmt_next(state.last_reflect_at, mcfg.reflect_every)}")
+    typer.echo(f"  Next backup:    {_fmt_next(state.last_backup_at, mcfg.backup_every)}")
     typer.echo("─" * width)
     typer.echo(f"  State file:     {state_file}")
     typer.echo(f"  Log file:       {mcfg.log_path}")
@@ -254,3 +266,5 @@ def status_cmd(ctx: typer.Context) -> None:
         + (f"on (frequency_weight={mcfg.frequency_weight})"
            if mcfg.frequency_weight else "off")
     )
+    typer.echo("  feedback:       "
+               + (f"on (utility_weight={mcfg.utility_weight})" if mcfg.utility_weight else "off"))

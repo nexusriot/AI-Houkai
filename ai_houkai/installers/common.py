@@ -16,9 +16,10 @@ import sys
 import tempfile
 import textwrap
 from dataclasses import dataclass, field
-from typing import ClassVar, Optional
+from typing import Any, ClassVar, Iterable, Mapping, Optional
 
 from ai_houkai.capabilities import PROFILE_ENV, PROFILES
+from ai_houkai.hooks.config import load_hooks
 from ai_houkai.memory_system import MemoryStore
 from ai_houkai.mcp_server import server as srv
 
@@ -136,6 +137,113 @@ def merge_server_block(
     return write_json(path, config)
 
 
+def _is_ours(entry: object) -> bool:
+    return isinstance(entry, dict) and HOOK_SCRIPT in str(entry.get("command", ""))
+
+
+def report_hook_command(stream) -> None:
+    command = resolve_hook_command()
+    if os.path.isabs(command) or shutil.which(command):
+        print(f"  ok   {HOOK_SCRIPT} found", file=stream)
+    else:
+        print(f"  warn {HOOK_SCRIPT} is not on PATH", file=stream)
+
+
+@dataclass(frozen=True)
+class HooksFile:
+    """Our entries in the ``hooks`` object of a client's JSON file.
+
+    Others' entries stay where they are: ours are appended, recognised by the
+    command they run, and taken out again without a trace.
+    """
+
+    path: str
+    #: Claude Code wraps entries in groups with a matcher; Cursor lists them.
+    grouped: bool = True
+    #: Top-level keys the client requires, added only when absent.
+    defaults: Mapping[str, Any] = field(default_factory=dict)
+
+    def _without_ours(self, settings: dict) -> dict:
+        """*settings* minus every entry that runs our hook, and minus any list
+        or object that held nothing else. Raises ValueError on a shape we do
+        not know, rather than rewriting a file we do not understand."""
+        hooks = settings.get("hooks")
+        if hooks is None:
+            return dict(settings)
+        if not isinstance(hooks, dict) or not all(isinstance(g, list) for g in hooks.values()):
+            raise ValueError(f"{self.path}: \"hooks\" does not have the expected layout — "
+                             f"fix it, then re-run")
+        kept: dict = {}
+        for event, listed in hooks.items():
+            out = self._groups_without_ours(listed) if self.grouped \
+                else [e for e in listed if not _is_ours(e)]
+            if out or not listed:
+                kept[event] = out
+        if kept or not hooks:
+            return {**settings, "hooks": kept}
+        return {k: v for k, v in settings.items() if k != "hooks"}
+
+    @staticmethod
+    def _groups_without_ours(groups: list) -> list:
+        out = []
+        for group in groups:
+            entries = group.get("hooks") if isinstance(group, dict) else None
+            if isinstance(entries, list) and any(map(_is_ours, entries)):
+                entries = [e for e in entries if not _is_ours(e)]
+                if not entries:
+                    continue
+                group = {**group, "hooks": entries}
+            out.append(group)
+        return out
+
+    def install(self, block: Mapping[str, list]) -> str:
+        """Put *block* in place of an earlier install; returns the path."""
+        settings = {**self.defaults, **self._without_ours(load_json(self.path))}
+        hooks = dict(settings.get("hooks") or {})
+        for event, entries in block.items():
+            hooks[event] = [*hooks.get(event, []), *entries]
+        return write_json(self.path, {**settings, "hooks": hooks})
+
+    def remove(self) -> bool:
+        """Undo :meth:`install`; False when there was nothing to remove."""
+        before = load_json(self.path)
+        after = self._without_ours(before)
+        if after == before:
+            return False
+        write_json(self.path, after)
+        return True
+
+    def verify(self, events: Iterable[str], stream) -> bool:
+        """Report which of *events* run our hook; False when none does."""
+        try:
+            found = load_json(self.path).get("hooks") or {}
+        except ValueError as exc:
+            print(f"  warn {exc}", file=stream)
+            return False
+        ours = [e for e in events if HOOK_SCRIPT in json.dumps(found.get(e, []))]
+        if not ours:
+            print("  info hooks not installed (optional): --hooks", file=stream)
+            return False
+        missing = [e for e in events if e not in ours]
+        print(f"  {'warn' if missing else 'ok  '} hooks registered in "
+              f"{self.path}: {', '.join(ours)}"
+              + (f" (missing {', '.join(missing)})" if missing else ""), file=stream)
+        report_hook_command(stream)
+        return True
+
+
+def warn_unsupported_ingest(client: str, stream) -> None:
+    """``ingest_transcript`` needs a transcript file in a format we read."""
+    try:
+        wanted = load_hooks().ingest_transcript
+    except ValueError as exc:
+        print(f"  warn {exc}", file=stream)
+        return
+    if wanted:
+        print(f"  warn [hooks] ingest_transcript has no effect in {client}: only "
+              "checkpoints are saved", file=stream)
+
+
 def verify_server(
     *,
     memory_path: str | None = None,
@@ -220,6 +328,7 @@ _GUIDE = textwrap.dedent("""
     | You learn something about the codebase | `remember` with `type="semantic"` |
     | A stored fact has a typo or is imprecise | `edit` it in place |
     | A stored fact has changed, or the user corrects it | `remember` the new one, then `supersede` the old one with it — not `forget` |
+    | You answered from recalled memories | `feedback`: `helpful` for the ones that helped, `wrong` for any that were not so |
     | A value replaces an earlier one: an owner, a status, a location | `fact_assert`, which ends the old value itself |
     {closing}
 
@@ -246,10 +355,10 @@ MEMORY_GUIDE_HOOKS = _GUIDE.format(closing=(
 class JSONConfigInstaller:
     """Register the MCP server in a client's own JSON config file.
 
-    Cursor and OpenCode differ in exactly four places: where the config file
-    lives, which top-level key holds the server map, what the per-server block
-    inside it looks like, and the wording of the "now reload the client"
-    hints. Everything else — env building, the merge-and-write install, the
+    Cursor and OpenCode differ in five places: where the config file lives,
+    which top-level key holds the server map, what the per-server block inside
+    it looks like, how lifecycle hooks are installed, and the wording of the
+    "now reload the client" hints. Everything else — env building, the merge-and-write install, the
     paste-this-block preview, the verify report, and the argparse front end —
     was byte-for-byte identical in both, so it lives here and each client
     declares only its differences as class attributes.
@@ -266,6 +375,7 @@ class JSONConfigInstaller:
     settings_path: str = ""
     server_name: str = SERVER_NAME
     extra_env: dict = field(default_factory=dict)
+    hooks_path: str = ""
 
     #: Display name used in CLI banners and messages ("Cursor").
     client_name: ClassVar[str] = ""
@@ -276,6 +386,8 @@ class JSONConfigInstaller:
     default_collection: ClassVar[str] = ""
     global_config_path: ClassVar[str] = ""
     project_config_path: ClassVar[str] = ""
+    global_hooks_path: ClassVar[str] = ""
+    project_hooks_path: ClassVar[str] = ""
     #: Templates, formatted with ``server_name``. Printed after the
     #: paste-this-block preview and after a successful --install.
     preview_hint: ClassVar[str] = ""
@@ -286,6 +398,8 @@ class JSONConfigInstaller:
     snippet_help: ClassVar[str] = ""
     snippet_heading: ClassVar[str] = ""
     snippet: ClassVar[str] = ""
+    #: The same for a client whose hooks save the session by themselves.
+    hooks_snippet: ClassVar[str] = ""
     #: Blank lines printed after the snippet, so it stays visually separate
     #: from whatever the shell prints next.
     snippet_trailer: ClassVar[str] = "\n"
@@ -295,6 +409,8 @@ class JSONConfigInstaller:
             self.collection = self.default_collection
         if not self.settings_path:
             self.settings_path = self.global_config_path
+        if not self.hooks_path:
+            self.hooks_path = self.global_hooks_path
 
     @property
     def mcp_command(self) -> str:
@@ -330,6 +446,19 @@ class JSONConfigInstaller:
             overwrite_unparseable=overwrite_unparseable,
         )
 
+    def install_hooks(self) -> str:
+        """Save and offer memory on the client's lifecycle events, without the
+        model having to decide to. Replaces an earlier install and leaves
+        everything else alone. Returns the file written."""
+        raise NotImplementedError
+
+    def remove_hooks(self) -> bool:
+        """Undo :meth:`install_hooks`; False when there was nothing to remove."""
+        raise NotImplementedError
+
+    def _verify_hooks(self, stream) -> None:
+        raise NotImplementedError
+
     def print_config(self, *, stream=sys.stdout) -> None:
         print(f"\nPaste this into {self.settings_path}:\n", file=stream)
         print(json.dumps(self.build_settings_block(), indent=2), file=stream)
@@ -353,6 +482,7 @@ class JSONConfigInstaller:
         else:
             print(f"  warn {self.settings_path} not found — run --install",
                   file=stream)
+        self._verify_hooks(stream)
         return ok
 
     @classmethod
@@ -379,6 +509,14 @@ class JSONConfigInstaller:
         ap.add_argument("--settings", default=None,
                         help=f"Explicit path to {config_file} "
                              "(overrides --project)")
+        ap.add_argument("--hooks", action="store_true",
+                        help="Save session checkpoints and show remembered context "
+                             f"at session start, through {cls.client_name} hooks")
+        ap.add_argument("--remove-hooks", action="store_true",
+                        help="Remove those hooks and nothing else")
+        ap.add_argument("--hooks-path", default=None, metavar="PATH",
+                        help=f"File for the hooks (default: {cls.global_hooks_path}, "
+                             f"or ./{cls.project_hooks_path} with --project)")
         ap.add_argument("--verify", action="store_true",
                         help="Smoke-test the MCP server + check registration")
         ap.add_argument(f"--{cls.snippet_flag}", action="store_true",
@@ -393,6 +531,9 @@ class JSONConfigInstaller:
                            or (cls.project_config_path if args.project
                                else cls.global_config_path)),
             extra_env=profile_env(args.profile),
+            hooks_path=(args.hooks_path
+                        or (cls.project_hooks_path if args.project
+                            else cls.global_hooks_path)),
         )
 
         print(f"\nAI-Houkai · {cls.client_name} installer")
@@ -400,13 +541,30 @@ class JSONConfigInstaller:
         print(f"  Memory path : {inst.memory_path}")
         print(f"  MCP command : {inst.mcp_command}\n")
 
+        if args.hooks and args.remove_hooks:
+            print("  err  choose one of --hooks and --remove-hooks")
+            return 1
+
         if args.verify and not inst.verify():
             return 1
 
         if want_snippet:
             print(f"\n{cls.snippet_heading}\n")
-            print(cls.snippet)
+            print(cls.hooks_snippet if args.hooks else cls.snippet)
             print(cls.snippet_trailer)
+
+        if args.hooks or args.remove_hooks:
+            try:
+                if args.remove_hooks:
+                    removed = inst.remove_hooks()
+                    print("  hooks removed from " + inst.hooks_path if removed
+                          else "  no AI-Houkai hooks in " + inst.hooks_path)
+                else:
+                    print(f"  hooks written: {inst.install_hooks()}")
+                    print(f"  takes effect when {cls.client_name} is restarted\n")
+            except ValueError as exc:
+                print(f"  err  {exc}")
+                return 1
 
         if args.install:
             try:
@@ -416,7 +574,7 @@ class JSONConfigInstaller:
                 return 1
             print(f"  written: {path}")
             print(f"  {inst.installed_hint.format(server_name=inst.server_name)}\n")
-        elif not (args.verify or want_snippet):
+        elif not (args.verify or want_snippet or args.hooks or args.remove_hooks):
             inst.print_config()
             print("  Run with --install to write this automatically.\n")
         return 0

@@ -27,6 +27,34 @@ Effort key: **S** ≈ ½–1 day · **M** ≈ 2–4 days · **L** ≈ ≥1 week.
 
 ## ✅ Shipped
 
+### Operations and other clients (0.45)
+
+MCP 55→58 tools plus 4 resources, 3 resource templates and 6 prompts; HTTP 55→58
+routes.
+
+| Feature | Notes |
+|---|---|
+| **Store split** (§2) | `store.py` became one module per concern, with one gateway for all writes (§4). Imports are unchanged. |
+| **Numbered journal and change feed** (§18) | Sequence numbers, checksums, `changes(since)`, `houkai journal verify`. |
+| **Incoming links indexed** (§12) | `neighbors(direction="in")`, `merge` and `find_path` no longer scan. |
+| **Backup and restore** (§19) | The whole store at one moment; restore builds beside the old store and swaps. |
+| **Quota** (§36) | A cap with `reject`, `decay` or `lru`. |
+| **Feedback** (§37) | Shipped as experimental: the measured gain is too small to recommend a weight. |
+| **MCP resources and prompts** (§8) | Offered by profile, read-only safe. Change notifications to clients were left out. |
+| **Hooks for Cursor and OpenCode** (§30) | The same checkpoints and wake-up block as Claude Code. |
+
+Checks that need a person, an account or another platform, still to do before
+relying on the release (which client facts were confirmed, and how, is in
+`tests/fixtures/hooks/README.md`):
+
+- **Cursor, signed in**: a session with `--hooks` gives a checkpoint after 15
+  messages, and a new one starts with the wake-up block. The hook was written
+  from Cursor's shipped code, not from live events.
+- **OpenCode 1**: the plugin's version-1 half has only been run against a
+  stand-in. Version 2 was checked live.
+- **macOS and Windows**: backup, quota and the journal lock. Windows has no
+  `flock` and is documented as one writer per store.
+
 ### Sources, hooks, facts and entities (0.32)
 
 MCP 41→55 tools, HTTP 41→55 routes.
@@ -96,20 +124,6 @@ per-scope quotas, stats, GDPR erasure, and agent hand-off.
 - **Watch-out:** Chroma equality won't match legacy rows lacking the key —
   backfill once or filter client-side, keeping "missing key = unscoped"
   semantics.
-- **Sequencing:** worth pairing with Tier 1 #2 — scoping multiplies whatever
-  scans remain, so denormalising the link edges first keeps the cost bounded.
-
-### 2. Denormalise link edges so reverse lookups stop scanning · value 4 · fit 5 · S
-Chroma stores `links` as an opaque metadata string, so "who points at me?" is
-not expressible as a `where` clause. `neighbors(direction="in"|"both")` therefore
-reads every memory's metadata — once per call, whatever the depth. `merge`'s
-incoming-link re-pointing and `find_path` pay the same cost.
-
-Record the edge on both sides (`a → b` also stored as an inbound entry on `b`)
-and the reverse lookup becomes a plain `get`. No index, no second database.
-- **Watch-out:** the two halves must stay consistent under `unlink`, `forget`,
-  `merge` and `undo`; a migration pass has to backfill existing stores, and the
-  scan fallback should stay for a store whose inbound fields are absent.
 
 ---
 
@@ -128,8 +142,6 @@ and the reverse lookup becomes a plain `get`. No index, no second database.
 | Feature | V/Fit/Eff | Sketch |
 |---|---|---|
 | **Prometheus metrics** | 3/5/S | p50/p95/p99 and the full mutator counters already ship; what remains is per-*stage* latency and a dependency-free `GET /metrics?format=prometheus`. |
-| **Quota + eviction** | 4/5/M | `max_memories` + policy (`decay`/`lru`/`reject`), batch-evict to a headroom watermark, never evict `procedural` (nor `pinned`, §27), journal evictions under `as_actor("quota")`. **The highest-value item in this tier**: it is the one ops feature with no workaround today, because decay pruning is the only bound on store growth and it is time-based, not size-based — a store that grows faster than it ages has nothing holding it. |
-| **Quiesced backup + restore** | 4/4/M | Today's `houkai backup` is an unlocked `copytree` with no real restore. Add a manifest (embedding-model / collection / checksums), a real `houkai restore`, and integrity verification. **ai-houkai-service's `backup.py` already has manifests and a working restore** — another graduation candidate, like the curation set (§26). |
 
 ---
 
@@ -140,7 +152,7 @@ and the reverse lookup becomes a plain `get`. No index, no second database.
 | **PII scanner + privacy tier** | 4/4/M | Stdlib regex + Luhn; `off`/`tag`/`redact`. In redact mode, scrub *before* `collection.add` so vectors/journal/exports carry only placeholders. Best-effort, not a compliance guarantee. |
 | **At-rest encryption** | 3/4/M | Optional encryption for the plaintext journal and `.ahkai` export archives. |
 | **GDPR cascade forget-me** | 4/3/L | Per-scope right-to-erasure with journal redaction + an erasure receipt (depends on Tier 1 scoping). |
-| **Journal integrity + compaction** | 3/5/M | Sequence numbers + checksums, and a `journal compact` command. |
+| **Journal compaction** | 2/4/S | A `journal compact` command. Numbering and checksums shipped (§18). |
 
 ---
 
@@ -156,8 +168,10 @@ and the reverse lookup becomes a plain `get`. No index, no second database.
 
 ## Novel / higher-risk bets
 
-- **Memory-utility learning from retrieval outcomes** — credit memories by
-  usefulness, not frequency (the store only tracks `access_count` today).
+- **Memory-utility learning** — explicit feedback shipped (§37), but its ranking
+  weight is not recommended yet: it needs a gold set made from real feedback
+  (`houkai eval harvest`). Learning from what an agent does with a result, without
+  being told, remains open.
 - **Known-gap memories** — first-class tracked unknowns with auto-resolution.
 - **Hebbian co-recall links** — build an associative `related` graph from actual
   retrieval co-occurrence (a natural feeder for the shipped graph-proximity
@@ -178,14 +192,12 @@ and per-*stage* latency remain open (see [DESIGN.md](DESIGN.md) §22).
   FastMCP server was renamed to `mcp.server.mcpserver`), so an unbounded
   requirement made every fresh install resolve to a version the code cannot
   import. The cap restores reproducible installs; porting
-  `mcp_server/server.py` to the 2.x API is real work across 41 tools and should
-  lift the cap in the same change.
+  `mcp_server` to the 2.x API is real work across 58 tools, the resources and the
+  prompts, and should lift the cap in the same change.
 - **`houkai list --format json` on an empty store** prints a human message to
   stderr and nothing to stdout, so the output is not parseable JSON. Any script
   piping it has to tolerate the empty case (see `list_ids` in
   `functional_tests/test_e2e.py`).
-- **`neighbors(direction="in")` still scans** — see Tier 1 #2. Callers on large
-  stores should prefer `direction="out"` until the edges are denormalised.
 - **Corpus-lexical recall is a linear scan** — ~4.5 ms at 25k rows, growing with
   the collection. Fine at agent scale, and off by default; if a deployment needs
   a flat lookup curve, the index belongs in the consuming service's database

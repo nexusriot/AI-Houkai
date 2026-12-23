@@ -43,6 +43,7 @@ class DecayEngine:
         min_score: float = 0.05,
         protect_types: tuple[str, ...] = ("procedural",),
         frequency_weight: float = 0.0,
+        utility_weight: float = 0.0,
     ) -> None:
         """
         Parameters
@@ -66,12 +67,19 @@ class DecayEngine:
             disables reinforcement — scores match the recency-only behaviour.
             ``0.3`` roughly doubles the effective score of a memory recalled
             ~20 times.
+        utility_weight
+            How strongly feedback on a memory counts (see
+            :meth:`MemoryStore.feedback`). The score is multiplied by
+            ``1 + utility_weight × (2 × utility − 1)``, though never by less
+            than 0.1: more for a memory that helped, less for one that did not.
+            ``0.0`` (the default) ignores feedback.
         """
         self.store = store
         self.decay_rate = decay_rate
         self.min_score = min_score
         self.protect_types = protect_types
         self.frequency_weight = frequency_weight
+        self.utility_weight = utility_weight
 
     def score(self, memory: "Memory", now: float | None = None) -> float:
         """Return the current decay score for a single memory.
@@ -87,6 +95,8 @@ class DecayEngine:
         base = memory.importance * math.exp(-self.decay_rate * days)
         if self.frequency_weight:
             base *= 1.0 + self.frequency_weight * math.log1p(max(0, memory.access_count))
+        if self.utility_weight:
+            base *= max(0.1, 1.0 + self.utility_weight * (2.0 * memory.utility - 1.0))
         return base
 
     def score_all(

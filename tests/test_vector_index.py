@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from ai_houkai.backup import restore
 from ai_houkai.cli.main import app
 from ai_houkai.memory_system import MemoryStore, VectorIndexError
 from ai_houkai.testing import FakeEmbedder
@@ -307,3 +308,83 @@ def test_other_query_errors_pass_through(store, monkeypatch):
     monkeypatch.setattr(store.collection, "query", boom)
     with pytest.raises(RuntimeError, match="something else"):
         store.recall("memory")
+
+
+@pytest.fixture()
+def holed(tmp_path):
+    """Forty memories, three of them missing from the vector index: what is
+    left when two processes wrote it at a time."""
+    root = tmp_path / "chroma"
+    s = MemoryStore(path=str(root), collection="dmg", embedding_function=FakeEmbedder())
+    ids = [m.id for m in s.remember_many([f"note number {i}" for i in range(40)])]
+    s.link(ids[7], ids[0], rel="refines")
+    s.client.close()
+    lost = [ids[0], ids[7], ids[23]]
+    with sqlite3.connect(f"{root}/chroma.sqlite3") as db:
+        db.executemany("delete from embeddings_queue where id = ?", [(i,) for i in lost])
+    db.close()
+    s = MemoryStore(path=str(root), collection="dmg", embedding_function=FakeEmbedder())
+    yield s, ids, lost
+    s.client.close()
+
+
+def test_memories_missing_from_the_index_are_found_and_put_back(holed, monkeypatch):
+    s, ids, lost = holed
+    assert s.vector_index_ok() or ids[0] in lost
+    assert sorted(s.unindexed()) == sorted(lost)
+    assert s.recall("note number 23", k=1)[0][0].id != ids[23]
+    before = s.get_many(ids)
+
+    embedded: list[str] = []
+    real = FakeEmbedder.__call__
+    monkeypatch.setattr(FakeEmbedder, "__call__",
+                        lambda self, input: (embedded.extend(input), real(self, input))[1])
+    assert s.repair_vectors() == 3
+    assert sorted(embedded) == sorted(before[i].text for i in lost), "only those are paid for"
+    assert s.unindexed() == [] and s.repair_vectors() == 0
+    for i in lost:
+        assert s.recall(before[i].text, k=1)[0][0].id == i
+    assert {i: m.to_dict() | {"last_accessed": 0, "access_count": 0}
+            for i, m in s.get_many(ids).items()} == {
+        i: m.to_dict() | {"last_accessed": 0, "access_count": 0} for i, m in before.items()}
+    assert [m.id for m, _ in s.neighbors(ids[0], direction="in")] == [ids[7]]
+    assert s.links_reindex(check=True).differing == []
+
+
+def test_repair_leaves_a_lost_index_to_a_rebuild(damaged):
+    s, ids = damaged
+    assert sorted(s.unindexed()) == sorted(ids)
+    with pytest.raises(VectorIndexError, match="rebuild_vectors"):
+        s.repair_vectors()
+
+
+def test_the_cli_reports_and_repairs_missing_vectors(holed):
+    s, _, _ = holed
+    root = s.path
+    args = ["--store", str(root), "--collection", "dmg"]
+    s.client.close()
+    report = CliRunner().invoke(app, [*args, "doctor", "--json"])
+    (check,) = [c for c in json.loads(report.output[report.output.index("{"):])["checks"] if c["name"] == "vector_index"]
+    assert (check["ok"], check["missing"]) == (False, 3) and "--missing" in check["error"]
+    fixed = CliRunner().invoke(app, [*args, "rebuild-vectors", "--missing"])
+    assert fixed.exit_code == 0 and "3 memories" in fixed.stdout, fixed.output
+    report = CliRunner().invoke(app, [*args, "doctor", "--json"])
+    assert [c["ok"] for c in json.loads(report.output[report.output.index("{"):])["checks"]
+            if c["name"] == "vector_index"] == [True]
+
+
+def test_a_backup_keeps_the_vectors_that_are_left(holed, tmp_path, monkeypatch):
+    s, ids, lost = holed
+    with pytest.warns(UserWarning, match="3 memories .* no vector"):
+        made = s.backup(tmp_path / "b")
+    embedded: list[str] = []
+    real = FakeEmbedder.__call__
+    monkeypatch.setattr(FakeEmbedder, "__call__",
+                        lambda self, input: (embedded.extend(input), real(self, input))[1])
+    restore(made.path, tmp_path / "again" / "chroma", embedding_function=FakeEmbedder())
+    assert {f"note number {ids.index(i)}" for i in lost} <= set(embedded)
+    assert len(embedded) < 10, "the other vectors came with the backup"
+    back = MemoryStore(path=str(tmp_path / "again" / "chroma"), collection="dmg",
+                       embedding_function=FakeEmbedder())
+    assert back.count() == 40 and back.unindexed() == []
+    back.client.close()

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Container
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -30,7 +31,7 @@ from ai_houkai.memory_system.sanitize import sanitize_query
 __all__ = [
     "recall_at_k", "precision_at_k", "reciprocal_rank", "average_precision",
     "dcg_at_k", "ndcg_at_k", "graded_ndcg_at_k", "EvalCase", "EvalResult",
-    "evaluate", "check_baseline", "GATED_METRICS", "MAX_GRADE",
+    "evaluate", "check_baseline", "cases_from_feedback", "GATED_METRICS", "MAX_GRADE",
 ]
 
 MAX_GRADE = 3
@@ -362,3 +363,34 @@ def check_baseline(metrics: Mapping[str, float | None],
             failures.append(f"{name}: {shown} is below the baseline {want:.4f} "
                             f"(tolerance {tolerance:g})")
     return failures
+
+
+def cases_from_feedback(entries: Iterable[Any], known: Container[str]) -> list[dict[str, Any]]:
+    """Gold-set lines from journaled feedback, one per question.
+
+    Memories that helped are what the question should find; those that were
+    wrong are graded 0. The last word on a memory counts, and what was taken
+    back does not. Memories not in *known* (deleted since) are left out, and so
+    is a question nothing is known to answer.
+    """
+    said: dict[tuple[str, float], tuple[str, str]] = {}
+    for e in entries:
+        meta = e.meta or {}
+        if e.op == "feedback" and meta.get("query"):
+            said[e.id, e.ts] = (str(meta["query"]), str(meta.get("signal")))
+        elif e.op == "undo" and meta.get("of_op") == "feedback":
+            said.pop((e.id, meta.get("of")), None)
+    verdicts: dict[str, dict[str, str]] = {}
+    for (mid, _), (query, signal) in said.items():
+        if mid in known:
+            verdicts.setdefault(query, {})[mid] = signal
+    cases: list[dict[str, Any]] = []
+    for query, signals in verdicts.items():
+        helped = [i for i, s in signals.items() if s == "helpful"]
+        wrong = [i for i, s in signals.items() if s == "wrong"]
+        if helped and wrong:
+            cases.append({"query": query, "judgments": {**dict.fromkeys(helped, 1),
+                                                        **dict.fromkeys(wrong, 0)}})
+        elif helped:
+            cases.append({"query": query, "relevant_ids": helped})
+    return cases

@@ -1,0 +1,97 @@
+{
+  "python": "3.12.3",
+  "machine": "x86_64",
+  "seed": 20240501,
+  "results": {
+    "1000": {
+      "import_rows_per_s": 1100,
+      "export_rows_per_s": 4014,
+      "remember": {
+        "p50_ms": 46.834,
+        "p95_ms": 59.338
+      },
+      "remember_many_1000_ms": 1090.6,
+      "recall_semantic": {
+        "p50_ms": 3.803,
+        "p95_ms": 7.084
+      },
+      "recall_hybrid": {
+        "p50_ms": 4.253,
+        "p95_ms": 5.929
+      },
+      "neighbors_in": {
+        "p50_ms": 298.629,
+        "p95_ms": 334.344
+      },
+      "find_path": {
+        "p50_ms": 300.491,
+        "p95_ms": 308.651
+      },
+      "merge": {
+        "p50_ms": 443.341,
+        "p95_ms": 482.694
+      },
+      "journal_append_p50_us": 39.3
+    },
+    "10000": {
+      "import_rows_per_s": 967,
+      "export_rows_per_s": 3766,
+      "remember": {
+        "p50_ms": 70.383,
+        "p95_ms": 93.115
+      },
+      "remember_many_1000_ms": 1144.2,
+      "recall_semantic": {
+        "p50_ms": 4.243,
+        "p95_ms": 5.925
+      },
+      "recall_hybrid": {
+        "p50_ms": 4.573,
+        "p95_ms": 6.384
+      },
+      "neighbors_in": {
+        "p50_ms": 1894.493,
+        "p95_ms": 2079.035
+      },
+      "find_path": {
+        "p50_ms": 1630.06,
+        "p95_ms": 1704.376
+      },
+      "merge": {
+        "p50_ms": 1824.665,
+        "p95_ms": 2010.558
+      },
+      "journal_append_p50_us": 39.4
+    },
+    "25000": {
+      "import_rows_per_s": 919,
+      "export_rows_per_s": 3756,
+      "remember": {
+        "p50_ms": 60.874,
+        "p95_ms": 71.218
+      },
+      "remember_many_1000_ms": 1259.7,
+      "recall_semantic": {
+        "p50_ms": 7.424,
+        "p95_ms": 11.15
+      },
+      "recall_hybrid": {
+        "p50_ms": 7.218,
+        "p95_ms": 9.612
+      },
+      "neighbors_in": {
+        "p50_ms": 4644.78,
+        "p95_ms": 6086.021
+      },
+      "find_path": {
+        "p50_ms": 4337.988,
+        "p95_ms": 4429.657
+      },
+      "merge": {
+        "p50_ms": 4037.339,
+        "p95_ms": 4647.158
+      },
+      "journal_append_p50_us": 43.3
+    }
+  }
+}

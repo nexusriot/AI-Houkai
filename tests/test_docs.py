@@ -114,6 +114,12 @@ _PARITY = REPO / "parity.json"
 # Any "<N> tools" / "<N> MCP tools" / "<N> HTTP routes" claim, however it is
 # punctuated: `**41 MCP tools**`, `(41 tools)`, `— 41 tools`, `routes (41)`.
 _TOOL_CLAIM = re.compile(r"(\d+)\s*(?:MCP\s+)?tools?\b")
+# The same for what clients attach and pick: `4 resources`, `Prompts (6)`.
+_CLIENT_CLAIMS = {
+    "mcp_resources": r"(?:MCP\s+)?resources",
+    "mcp_resource_templates": r"resource\s+templates",
+    "mcp_prompts": r"prompts",
+}
 _ROUTE_CLAIM = re.compile(r"(?:(\d+)\s*HTTP\s+routes?\b|HTTP\s+routes?\s*\((\d+)\))")
 
 
@@ -138,3 +144,11 @@ def test_documented_surface_sizes_match_parity(doc: Path) -> None:
     wrong = [n for n in found if n != routes]
     assert not wrong, (
         f"{doc.name} quotes {wrong} HTTP routes; parity.json lists {routes}")
+
+    for key, noun in _CLIENT_CLAIMS.items():
+        size = str(len(parity[key]))
+        found = [a or b for a, b in re.findall(
+            rf"\b(\d+)(?:\s|>)+{noun}\b|\b{noun}\s+\((\d+)\)", text, re.IGNORECASE)]
+        assert found or doc == README, f"{doc.name} no longer quotes the number of {key}"
+        wrong = [n for n in found if n != size]
+        assert not wrong, f"{doc.name} quotes {wrong} for {key}; parity.json lists {size}"

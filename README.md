@@ -27,9 +27,9 @@ ai-houkai-install-cursor --install             # Cursor
 ai-houkai-install-opencode --install           # OpenCode
 ```
 
-For Claude Code, `ai-houkai-install-claude-code --install --hooks` also saves a
-checkpoint as you work and opens each session with what matters
-([details](https://github.com/nexusriot/AI-Houkai/blob/main/docs/CONFIGURING.md#session-hooks-claude-code)).
+With `--hooks`, all three installers (`ai-houkai-install-claude-code` is the first)
+also save a checkpoint as you work and open each session with what matters
+([details](https://github.com/nexusriot/AI-Houkai/blob/main/docs/CONFIGURING.md#session-hooks)).
 
 Optional environment for the server:
 
@@ -45,6 +45,7 @@ houkai remember "Never push directly to main" --type procedural
 houkai recall "git workflow" -k 3
 houkai ingest notes.md                            # repeat it: only changes are written
 houkai fact assert gateway status deprecated      # ends the previous status
+houkai backup                                     # every collection, checksummed
 ```
 
 ```python

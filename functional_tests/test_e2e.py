@@ -161,6 +161,33 @@ def test_cli_full_lifecycle(tmp_path):
     assert "remember" in jrnl.stdout.lower()
 
 
+def test_cli_backup_survives_a_nuke(tmp_path):
+    """Back up, lose everything, restore, and search by meaning again."""
+    store = str(tmp_path / "store" / "chroma")
+    backups = tmp_path / "backups"
+    kept = remember(store, "The gateway is deployed with `make release`", "-t", "procedural")
+    other = str(remember(store, "The office plants need water on Fridays"))
+    houkai(store, "link", kept, other)
+
+    houkai(store, "backup", "create", str(backups))
+    [archive] = backups.glob("*.ahkbak")
+    houkai(store, "backup", "verify", str(archive))
+
+    houkai(store, "nuke", "--yes")
+    assert houkai_json(store, "stats", "--format", "json")["total"] == 0
+
+    refused = houkai(store, "backup", "restore", str(archive), check=False)
+    assert refused.returncode != 0, "a store that is there needs --force"
+    houkai(store, "backup", "restore", str(archive), "--force")
+
+    hits = houkai_json(store, "recall", "how do we deploy the gateway", "--format", "json")
+    assert hits[0]["id"] == kept
+    nbrs = houkai_json(store, "neighbors", other, "--format", "json")
+    assert kept in {n["id"] for n in nbrs}
+    assert "remember" in houkai(store, "journal", "tail", "--all", "-n", "50").stdout
+    assert list((tmp_path / "store").glob("*.pre-restore-*")), "the old store is moved, not deleted"
+
+
 def test_cli_stats_health_protects_procedural(tmp_path):
     """A zero-importance memory scores below the prune threshold, but a
     *procedural* one is protected by DecayEngine and must NOT be counted

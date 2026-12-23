@@ -16,6 +16,8 @@ Gold sets are JSONL — one case per line — to keep the stdlib-only ethos::
 Each case has exactly one of `relevant_ids`, `judgments` (graded 0..3) or
 `expect_no_results`. Ids accept 8-char prefixes as well as full UUIDs, so a gold set can
 be written by eye from `houkai list`.
+
+`houkai eval harvest` writes one from the feedback given in daily use.
 """
 
 from __future__ import annotations
@@ -23,16 +25,32 @@ from __future__ import annotations
 import json as jsonlib
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import typer
 from rich.console import Console
 from rich.table import Table
+from typer.core import TyperGroup
 
 from ai_houkai.cli import output as out
-from ai_houkai.eval import EvalCase, check_baseline, evaluate
+from ai_houkai.eval import EvalCase, cases_from_feedback, check_baseline, evaluate
 from ai_houkai.memory_system import ExpandSpec, HybridWeights
 from ai_houkai.sidecar import write_json
+from ai_houkai.timeparse import parse_timestamp
+
+
+class _RunByDefault(TyperGroup):
+    """``houkai eval GOLDSET`` was there before the other command was."""
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        if not args or args[0] not in {*self.commands, "--help"}:
+            args = ["run", *args]
+        return super().parse_args(ctx, args)
+
+
+eval_app = typer.Typer(
+    name="eval", cls=_RunByDefault,
+    help="Score retrieval quality against a gold set. Without a command: run.")
 
 
 def load_goldset(path: Path, store=None) -> list[EvalCase]:
@@ -57,11 +75,11 @@ def load_goldset(path: Path, store=None) -> list[EvalCase]:
         try:
             case = EvalCase.from_dict(obj)
             if store is not None:
-                case.relevant_ids = [out.resolve_id_prefix(store, i)
-                                     for i in case.relevant_ids]
+                case.relevant_ids = out.resolve_id_prefixes(store, case.relevant_ids)
                 if case.judgments is not None:
-                    case.judgments = {out.resolve_id_prefix(store, i): grade
-                                      for i, grade in case.judgments.items()}
+                    case.judgments = dict(zip(
+                        out.resolve_id_prefixes(store, list(case.judgments)),
+                        case.judgments.values()))
         except ValueError as e:
             raise ValueError(f"{path}:{lineno}: {e}") from e
         cases.append(case)
@@ -71,7 +89,7 @@ def load_goldset(path: Path, store=None) -> list[EvalCase]:
 
 
 def _config_name(mode: str, fusion: str, k: int, graph: float | None,
-                 entity: float | None,
+                 entity: float | None, utility: float | None,
                  diversity: float | None, dedup: float | None,
                  min_cosine: float | None, expand_rerank: bool,
                  tag: str | None) -> str:
@@ -81,7 +99,7 @@ def _config_name(mode: str, fusion: str, k: int, graph: float | None,
     if fusion != "weighted":
         parts.append(fusion)
     for name, value in (("k", k if k != 5 else None), ("graph", graph),
-                        ("entity", entity),
+                        ("entity", entity), ("utility", utility),
                         ("diversity", diversity), ("dedup", dedup),
                         ("min_cosine", min_cosine)):
         if value is not None:
@@ -100,6 +118,7 @@ def _read_baseline(path: Path) -> dict:
     return doc
 
 
+@eval_app.command("run")
 def eval_cmd(
     ctx: typer.Context,
     goldset: Path = typer.Argument(..., help="JSONL gold set (see --help)"),
@@ -110,6 +129,8 @@ def eval_cmd(
         None, "--graph", help="Graph-proximity weight (hybrid only)"),
     entity_weight: Optional[float] = typer.Option(
         None, "--entity-weight", help="Shared-name weight (hybrid only)"),
+    utility_weight: Optional[float] = typer.Option(
+        None, "--utility-weight", help="Feedback weight (hybrid only)"),
     diversity: Optional[float] = typer.Option(
         None, "--diversity", help="MMR λ in [0,1]"),
     dedup_threshold: Optional[float] = typer.Option(
@@ -158,10 +179,11 @@ def eval_cmd(
             raise typer.Exit(1)
 
     kwargs: dict = {"fusion": fusion}
-    if graph is not None or entity_weight is not None:
+    if graph is not None or entity_weight is not None or utility_weight is not None:
         # Start from the defaults so a lone --graph does not zero the core
         # weights (HybridWeights rejects that outright).
-        kwargs["weights"] = HybridWeights(graph=graph or 0.0, entity=entity_weight or 0.0)
+        kwargs["weights"] = HybridWeights(graph=graph or 0.0, entity=entity_weight or 0.0,
+                                          utility=utility_weight or 0.0)
     if diversity is not None:
         kwargs["diversity"] = diversity
     if dedup_threshold is not None:
@@ -177,8 +199,8 @@ def eval_cmd(
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
 
-    config = _config_name(mode, fusion, k, graph, entity_weight, diversity, dedup_threshold,
-                          min_cosine, expand_rerank, tag)
+    config = _config_name(mode, fusion, k, graph, entity_weight, utility_weight, diversity,
+                          dedup_threshold, min_cosine, expand_rerank, tag)
     failures: list[str] = []
     if check_against is not None:
         try:
@@ -213,7 +235,7 @@ def eval_cmd(
             "latency_ms": result.latency_ms,
             **({"baseline_failures": failures} if check_against else {}),
             "config": {"mode": mode, "fusion": fusion, "graph": graph,
-                       "entity_weight": entity_weight,
+                       "entity_weight": entity_weight, "utility_weight": utility_weight,
                        "diversity": diversity, "dedup_threshold": dedup_threshold,
                        "min_cosine": min_cosine, "expand_rerank": expand_rerank},
             "per_case": result.per_case,
@@ -267,3 +289,32 @@ def eval_cmd(
             raise typer.Exit(1)
         typer.echo(f"Baseline check passed ({config}, tolerance {tolerance:g}).",
                    err=True)
+
+
+@eval_app.command("harvest")
+def harvest_cmd(
+    ctx: typer.Context,
+    since: str = typer.Option("30d", "--since", help="How far back: 30d, 2w, or a date"),
+    out_path: Optional[Path] = typer.Option(None, "--out", "-o", help="Write here, not to stdout"),
+) -> None:
+    """Make a gold set from the feedback given since then.
+
+    Needs feedback that says what was asked: `feedback_log_queries = true` in
+    config.toml (or AI_HOUKAI_FEEDBACK_LOG_QUERIES=1) while it was given.
+    """
+    store = ctx.obj["store"]
+    try:
+        start = parse_timestamp(since)
+    except ValueError as e:
+        raise typer.BadParameter(str(e), param_hint="--since")
+    entries = list(store.journal.read(since=start, include_archives=True))
+    alive = store.get_many({e.id for e in entries if e.op == "feedback"})
+    cases = cases_from_feedback(entries, alive)
+    text = "".join(jsonlib.dumps(c, ensure_ascii=False) + "\n" for c in cases)
+    if out_path is None:
+        typer.echo(text, nl=False)
+    else:
+        out_path.write_text(text, encoding="utf-8")
+    typer.echo(f"{len(cases)} case(s)." if cases else
+               "No case: that takes feedback marked helpful, with the question it was about "
+               "(feedback_log_queries).", err=True)

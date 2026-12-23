@@ -43,18 +43,16 @@ from typing import Optional
 
 from ai_houkai.installers.common import (
     DEFAULT_MEMORY_PATH,
-    HOOK_SCRIPT,
     MEMORY_GUIDE,
     MEMORY_GUIDE_HOOKS,
     SERVER_NAME,
+    HooksFile,
     add_profile_option,
-    load_json,
     merge_server_block,
     profile_env,
     resolve_hook_command,
     resolve_mcp_command,
     verify_server,
-    write_json,
 )
 
 
@@ -90,39 +88,6 @@ __all__ = [
 # drifting apart (this one had already lost the `edit` rows).
 CLAUDEMD_SNIPPET = f"## Memory (AI-Houkai MCP)\n\n{MEMORY_GUIDE}"
 CLAUDEMD_HOOKS_SNIPPET = f"## Memory (AI-Houkai MCP)\n\n{MEMORY_GUIDE_HOOKS}"
-
-
-def _is_ours(entry: object) -> bool:
-    return isinstance(entry, dict) and HOOK_SCRIPT in str(entry.get("command", ""))
-
-
-def _without_our_hooks(settings: dict, path: str) -> dict:
-    """*settings* minus every entry that runs our hook, and minus any list or
-    object that held nothing else. Raises ValueError on a shape we do not
-    know, rather than rewriting a file we do not understand."""
-    hooks = settings.get("hooks")
-    if hooks is None:
-        return dict(settings)
-    if not isinstance(hooks, dict) or not all(isinstance(g, list) for g in hooks.values()):
-        raise ValueError(f"{path}: \"hooks\" does not have the expected layout — "
-                         f"fix it, then re-run")
-    kept: dict = {}
-    for event, groups in hooks.items():
-        out = []
-        for group in groups:
-            entries = group.get("hooks") if isinstance(group, dict) else None
-            if isinstance(entries, list) and any(map(_is_ours, entries)):
-                entries = [e for e in entries if not _is_ours(e)]
-                if not entries:
-                    continue
-                group = {**group, "hooks": entries}
-            out.append(group)
-        if out or not groups:
-            kept[event] = out
-    result = {k: v for k, v in settings.items() if k != "hooks"}
-    if kept or not hooks:
-        result = {k: (kept if k == "hooks" else v) for k, v in settings.items()}
-    return result
 
 
 @dataclass
@@ -228,40 +193,14 @@ class ClaudeCodeInstaller:
         """Save and offer memory on Claude Code's lifecycle events, without the
         model having to decide to. Replaces an earlier install and leaves every
         other hook alone. Returns the file written."""
-        settings = _without_our_hooks(load_json(self.settings_path), self.settings_path)
-        hooks = dict(settings.get("hooks") or {})
-        for event, groups in self.build_hooks_block().items():
-            hooks[event] = [*hooks.get(event, []), *groups]
-        return write_json(self.settings_path, {**settings, "hooks": hooks})
+        return HooksFile(self.settings_path).install(self.build_hooks_block())
 
     def remove_hooks(self) -> bool:
         """Undo :meth:`install_hooks`; False when there was nothing to remove."""
-        before = load_json(self.settings_path)
-        after = _without_our_hooks(before, self.settings_path)
-        if after == before:
-            return False
-        write_json(self.settings_path, after)
-        return True
+        return HooksFile(self.settings_path).remove()
 
     def _verify_hooks(self, stream) -> None:
-        try:
-            found = load_json(self.settings_path).get("hooks") or {}
-        except ValueError as exc:
-            print(f"  warn {exc}", file=stream)
-            return
-        ours = [e for e in HOOK_EVENTS if HOOK_SCRIPT in json.dumps(found.get(e, []))]
-        if not ours:
-            print("  info hooks not installed (optional): --hooks", file=stream)
-            return
-        missing = [e for e in HOOK_EVENTS if e not in ours]
-        print(f"  {'warn' if missing else 'ok  '} hooks registered in "
-              f"{self.settings_path}: {', '.join(ours)}"
-              + (f" (missing {', '.join(missing)})" if missing else ""), file=stream)
-        command = resolve_hook_command()
-        if os.path.isabs(command) or shutil.which(command):
-            print(f"  ok   {HOOK_SCRIPT} found", file=stream)
-        else:
-            print(f"  warn {HOOK_SCRIPT} is not on PATH", file=stream)
+        HooksFile(self.settings_path).verify(HOOK_EVENTS, stream)
 
     def print_config(self, *, stream=sys.stdout) -> None:
         print("\nRegister with the Claude Code CLI (preferred):\n", file=stream)

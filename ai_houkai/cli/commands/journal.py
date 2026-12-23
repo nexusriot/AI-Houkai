@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime
 from typing import Optional
 
@@ -36,6 +37,7 @@ def tail(
         return
 
     table = Table(title=f"Audit journal — {len(entries)} entries")
+    table.add_column("seq", style="dim")
     table.add_column("ts", style="dim")
     table.add_column("time", style="dim")
     table.add_column("op")
@@ -44,7 +46,7 @@ def tail(
     for e in entries:
         when = datetime.fromtimestamp(e.ts).strftime("%Y-%m-%d %H:%M:%S")
         # Raw epoch ts is what `journal show`/`undo` take as their argument.
-        table.add_row(f"{e.ts:.3f}", when, e.op, e.actor, e.summary())
+        table.add_row(str(e.seq or ""), f"{e.ts:.3f}", when, e.op, e.actor, e.summary())
     Console().print(table)
 
 
@@ -59,21 +61,25 @@ def show(
         typer.echo(f"No entry at ts={ts}", err=True)
         raise typer.Exit(1)
     typer.echo(json.dumps({
-        "ts": entry.ts, "op": entry.op, "actor": entry.actor, "id": entry.id,
+        "seq": entry.seq, "ts": entry.ts, "op": entry.op, "actor": entry.actor, "id": entry.id,
         "before": entry.before, "after": entry.after, "meta": entry.meta,
     }, indent=2))
 
 
 def undo(
     ctx: typer.Context,
-    ts: float = typer.Argument(..., help="Entry timestamp to reverse"),
+    ts: Optional[float] = typer.Argument(None, help="Entry timestamp to reverse"),
+    seq: Optional[int] = typer.Option(None, "--seq", help="Entry number to reverse"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
-    """Reverse a single journal entry."""
+    """Reverse a single journal entry, given by timestamp or by number."""
+    if (ts is None) == (seq is None):
+        raise typer.BadParameter("give either a timestamp or --seq")
     store = ctx.obj["store"]
-    entry = store.journal.find_by_ts(ts)
+    entry = (store.journal.find_by_seq(seq) if seq is not None
+             else store.journal.find_by_ts(ts))
     if entry is None:
-        typer.echo(f"No entry at ts={ts}", err=True)
+        typer.echo(f"No entry at {f'ts={ts}' if seq is None else f'seq={seq}'}", err=True)
         raise typer.Exit(1)
     if not out.confirm(f"Undo {entry.op} {entry.id[:8]}?", yes=yes):
         typer.echo("Aborted.")
@@ -84,8 +90,75 @@ def undo(
         raise typer.Exit(1)
 
 
+def verify(
+    ctx: typer.Context,
+    fmt: str = typer.Option("text", "--format", "-f", help="text | json"),
+) -> None:
+    """Check the journal files: numbering, checksums, torn lines."""
+    report = ctx.obj["store"].journal.verify()
+    if fmt == "json":
+        typer.echo(json.dumps(report.to_dict(), indent=2))
+    else:
+        for f in report.files:
+            typer.echo(f"{f.name}: {f.entries} entries"
+                       + (f", {f.unnumbered} without a number" if f.unnumbered else ""))
+            if f.unreadable:
+                typer.echo(f"  {f.unreadable} unreadable line(s)")
+            if f.bad_crc:
+                typer.echo(f"  altered since written: seq {_some(f.bad_crc)}")
+            if f.duplicates:
+                typer.echo(f"  number used twice: seq {_some(f.duplicates)}")
+        for first, last in report.gaps:
+            typer.echo(f"missing: seq {first}–{last}")
+        typer.echo(f"seq {report.oldest}–{report.head}: {'ok' if report.ok else 'damaged'}")
+    if not report.ok:
+        raise typer.Exit(1)
+
+
+def _some(seqs: list[int]) -> str:
+    more = len(seqs) - 10
+    return ", ".join(map(str, seqs[:10])) + (f" and {more} more" if more > 0 else "")
+
+
+FOLLOW_SECONDS = 1.0
+
+
+def changes(
+    ctx: typer.Context,
+    since: Optional[int] = typer.Option(
+        None, "--since", help="Journal number to start after (default: the last 20 changes; "
+                              "with --follow, only new ones)"),
+    limit: int = typer.Option(500, "--limit", "-n", min=1, help="Most changes to print"),
+    include: str = typer.Option("ids", "--include", help="ids | after | full"),
+    follow: bool = typer.Option(False, "--follow", "-F", help="Keep printing new changes"),
+) -> None:
+    """Print what changed in the store, one JSON object per line."""
+    store = ctx.obj["store"]
+    with out.friendly_errors():
+        if since is None:
+            since = store.changes(0, limit=1).head
+            if not follow:
+                newest = store.journal.tail(20)
+                since = max((newest[0].seq if newest else since + 1) - 1, 0)
+        page = store.changes(since, limit=limit, include=include)
+    try:
+        while True:
+            if page.reset and not page.changes:
+                typer.echo(json.dumps({"kind": "reset", "seq": page.next}))
+            for change in page.changes:
+                typer.echo(json.dumps(change.to_dict()))
+            if not follow:
+                return
+            if page.next == page.head:
+                time.sleep(FOLLOW_SECONDS)
+            page = store.changes(page.next, limit=limit, include=include)
+    except KeyboardInterrupt:
+        return
+
+
 journal_app = typer.Typer(help="Inspect the audit journal.", no_args_is_help=True)
 journal_app.command("tail")(tail)
 journal_app.command("show")(show)
 journal_app.command("undo")(undo)
 journal_app.command("undo-last")(journal_undo_last)
+journal_app.command("verify")(verify)

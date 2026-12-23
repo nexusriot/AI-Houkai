@@ -40,7 +40,7 @@ def _python_mcp_tools() -> list[str]:
 def _python_http_routes() -> list[str]:
     """Render the regex routing table in the manifest's `METHOD /path` form."""
     out = []
-    for method, pattern, _fn, _needs_body in http_srv._ROUTES:
+    for method, pattern, *_ in http_srv._ROUTES:
         path = pattern.pattern.lstrip("^").rstrip("$")
         # Any named group renders as {name}, so a new path parameter does not
         # need this helper updated alongside it.
@@ -52,7 +52,8 @@ def _python_http_routes() -> list[str]:
 class TestManifestItself:
     def test_lists_are_sorted_and_unique(self, manifest):
         """Sorted + unique keeps diffs readable and makes duplicates impossible."""
-        for key in ("mcp_tools", "http_routes", "recall_knobs",
+        for key in ("mcp_tools", "mcp_resources", "mcp_resource_templates", "mcp_prompts",
+                    "http_routes", "recall_knobs",
                     "recall_expand_knobs"):
             values = manifest[key]
             assert values == sorted(values), f"{key} is not sorted"
@@ -114,6 +115,32 @@ class TestMcpToolParity:
     def test_docstring_count_matches(self):
         doc = mcp_srv.__doc__ or ""
         assert f"Tools exposed ({len(_python_mcp_tools())})" in doc
+
+
+class TestMcpSurfaceParity:
+    def test_resources_and_prompts_match_the_manifest(self, manifest):
+        async def offered():
+            return ([str(r.uri) for r in await mcp_srv.mcp.list_resources()],
+                    [t.uriTemplate for t in await mcp_srv.mcp.list_resource_templates()],
+                    [p.name for p in await mcp_srv.mcp.list_prompts()])
+        got = asyncio.new_event_loop().run_until_complete(offered())
+        assert [sorted(names) for names in got] == [
+            manifest[k] for k in ("mcp_resources", "mcp_resource_templates", "mcp_prompts")]
+
+    def test_each_is_declared_and_documented(self, manifest):
+        declared = load("mcp_surface")
+        resources = declared["resources"]
+        assert sorted(resources) == sorted(
+            manifest["mcp_resources"] + manifest["mcp_resource_templates"])
+        assert [u for u, d in resources.items() if d.get("template")] == \
+            manifest["mcp_resource_templates"]
+        assert sorted(declared["prompts"]) == manifest["mcp_prompts"] == sorted(load("mcp_prompts"))
+        for raw in (*resources.values(), *declared["prompts"].values()):
+            assert raw["profile"] == list(PROFILES[-len(raw["profile"]):])
+        doc = mcp_srv.__doc__ or ""
+        assert not [n for n in (*resources, *declared["prompts"]) if n not in doc]
+        assert f"Resources ({len(resources)})" in doc
+        assert f"Prompts ({len(declared['prompts'])})" in doc
 
 
 class TestHttpRouteParity:

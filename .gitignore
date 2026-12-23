@@ -29,18 +29,30 @@ env/
 /journal.log
 /journal-*.log
 /journal-*.log.gz
-/journal-*.log.gz.tmp
+/journal.seq
 /trash.jsonl.gz
 /trash.jsonl.gz.*
-/trash.jsonl.tmp
 /embedder.*.json*
 /entities.*.json*
 /autolinks.*.json*
+/links.*.json*
 /sources.*/
 /wakeup.*.md
 /.write-in-flight.*
-# Atomic writes caught half-way (.<name>.<pid>.<random>.tmp)
-/.*.tmp
+# Locks (by name, so a uv.lock still shows up), writes caught half-way, unreadable files moved aside
+/journal*.lock
+/links.*.lock
+/trash*.lock
+/write.*.lock
+/maintenance*.lock
+/*.tmp
+/*.corrupt-*
+# Backups (directories or .tar), and what a restore moved aside or left half-done
+*.ahkbak
+*.ahkbak.tar
+*.ahkbak.*.partial*
+/*.pre-restore-*
+/*.restoring-*
 # Exports, rebuild backups and reviewed plans: all contain memory text
 /*.ahkai
 /*.plan.json

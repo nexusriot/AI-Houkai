@@ -81,8 +81,7 @@ def supersede(
     """Mark old memory as superseded by new memory."""
     store = ctx.obj["store"]
     try:
-        old = out.resolve_id_prefix(store, old_id)
-        new = out.resolve_id_prefix(store, new_id)
+        old, new = out.resolve_id_prefixes(store, [old_id, new_id])
     except ValueError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
@@ -96,6 +95,9 @@ def restore(
     id: str = typer.Argument(..., help="Memory id or prefix to restore"),
 ) -> None:
     """Undo a supersede (clear the superseded_by marker)."""
+    if ".ahkbak" in id:
+        typer.echo(f"To restore a backup: houkai backup restore {id}", err=True)
+        raise typer.Exit(2)
     store = ctx.obj["store"]
     try:
         full_id = out.resolve_id_prefix(store, id)

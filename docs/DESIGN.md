@@ -1,6 +1,7 @@
 # AI-Houkai — Architecture & Design
 
-> The remote surface (55 MCP tools, 55 HTTP routes) is not a claim, it is
+> The remote surface (58 MCP tools, 58 HTTP routes, 4 MCP resources,
+> 3 resource templates and 6 prompts) is not a claim, it is
 > asserted: [`parity.json`](../parity.json) is the single source of truth and
 > the test suite checks the servers against it (§23).
 
@@ -41,7 +42,9 @@
 33. [Facts](#33-facts)
 34. [Operating Modes: Read-only & Profiles](#34-operating-modes-read-only--profiles)
 35. [Safety Rails](#35-safety-rails)
-36. [Feature Matrix](#36-feature-matrix)
+36. [Quota](#36-quota)
+37. [Feedback](#37-feedback)
+38. [Feature Matrix](#38-feature-matrix)
 
 ---
 
@@ -124,8 +127,9 @@ ai_houkai/                        pip package name: ai-houkai
 ├── transcript_cursor.py          verified offset into a growing transcript
 ├── redact.py                     best-effort credential removal
 ├── llm.py                        build_llm — ollama / openai / anthropic, with consent check
+├── backup.py                     finding, verifying and restoring backups (§19)
 ├── capabilities.py               what each tool may do, read-only and profiles (§34)
-├── data/                         JSON tables: predicates, entities, secrets, capabilities, …
+├── data/                         JSON tables (predicates, entities, capabilities, …) and the OpenCode plugin
 ├── hooks/                        ai-houkai-hook — stdlib only, never opens a store
 ├── memory_system/
 │   ├── __init__.py               exports Memory, MemoryStore, MemoryType,
@@ -143,7 +147,18 @@ ai_houkai/                        pip package name: ai-houkai
 │   │                             FUSIONS, LEXICAL_INDEXES, CONFLICT_POLICIES,
 │   │                             IMPORT_POLICIES, DIRECTIONS,
 │   │                             EXPORT_FORMAT, EXPORT_VERSION
-│   ├── store.py                  MemoryStore + dataclasses + BM25 + conflict
+│   ├── store.py                  MemoryStore: construction, reads and writes; the mixins below add the rest
+│   ├── models.py                 dataclasses, vocabularies, errors (re-exported by store.py)
+│   ├── gateway.py                the only code that changes a row (§4)
+│   ├── recall.py · packing.py    search and ranking; fitting it into a token budget
+│   ├── freshness.py              sees other processes' writes; reloads a failed engine (§19)
+│   ├── links.py · link_index.py  typed links; the index of incoming ones (§12)
+│   ├── conflicts.py              duplicate and contradiction detection (§13)
+│   ├── timeline.py               history, past states, undo, the change feed (§18)
+│   ├── portable.py · backup.py   export, import, rebuild; backing up a whole store (§19)
+│   ├── quota.py · feedback.py    a cap on memories (§36); whether they helped (§37)
+│   ├── embedder_guard.py         one collection, one embedder (§35)
+│   ├── textmath.py               BM25, cosine, tokenising — pure functions
 │   ├── async_store.py            AsyncMemoryStore — coroutine wrapper, single-threaded executor
 │   ├── journal.py                Journal — append-only JSONL audit log
 │   ├── curation.py               merge / versions / tags / find_path / trash (MemoryStore mixin)
@@ -173,7 +188,8 @@ ai_houkai/                        pip package name: ai-houkai
 ├── mcp_server/
 │   ├── __init__.py
 │   ├── gated.py                  offers only what the active mode allows
-│   └── server.py                 FastMCP server — 55 tools
+│   ├── resources.py · prompts.py what a client can attach or start with (§8)
+│   └── server.py                 FastMCP server — 58 tools
 ├── http_server/
 │   ├── __init__.py
 │   └── server.py                 stdlib JSON HTTP/REST server (houkai serve)
@@ -197,21 +213,24 @@ ai_houkai/                        pip package name: ai-houkai
 │       ├── decay.py              houkai prune / purge  (DecayEngine + TTL)
 │       ├── reflect.py            houkai reflect (wraps ReflectionEngine)
 │       ├── maintenance.py        houkai maintenance tick/run/start/stop/status
-│       ├── journal.py            houkai journal tail/show/undo/undo-last
-│       ├── io.py                 houkai export / import / rebuild-vectors / info / backup
+│       ├── journal.py            houkai journal tail/show/undo/undo-last/verify
+│       ├── io.py                 houkai export / import / rebuild-vectors / info
+│       ├── backup.py             houkai backup create / list / verify / restore
+│       ├── quota.py              houkai quota status / plan / evict
+│       ├── feedback.py           houkai feedback
 │       ├── ingest.py             houkai ingest
 │       ├── sources.py            houkai sources list / forget
 │       ├── spool.py              houkai spool status / drain / retry-failed
 │       ├── diary.py              houkai diary write / read, houkai wakeup
 │       ├── entities.py           houkai entities show / add / alias / block / backfill
-│       ├── links.py              houkai links suggest / apply / prune-auto
+│       ├── links.py              houkai links suggest / apply / prune-auto / reindex
 │       ├── topics.py             houkai topics propose / apply
 │       ├── facts.py              houkai fact assert / retract / query / timeline / normalize
 │       ├── serve.py              houkai serve  (HTTP/REST front-end)
 │       ├── stats.py              houkai stats
 │       ├── curation.py           houkai merge / versions / tags / path / trash
-│       ├── timetravel.py         houkai history / state-at / get-at / metrics
-│       ├── eval_cmd.py           houkai eval  (retrieval-quality scoring)
+│       ├── timetravel.py         houkai history / state-at / get-at / metrics / changes
+│       ├── eval_cmd.py           houkai eval / eval harvest  (retrieval-quality scoring)
 │       ├── doctor.py             houkai doctor  (diagnostics / readiness)
 │       ├── tui_cmd.py            houkai tui  (Textual browser)
 │       └── collections.py        houkai collections (group)
@@ -219,8 +238,8 @@ ai_houkai/                        pip package name: ai-houkai
     ├── __init__.py               re-exports ClaudeCodeInstaller, CursorInstaller, OpenCodeInstaller
     ├── common.py                 JSONConfigInstaller base, merge_server_block, verify_server, MEMORY_GUIDE
     ├── claude_code.py            ClaudeCodeInstaller — claude mcp add / ~/.claude.json / .mcp.json
-    ├── cursor.py                 CursorInstaller — patches ~/.cursor/mcp.json
-    └── opencode.py               OpenCodeInstaller — patches ~/.config/opencode/opencode.json
+    ├── cursor.py                 CursorInstaller — patches ~/.cursor/mcp.json and hooks.json
+    └── opencode.py               OpenCodeInstaller — patches ~/.config/opencode/opencode.json, writes the hook plugin
 ```
 
 Import styles:
@@ -274,7 +293,14 @@ class Memory:
     fact_subject:   str
     fact_predicate: str
     fact_object:    str
+    # evidence from feedback (§37), as of fb_at
+    fb_pos:         float
+    fb_neg:         float
+    fb_at:          float
 ```
+
+Each row also carries `links_in`, the links that point at it. It is an index and
+not part of the record, so it is not on the dataclass (§12).
 
 `polarity` plays two roles. Beyond driving `polarity_diff` conflict detection
 (§13 — two non-zero opposite polarities at high similarity flag a
@@ -450,6 +476,18 @@ approximate nearest-neighbour search.  At the scale of a single agent's
 memory (hundreds to low thousands of entries), exact search would also
 be fine — HNSW ensures queries stay fast as collections grow.
 
+### One gateway for writes
+
+Every `collection.add`, `update`, `upsert` and `delete` is made by
+`memory_system/gateway.py`, and a test fails if one appears elsewhere. What must
+hold for all of them is therefore said once: the in-flight marker (§35), the
+embedder check (§35), the lock a backup waits for (§19), the cap (§36) and the
+index of incoming links (§12).
+
+An operation made of several writes, or of a write and its journal entry, is
+marked `@whole`, and a backup sees all of it or nothing. Locks are always taken in
+the order write, trash, journal.
+
 ---
 
 ## 5. Memory Lifecycle
@@ -589,8 +627,9 @@ from what was actually searched.
 ### Formula
 
 ```
-score(m) = importance × exp(−λ × days_since_last_access) × reinforcement
+score(m) = importance × exp(−λ × days_since_last_access) × reinforcement × usefulness
 reinforcement = 1 + frequency_weight × ln(1 + access_count)
+usefulness    = max(0.1, 1 + utility_weight × (2 × utility − 1))
 ```
 
 | Parameter | Default | Effect |
@@ -599,6 +638,7 @@ reinforcement = 1 + frequency_weight × ln(1 + access_count)
 | `min_score` | `0.05` | Prune threshold |
 | `protect_types` | `("procedural",)` | Types immune to pruning |
 | `frequency_weight` | `0.0` | Recall reinforcement strength (0 = off) |
+| `utility_weight` | `0.0` | How much feedback counts (0 = off; §37) |
 
 ![Exponential decay curves for importance 0.90/0.50/0.30 against the 0.05 prune line](resources/decay_curves.png)
 
@@ -847,7 +887,7 @@ embs = [] if raw is None else raw   # safe for numpy arrays
 
 ## 8. MCP Server
 
-`ai_houkai/mcp_server/server.py` uses **FastMCP** to expose 55 tools. Parameters marked `?` are optional; the
+`ai_houkai/mcp_server/server.py` uses **FastMCP** to expose 58 tools. Parameters marked `?` are optional; the
 lists below are the live tool schemas.
 
 **Core tools**
@@ -858,14 +898,15 @@ lists below are the live tool schemas.
 | `remember_many` | `items`, `batch_size?`, `on_conflict?`, `idempotent?` | Batched bulk write (`ceil(N/batch)` encodes) → `{stored, ids}`; `on_conflict=raise` unsupported |
 | `get` | `memory_id` | Fetch one memory by exact id |
 | `edit` | `memory_id`, `text?`, `type?`, `tags?`, `importance?`, `polarity?`, `source?`, `clear_source?`, `expires_at?`, `pinned?`, `trust?`, `valid_from?`, `valid_until?`, `entities?` | Update fields in place, keeping the id; journaled and undoable |
-| `recall` | `query`, `k?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `overfetch?`, `include_superseded?`, `include_expired?`, `explain?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `lexical_index?`, `min_trust?`, `as_of?`, `sanitize_query?`, `entity?`, `entity_weight?`, `context?`, `exclude_tags?` | Semantic or hybrid search → list of memories with `score` (and `explain` when asked) |
-| `recall_pack` | `query`, `token_budget?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `max_items?`, `include_superseded?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `header?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `lexical_index?`, `min_trust?`, `include_pinned?`, `as_of?`, `sanitize_query?`, `fence?`, `entity?`, `entity_weight?`, `context?`, `exclude_tags?` | Token-budgeted context block → `{text, used_tokens, budget, truncated, items, compressed_groups}` |
-| `auto_context` | `task`, `token_budget?`, `max_phrases?`, `mode?`, `min_cosine?`, `touch?`, `header?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `lexical_index?`, `min_trust?`, `sanitize_query?`, `fence?` | Context block from a task description, fanned out over several recall angles |
+| `recall` | `query`, `k?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `overfetch?`, `include_superseded?`, `include_expired?`, `explain?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `lexical_index?`, `min_trust?`, `as_of?`, `sanitize_query?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?` | Semantic or hybrid search → list of memories with `score` (and `explain` when asked) |
+| `recall_pack` | `query`, `token_budget?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `max_items?`, `include_superseded?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `header?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `lexical_index?`, `min_trust?`, `include_pinned?`, `as_of?`, `sanitize_query?`, `fence?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?` | Token-budgeted context block → `{text, used_tokens, budget, truncated, items, compressed_groups}` |
+| `auto_context` | `task`, `token_budget?`, `max_phrases?`, `mode?`, `min_cosine?`, `touch?`, `header?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `lexical_index?`, `min_trust?`, `sanitize_query?`, `fence?`, `utility_weight?` | Context block from a task description, fanned out over several recall angles |
 | `forget` | `memory_id` | Permanently delete one memory |
 | `list_recent` | `limit?`, `include_superseded?`, `include_expired?` | Most recently created memories |
 | `stats` | — | `{count, path, collection}` |
 | `metrics` | — | Runtime counters and recall latency (§22) |
 | `ready` | — | Readiness probe: store reachable, embedder working |
+| `feedback` | `ids`, `signal`, `weight?`, `query?` | Say whether recalled memories were `helpful`, `unhelpful` or `wrong` → `{rated, unknown}` (§37) |
 
 **Linking tools**
 
@@ -929,11 +970,13 @@ lists below are the live tool schemas.
 | `history` | `memory_id` | Full journaled timeline of one memory (§18) |
 | `state_at` | `ts` | Store reconstructed as of `ts` (§18) |
 | `get_at` | `memory_id`, `ts` | One memory as of `ts` (§18) |
-| `undo` | `ts?`, `memory_id?` | Reverse a journaled mutation, the newest by default |
+| `changes` | `since?`, `limit?`, `include?` | What changed after a journal number → `{changes, next, head, reset}` (§18) |
+| `undo` | `ts?`, `memory_id?`, `seq?` | Reverse a journaled mutation, the newest by default |
 | `nuke` | `confirm?` | Delete every memory in the collection; requires the confirm string |
 | `eval_recall` | `cases`, `k?`, `mode?`, `fusion?`, `graph?`, `diversity?`, `dedup_threshold?`, `min_cosine?` | Score retrieval against a gold set, read-only (§28) |
 | `export` | `path`, `include_vectors?`, `include_superseded?`, `type?`, `tag?`, `since?` | Write a `.ahkai` archive |
-| `import` | `path`, `on_conflict?`, `regenerate_vectors?`, `dry_run?` | Read a `.ahkai` archive |
+| `import` | `path`, `on_conflict?`, `regenerate_vectors?`, `dry_run?`, `evict?` | Read a `.ahkai` archive |
+| `backup` | `path?`, `tar?` | Back up the whole store on the server's machine (§19). There is no restore tool: restoring needs the server stopped |
 
 `maintenance_tick` honours the `[maintenance]` schedule from
 `~/.config/ai_houkai/config.toml` — jobs only run when their interval has
@@ -951,6 +994,37 @@ Configuration via environment variables:
 | `AI_HOUKAI_COLLECTION` | `ai_houkai` |
 | `AI_HOUKAI_MCP_PROFILE` | `full` (also `standard`, `core`; §34) |
 | `AI_HOUKAI_READ_ONLY` | off (§34) |
+| `AI_HOUKAI_MAX_MEMORIES` / `AI_HOUKAI_QUOTA_POLICY` | no cap / `reject` (§36) |
+
+### Resources and prompts
+
+Next to the tools, which the model calls, MCP has resources, which a client
+attaches, and prompts, which a user picks.
+
+| Resource | Holds |
+|---|---|
+| `houkai://wakeup` | what a new session starts with (§30) |
+| `houkai://pinned` | the standing instructions |
+| `houkai://recent` | the newest memories |
+| `houkai://stats` | counts, and the quota if there is one |
+| `houkai://memory/{id}` | one memory |
+| `houkai://diary/{agent}` | an agent's latest diary entries |
+| `houkai://facts/{subject}` | what holds about a subject now |
+
+| Prompt | Asks the agent to |
+|---|---|
+| `recall-first` | look in memory before starting a task |
+| `checkpoint-session` | save what this session decided and learned |
+| `remember-decision` | record one decision with its reason |
+| `what-do-you-know` | say what memory holds on a topic |
+| `review-conflicts` | go through contradictions with the user |
+| `curate-topic` | tidy the memories on a topic |
+
+Reading a resource does not touch the memories in it, so a client that refreshes
+one does not keep it from decaying. Text from memory is fenced (§35) and held to
+800 tokens. A prompt quotes no memory; it names the tools to call.
+`data/mcp_surface.json` says which profile offers which, and a prompt whose tools
+the active mode hides is hidden with them.
 
 The `run()` function is the **console-script entry point**:
 
@@ -1175,6 +1249,20 @@ field is `config_path`, not `settings_path`. It shares the file-level
 helpers instead — including `merge_server_block`, which replaced its
 hand-rolled copy of the same read-modify-write.
 
+### Session hooks
+
+`--hooks` and `--remove-hooks` work the same for all three; `HooksFile` in
+`common.py` does the reading, merging and removing for the two JSON formats.
+
+| | Where | What is written |
+|---|---|---|
+| Claude Code | `~/.claude/settings.json` | four hook groups that run `ai-houkai-hook` |
+| Cursor | `~/.cursor/hooks.json` | the same command under Cursor's own event names |
+| OpenCode | `~/.config/opencode/plugins/ai-houkai.js` | a plugin rendered from `data/opencode_plugin.js` |
+
+Only entries that run our command are ever replaced or removed. The plugin file
+carries a marker in its first line, and a file without it is left alone.
+
 ### One memory guide, three wrappers
 
 `common.MEMORY_GUIDE` is the client-agnostic "when to use memory" text.
@@ -1256,16 +1344,16 @@ LLM API  ──►  assistant reply to user
 
 ## 11. Test Architecture
 
-### 2149 tests across 70 files
+### 2495 tests across 83 files
 
 | File | Tests | What it covers |
 |---|---|---|
 | `test_maintenance.py` | 75 | Maintenance scheduler/daemon: tick, run-forever, duration parsing, state history, PID files, dry-run reflect schedule gating, **TTL purge job** (gating, state persistence, disabled); run history keyed per store + collection |
-| `test_http_server.py` | 114 | HTTP/REST API: all endpoints, auth token, 404/405/400/413 handling, keep-alive body-drain, `/health` topology-leak guard, plus `/metrics`, `/purge_expired`, `history`, `state_at`, `get_at`, TTL + `include_expired` + `explain`, POST-`/recall` advanced knobs (`graph` weight + `expand` rerank gating), and `POST /memories/batch` bulk write (`remember_many`), plus the **surface boundaries**: a supplied 0 means zero on every count/depth/budget, a non-integer where an integer is required is 400 rather than truncated, and an empty batch is 200 (it created nothing), plus **browser drive-by protection** (any `Origin` → 403; tokenless servers refuse non-IP/non-localhost `Host`), batch items keeping `trust`/`pinned`/valid-time, `touch` on `/recall_pack` + `/auto_context`, and percent-decoded `DELETE /tags/{tag}` |
+| `test_http_server.py` | 118 | HTTP/REST API: all endpoints, auth token, 404/405/400/413 handling, keep-alive body-drain, `/health` topology-leak guard, plus `/metrics`, `/purge_expired`, `history`, `state_at`, `get_at`, TTL + `include_expired` + `explain`, POST-`/recall` advanced knobs (`graph` weight + `expand` rerank gating), and `POST /memories/batch` bulk write (`remember_many`), plus the **surface boundaries**: a supplied 0 means zero on every count/depth/budget, a non-integer where an integer is required is 400 rather than truncated, and an empty batch is 200 (it created nothing), plus **browser drive-by protection** (any `Origin` → 403; tokenless servers refuse non-IP/non-localhost `Host`), batch items keeping `trust`/`pinned`/valid-time, `touch` on `/recall_pack` + `/auto_context`, and percent-decoded `DELETE /tags/{tag}` |
 | `test_hybrid.py` | 55 | Hybrid retrieval: BM25 pool scoring, `HybridWeights`, blended ranking, link expansion, RRF fusion, MMR diversity & near-duplicate dedup, `min_cosine` gate, `explain` breakdowns, `recency_basis`, multi-hop expansion decay, CJK tokenization |
 | `test_graph_fusion.py` | 19 | Graph-proximity fusion (`HybridWeights.graph`): PPR-lite spread math, weighted/RRF no-op at `graph=0`, hub lift, `explain` graph term; gated expansion (`ExpandSpec.rerank`): respects `k`, dedups, RRF scale-remap doesn't bury primaries, drops un-embeddable nodes, `seen_ids` shielding |
 | `test_pack.py` | 77 | `recall_pack` / `auto_context_pack`: token-budget packing, truncation, custom counter, filters, rank-order preservation, near-duplicate compression, `min_cosine`, and `fanout_queries` (no duplicate fan-out query; a negative `max_phrases` is rejected, not reinterpreted) |
-| `test_validation.py` | 59 | Shared validation layer: store enum vocabularies (incl. `lexical_index`, so the retired `"fts"` spelling errors instead of silently reading as `"pool"`), dangling-link rejection, HTTP body coercion + status codes (400/404, HEAD, non-ASCII auth), clean CLI errors, **zero-means-zero** for `limit`/`depth`/`token_budget`, and blank tags refused by the write path as well as the curation path; blank text refused by `remember` / `remember_many` |
+| `test_validation.py` | 64 | Shared validation layer: store enum vocabularies (incl. `lexical_index`, so the retired `"fts"` spelling errors instead of silently reading as `"pool"`), dangling-link rejection, HTTP body coercion + status codes (400/404, HEAD, non-ASCII auth), clean CLI errors, **zero-means-zero** for `limit`/`depth`/`token_budget`, and blank tags refused by the write path as well as the curation path; blank text refused by `remember` / `remember_many` |
 | `test_cli.py` | 60 | CLI round-trips: remember → list → show → forget → nuke, tag/bump, link/neighbors/unlink, supersede/restore, export/import, stats, prune dry-run, stdin, pack, edit re-embed, interactive conflict resolution, **`--ttl` + `purge`**, `info` applying import's header checks, the store opened **lazily** (so `info` builds none), and the counts that slice locally (`list --limit`, `journal tail -n`, `eval -k`) refusing a negative and honouring a zero; `maintenance tick` exits non-zero when the purge job fails |
 | `test_touch_flush.py` | 13 | Deferred access bumps (`touch_flush_interval`): off by default (each bump written at once); when on, recalls write nothing until a flush, reads (get, list) see the pending bumps, many bumps go out as one write, a touch after the interval flushes, flushes are absolute and safe after edit/forget and idempotent, a failed flush keeps its bumps, `touch()` bumps only what it is given, export flushes and nuke drops them, the interval is validated; the async store takes every sync constructor knob (embedder and reranker were missing) and flushes on close |
 | `test_conflicts.py` | 62 | Conflict/contradiction detection, `on_conflict` policies, supersede/restore, negation heuristic, that a **lapsed** candidate never clashes with a new write, and that a refused `raise` write leaves no row, no journal entry and no metric behind; forgetting/trashing a superseder releases what it superseded, and `restore` hands back only a pin that supersede moved; supersede refuses cycles of any length and a second head (restore first); `find_conflicts(limit=)` keeps the strongest pairs; the whole-store scan's NumPy prefilter gives results identical to the unfiltered scan (threshold-edge pairs kept, fallback when NumPy cannot help, bit-identical cached-norm cosines) |
@@ -1274,19 +1362,19 @@ LLM API  ──►  assistant reply to user
 | `test_reflection.py` | 27 | `ReflectionEngine`: clustering, reflect (dry-run, consolidate, tags, custom summarizer), skips superseded **and lapsed** sources, polarity-cluster separation |
 | `test_async_store.py` | 51 | `AsyncMemoryStore`: coroutine API parity with sync store (incl. `probe_embedding`/`readiness`), executor lifecycle, aclose, plus a mechanical signature check — walking the MRO, so the twelve curation methods inherited from `CurationMixin` are covered too — so a wrapper cannot quietly drop a parameter the sync method gained |
 | `test_summarizers.py` | 24 | `build_summarizer`: spec parsing, ollama/openai/anthropic providers (stubbed), extractive fallback, config + scheduler wiring |
-| `test_journal.py` | 40 | Append-only audit journal: tail/show/undo (incl. restore-after-forget), rotation, actor attribution, store/collection ownership, and archive replay/undo after reopening via canonical path aliases; undo-by-ts picks the closest entry in a batch, undo of a stale supersede is refused, undoing a superseder's remember releases its predecessor; `Journal.tail` reads backwards (same entries as a full read, damaged lines skipped, missing journal empty) |
+| `test_journal.py` | 41 | Append-only audit journal: tail/show/undo (incl. restore-after-forget), rotation, actor attribution, store/collection ownership, and archive replay/undo after reopening via canonical path aliases; undo-by-ts picks the closest entry in a batch, undo of a stale supersede is refused, undoing a superseder's remember releases its predecessor; `Journal.tail` reads backwards (same entries as a full read, damaged lines skipped, missing journal empty) |
 | `test_ingest.py` | 29 | `chunk_text` + `houkai ingest` / `houkai collections` round-trips, and that splitting a long paragraph never loses a short fragment to the noise filter; a runaway sentence is broken at word boundaries and an unbroken blob sliced |
 | `test_ttl.py` | 21 | **Expiry/TTL**: `remember(ttl_seconds/expires_at)`, recall + list hide-expired / `include_expired`, `edit`, `purge_expired` (dry-run, custom now, journaled), serialisation round-trip + migration |
-| `test_vector_index.py` | 20 | **Damaged vector index**: a real store stripped of its HNSW files still counts, lists and exports every memory — `vector_index_ok` detects it, recall refuses to answer rather than reporting a false empty, and `rebuild_vectors` re-embeds from the surviving text; a second rebuild never clobbers the backup a failed one kept; Chroma index failures on query raise `VectorIndexError`, other errors pass through |
+| `test_vector_index.py` | 24 | **Damaged vector index**: a real store stripped of its HNSW files still counts, lists and exports every memory — `vector_index_ok` detects it, recall refuses to answer rather than reporting a false empty, and `rebuild_vectors` re-embeds from the surviving text; a second rebuild never clobbers the backup a failed one kept; Chroma index failures on query raise `VectorIndexError`, other errors pass through; memories missing one by one are found by `unindexed`, reported by `doctor` and re-embedded alone by `repair_vectors`; a backup keeps the vectors that are left |
 | `test_edit.py` | 21 | `MemoryStore.edit()`: in-place update, re-embedding, journaling, undo, no-op detection, async wrapper, CLI edit/tag/bump, HTTP `PATCH` |
 | `test_decay.py` | 26 | `DecayEngine`: score formula, score_all sorting, prune (dry-run, protect, custom now, empty store, routing to the trash, and not counting a row whose removal failed), recall reinforcement (`frequency_weight`) |
 | `test_remember_many.py` | 30 | **Batch write**: `remember_many` input order/field mapping, batched embed (`ceil(N/batch)` `collection.add` calls), one-journal-entry-per-id + per-id undo, validation aborts before any write, `ignore`/`warn`/`supersede` (earlier-wins, no cycle) + `raise` rejected, TTL, async wrapper |
 | `test_mcp_server.py` | 29 | MCP tools in-process: lazy `get_store()` env honoring, `edit` dicts, `maintenance_tick` config, plus `metrics`, `purge_expired`, `history`, `state_at`, `get_at`, TTL + `explain`, and `remember_many` (bulk store, bad-item + `raise` rejection); `maintenance_tick` uses the per-store state file |
 | `test_importance.py` | 18 | `score_importance`: tier matching, modifiers, clamping, store/config wiring |
-| `test_export_import.py` | 48 | Portable `.ahkai` archives: export filters, import conflict policies, dry-run, vector regen, and every shape of **broken archive** (not gzipped, truncated, empty, unparseable header, foreign `format`, future `version`, one bad row) raising one error class without writing anything; import refuses vectors from a different embedder (unless `regenerate_vectors`); hostile rows refused (over-long lines, wrong-dimension vectors even into an empty store, blank text, non-list tags, path-like ids, non-finite numbers); imports read and write per chunk with row-at-a-time outcomes, a failing batched write retried row by row, one dimension probe |
+| `test_export_import.py` | 73 | Portable `.ahkai` archives: export filters, import conflict policies, dry-run, vector regen, and every shape of **broken archive** (not gzipped, truncated, empty, unparseable header, foreign `format`, future `version`, one bad row) raising one error class without writing anything; import refuses vectors from a different embedder (unless `regenerate_vectors`); hostile rows refused (over-long lines, wrong-dimension vectors even into an empty store, blank text, non-list tags, path-like ids, non-finite numbers); imports read and write per chunk with row-at-a-time outcomes, a failing batched write retried row by row, one dimension probe; damaged archives and rows are reported, not fatal |
 | `test_tui.py` | 18 | TUI view models, Navigator stack, Textual pilot runs (list/detail, neighbors, search), parallel-link row collapse |
 | `test_stats_health.py` | 15 | `houkai stats` and `--health` report: decay histogram, at-risk/stale counts, cluster detection, decay-formula alignment with `DecayEngine` (frequency reinforcement) and protected-type exclusion |
-| `test_installers.py` | 45 | Claude Code installer: `claude mcp add` invocation, `~/.claude.json` / `.mcp.json` direct writes, config preservation, atomic `write_json`, side-effect-free import of installers and the MCP server module |
+| `test_installers.py` | 62 | Claude Code installer: `claude mcp add` invocation, `~/.claude.json` / `.mcp.json` direct writes, config preservation, atomic `write_json`, side-effect-free import of installers and the MCP server module; session hooks for Cursor (`hooks.json`) and OpenCode (the plugin): other entries kept, foreign plugin file refused, removal |
 | `test_eval.py` | 22 | Retrieval-quality metrics for `ai_houkai/eval.py`: recall/precision@k, MRR, (n)DCG, the `evaluate()` harness over a gold set |
 | `test_trust.py` | 13 | **Provenance trust** rules: `worst_trust` takes the worst case (so a derived memory cannot launder its sources), `trust_rank` separates an *absent* level — old rows, which read as trusted — from an *unrecognised* one, which fails safe as least-trusted so a hand-edited or future-version row is filtered out rather than crashing a `min_trust` recall (ranked pool and the `include_pinned` lane alike) |
 | `test_recall_filters.py` | 12 | `source`/`since`/`until` metadata filters pushed into ChromaDB `where` clauses |
@@ -1297,38 +1385,51 @@ LLM API  ──►  assistant reply to user
 | `test_dispatch.py` | 24 | `_dispatch_tool` for all three providers × remember / recall / forget / unknown tool |
 | `test_reranker.py` | 7 | **Reranking**: reorders results, promotes below-top-k candidates, per-store + per-call hooks, explain `rerank` block, wrong-length error |
 | `test_metrics.py` | 7 | **Runtime metrics**: op counters (incl. link/unlink/restore/purge mutators), recall-latency recording + p50/p95/p99 percentiles, empty-recall counting, backend count |
-| `test_curation.py` | 71 | **Curation**: `merge` (text join, outgoing-link transfer, **incoming-link re-pointing**, self-merge + missing-id errors, journaling), `versions` from the journal incl. archives, tag list/rename/merge/delete, `find_path` (undirected, depth cap, no-path, trivial), **trash** put/list/restore/purge and the decay-prune routing; merge keeps supersede chains live (a merge into its own superseder is live; rows the absorbed memory superseded re-point at the merged row); merge unions both sides' tags |
+| `test_curation.py` | 76 | **Curation**: `merge` (text join, outgoing-link transfer, **incoming-link re-pointing**, self-merge + missing-id errors, journaling), `versions` from the journal incl. archives, tag list/rename/merge/delete, `find_path` (undirected, depth cap, no-path, trivial), **trash** put/list/restore/purge and the decay-prune routing; merge keeps supersede chains live (a merge into its own superseder is live; rows the absorbed memory superseded re-point at the merged row); merge unions both sides' tags; a damaged trash file is set aside and what can be read of it kept |
 | `test_corpus_lexical.py` | 17 | **Full-corpus lexical recall**: reaches a candidate outside the vector pool, real-cosine (not fabricated) distance for unioned hits, no duplication of a pool member, metadata/superseded/expired filters still applied, short-token skip + probe cap, punctuation safety, the merged pool keeping its embeddings so MMR/dedup still apply, and the Chroma-native `purge_expired` range query |
 | `test_working_set.py` | 70 | **Pinned** tier (packing order, budget interaction, decay exemption), **trust** tier (default, filtering, packer annotation, ingest boundaries), **idempotent** writes (normalised-text content hash, `remember_many`); idempotent writes never match a row whose valid time has ended |
 | `test_mcp_retrieval_knobs.py` | 41 | Every ranking knob reaches MCP `recall`/`recall_pack`/`auto_context` and forwards correctly; omitting them is byte-for-byte the previous behaviour; actual recall/pack results respect trust, expiry and valid time during graph expansion |
-| `test_embed.py` | 39 | **Pluggable embedder**: OpenAI-compatible + Ollama backends against a stub server (auth, batching, out-of-order reindexing, count mismatch, wrapped errors), `build_embedder` spec grammar, credentials never from the spec, the store seam + env var + precedence, `FakeEmbedder` determinism/normalisation, and a full store round-trip with no model; query-embedding cache: one query-path embed per text across collections and for the hybrid corpus pass, via `embed_query` like Chroma, bounded and keyed per embedder |
+| `test_embed.py` | 43 | **Pluggable embedder**: OpenAI-compatible + Ollama backends against a stub server (auth, batching, out-of-order reindexing, count mismatch, wrapped errors), `build_embedder` spec grammar, credentials never from the spec, the store seam + env var + precedence, `FakeEmbedder` determinism/normalisation, and a full store round-trip with no model; query-embedding cache: one query-path embed per text across collections and for the hybrid corpus pass, via `embed_query` like Chroma, bounded and keyed per embedder; the local model is loaded with the first text, once |
 | `test_eval_wiring.py` | 34 | Gold-set parsing (comments, malformed lines, id-prefix resolution, unresolvable id is an error not a zero score), `houkai eval` scores + recorded config + read-only guarantee, the `eval_recall` MCP tool |
 | `test_surface_coverage.py` | 37 | Store capabilities that had no remote surface: MCP + HTTP `undo` (newest / by ts / by memory), `restore`, `subgraph`, guarded `nuke`, `journal`, `export`/`import`, and the CLI `history`/`state-at`/`get-at`/`metrics` commands; collection-scoped HTTP/CLI undo, HTTP graph eligibility in packed context, and import failure atomicity |
 | `test_code_style.py` | 31 | House rules enforced mechanically: no banner comments (trailing rules **and** dash-bookended labels, across .py/.sh/.yml/.toml/Makefile/Dockerfile), no import below module top, plus the detectors' own discrimination cases |
 | `test_docs.py` | 7 | Documented numbers match what they describe: every test module has a row in the table above, every count in it is current, the headline totals and the `needs_model` figure agree with pytest's own collection, and no doc quotes a tool or route count that disagrees with `parity.json` |
 | `test_public_get.py` | 9 | `MemoryStore.get()` as public API: plain read (no touch, no journal), returns superseded/expired, async wrapper, deprecated `_get_by_id` alias, MCP `get` tool |
-| `test_parity.py` | 14 | The remote surface matches `parity.json` — MCP tool list, HTTP routes, recall knobs — and every tool/route appears in its module docstring |
+| `test_parity.py` | 16 | The remote surface matches `parity.json` — MCP tool list, HTTP routes, recall knobs — and every tool/route appears in its module docstring; resources, templates and prompts too |
 | `test_fd_hygiene.py` | 1 | ChromaDB file-descriptor reclamation across many store open/close cycles |
 | `test_autolinks.py` | 18 | Automatic links: ubiquitous and generic names ignored, one shared name only when rare, per-memory budget, stale plans refused, `prune-auto` leaves the user's own links |
-| `test_call_budget.py` | 43 | Database and embedder calls per operation, at two sizes: batch writes, checkpoints, bulk removal, tag renames, graph walks and source removal do not go row by row; bulk removals stay undoable one by one and release what they superseded |
+| `test_call_budget.py` | 59 | Database and embedder calls per operation, at two sizes: batch writes, checkpoints, bulk removal, tag renames, graph walks and source removal do not go row by row; bulk removals stay undoable one by one and release what they superseded; batches cost one embedder request, one database write and one journal write |
 | `test_cards.py` | 30 | Source cards: made and kept current by ingest, linked to chunks, nominate but never answer for them, excluded by tag, removed with the source |
 | `test_context.py` | 24 | Neighbour context: chunks either side by position, merged runs, no touch, trust of a run, superseded and expired neighbours left out |
 | `test_diary.py` | 11 | Diary and `checkpoint`: idempotency key, per-agent reads, near-duplicate skipping |
 | `test_embedder_identity.py` | 25 | Embedder record: written after the first write, mismatch refused before embedding, adoption of old stores, rebuild and moves |
 | `test_entities.py` | 57 | Entity extraction against recorded cases, generic-name filter, user registry, `recall(entity=)`, ranking channel, backfill, export/import |
-| `test_eval_gate.py` | 11 | The committed gold set: five configurations against `baseline.json`, fixture integrity |
-| `test_facts.py` | 59 | Facts: single-valued replacement, retraction, `as_of`, no insertion into the past, normalisation, 10 000 random histories against a model, crash injection |
-| `test_hooks.py` | 33 | `ai-houkai-hook`: what each event queues, always exits 0, imports nothing heavy, `[hooks]` settings |
+| `test_eval_gate.py` | 14 | The committed gold set: five configurations against `baseline.json`, fixture integrity; the feedback weight with agreeing and contradicting signals |
+| `test_facts.py` | 62 | Facts: single-valued replacement, retraction, `as_of`, no insertion into the past, normalisation, 10 000 random histories against a model, crash injection |
+| `test_hooks.py` | 55 | `ai-houkai-hook`: what each event queues, always exits 0, imports nothing heavy, `[hooks]` settings; Cursor and OpenCode against recorded and hand-written payloads, the plugin run under Node |
 | `test_kinds.py` | 22 | Decision / preference / milestone / problem markers against recorded cases |
 | `test_llm.py` | 31 | `build_llm` specs, local-endpoint detection, external consent, JSON reply parsing |
 | `test_profiles.py` | 8 | MCP profiles: what each offers, `core` at most 35 % of the full listing, hidden parameters still accepted |
-| `test_read_only.py` | 35 | Read-only mode over MCP and HTTP: writes hidden and refused, recall leaves no trace |
+| `test_read_only.py` | 37 | Read-only mode over MCP and HTTP: writes hidden and refused, recall leaves no trace |
 | `test_sanitize.py` | 27 | Query sanitiser against recorded cases, and that the remote surfaces apply and report it |
 | `test_sources.py` | 43 | Tracked ingest: unchanged text does nothing, edits keep rows, `on_stale` policies, resume after a crash, removed chunks stay removed |
 | `test_spool.py` | 15 | The hook queue: dedupe key, retries, `failed/`, presence and drain locks |
 | `test_topics.py` | 12 | Topic plans: one topic each, existing topics kept, consent, stale plans refused |
 | `test_transcript_cursor.py` | 16 | The verified cursor: right counts after appends, rewrites, truncation and partial lines |
 | `test_transcripts.py` | 35 | Transcript formats, redaction and the exchange chunker, pinned turn by turn against fixtures |
+| `test_api_surface.py` | 2 | Public names and signatures against a committed snapshot, so moving code between modules cannot change an import |
+| `test_backup.py` | 23 | Backup and restore: contents, checksums, damaged and foreign archives refused, the old store moved aside, moved stores keep history and undo, pruning, no write lost or halved while one runs |
+| `test_change_feed.py` | 41 | Journal numbers and checksums, several processes writing, rotation, 0.40.1 journals, `verify`, `changes()` paging and resets, `GET /changes` waiting |
+| `test_freshness.py` | 13 | **Several processes, one store**: a recall finds what another process wrote, nothing is lost when both save the index, the index is loaded again only for new vectors; a full disk neither hangs the engine nor loses anything (needs `unshare`) |
+| `test_mcp_wire.py` | 1 | Every MCP tool, resource and prompt called through the protocol, not as a function |
+| `test_recall_deleted_rows.py` | 7 | A row deleted by another process between query and read is left out of recall instead of failing it |
+| `test_feedback.py` | 33 | Feedback: evidence, fading, the cap, ranking and decay weights off by default, questions kept only on request, `eval harvest`, every surface |
+| `test_inbound_links.py` | 36 | Incoming links: same answers as the scan after random histories, overflow, writes by an older version, crash between the two ends, reindex |
+| `test_mcp_prompts.py` | 14 | Prompts: arguments, only tools that exist, hidden with the tools they need |
+| `test_mcp_resources.py` | 21 | Resources: budget, fence, no touch, names checked, by profile |
+| `test_quota.py` | 29 | The cap: each policy, order, protected memories, batches all or nothing, import, restore and undo past the cap, 507 and exit code 3 |
+| `test_store_layout.py` | 3 | Module sizes, and that no mixin imports the store |
+| `test_write_gateway.py` | 10 | Every write goes through the gateway; writers and a backup exclude each other, across threads and processes |
 | `test_wakeup.py` | 8 | The session-start block: order, budget, trust floor, project filter |
 
 ### The embedder seam and the fast suite
@@ -1339,7 +1440,7 @@ text into a deterministic unit vector. An autouse `conftest.py` fixture patches
 store built during a test inherits it: the MCP server's lazy store, CLI runs
 under `CliRunner`, the HTTP fixtures, and direct constructions alike.
 
-Exactly **30 tests** are marked `needs_model` and opt back into real
+Exactly **31 tests** are marked `needs_model` and opt back into real
 sentence-transformers, because their assertions depend on genuine semantic
 similarity: conflict thresholds, reflection clustering, and ranking quality.
 Everything else is testing plumbing, where hash vectors are indistinguishable
@@ -1352,7 +1453,7 @@ marker.
 ```bash
 pytest tests/ -q                       # whole unit suite
 pytest tests/ -q -m "not needs_model"  # the fast subset — no torch, no download
-pytest functional_tests -v             # 19 black-box e2e tests (needs an install)
+pytest functional_tests -v             # 21 black-box e2e tests (needs an install)
 ./functional_tests/run.sh              # hermetic container: unit + functional
 ```
 
@@ -1427,7 +1528,26 @@ store.unlink(src_id, dst_id, rel=None)       # rel=None → remove all
 store.neighbors(memory_id, rel=None,
                 direction="both", depth=1)   # BFS, returns [(Memory, rel)]
 store.subgraph(memory_ids, depth=1)          # Graph(nodes, edges)
+store.links_reindex(check=False)             # rebuild the index of incoming links
 ```
+
+### Incoming links
+
+A link is stored on its source, in a string the database cannot search. So each
+destination also lists its incoming links in `links_in`, and "who points here?"
+is one read instead of a scan of the whole collection.
+
+- **The sources remain the truth.** `links_in` can always be built again.
+- **One place maintains it.** The gateway compares the links of every row before
+  and after a write and updates the other ends, so no operation has to remember
+  to. The source is written first: a crash in between leaves a missing index
+  entry, never an invented link.
+- **`links.<key>.json` says the index is complete.** It holds the journal number
+  the index is good for. Without the file, or when an older version has written
+  since, reads fall back to the scan. The maintenance tick builds it for an old
+  store; so does `houkai links reindex`, and `--check` only reports differences.
+- **A row with more than 512 incoming links stops listing them** and is answered
+  by a scan. Its metadata would otherwise outgrow its text.
 
 `rel` must be one of `LINK_RELS` (§3) and `dst_id` must resolve — both are
 validated in the store, so a typo'd relation or a dangling target raises
@@ -1532,6 +1652,7 @@ store.find_conflicts(memory_id=x)            # check one memory
 
 ```
 final = α·cosine + β·BM25_local + γ·recency + δ·importance + ζ·polarity
+        + υ·(2·utility − 1)
 ```
 
 | Weight | Default |
@@ -1542,6 +1663,7 @@ final = α·cosine + β·BM25_local + γ·recency + δ·importance + ζ·polarit
 | δ importance      | 0.10 |
 | ζ polarity_weight | 0.05 |
 | η graph           | 0.00 |
+| υ utility         | 0.00 (experimental, §37) |
 
 ![Hybrid blend weights and a worked candidate ranking](resources/hybrid_weights.png)
 
@@ -1976,21 +2098,24 @@ rejected before a collection is opened, not after.
 | `reflect` | `reflect.py` | `ReflectionEngine.reflect()` |
 | `export` | `io.py` | `store.export()` → `.ahkai` archive |
 | `import` | `io.py` | `store.import_()` ← `.ahkai` archive |
-| `rebuild-vectors` | `io.py` | `store.rebuild_vectors()` — re-embed every memory after an embedder change or index damage |
+| `rebuild-vectors` | `io.py` | `store.rebuild_vectors()` — re-embed every memory after an embedder change or index damage; `--missing` → `store.repair_vectors()`, only those without a vector |
 | `info` | `io.py` | inspect a `.ahkai` archive without importing |
-| `backup` | `io.py` | `shutil.copytree(.chroma → backups/<ts>/)` |
+| `backup` (group) | `backup.py` | create/list/verify/restore — the whole store (§19) |
+| `quota` (group) | `quota.py` | status/plan/evict (§36) |
+| `feedback` | `feedback.py` | `store.feedback()` (§37) |
+| `changes` | `timetravel.py` | `store.changes()`; `--follow` keeps printing (§18) |
 | `stats` | `stats.py` | `store.list_recent()` + Counter; `--health` reuses the engine decay formula (incl. frequency reinforcement) with `decay_rate` / `min_score` / `protect_types` / `frequency_weight` loaded from `[maintenance.decay]` config (overridable via `--decay-rate` / `--frequency-weight`) so its at-risk count matches `prune()` |
 | `metrics` | `timetravel.py` | `store.metrics()` |
 | `history` | `timetravel.py` | `store.history()` — journaled timeline of one memory |
 | `state-at` | `timetravel.py` | `store.state_at()` — every live memory as of a past time |
 | `get-at` | `timetravel.py` | `store.get_at()` — one memory as of a past time |
-| `eval` | `eval_cmd.py` | `ai_houkai.eval.evaluate()` against a JSONL gold set (§28) |
+| `eval` (group) | `eval_cmd.py` | `ai_houkai.eval.evaluate()` against a JSONL gold set (§28); `harvest` makes one from feedback |
 | `doctor` | `doctor.py` | `store.readiness()` + config/embed-dim/journal checks — active embedder probe (latency + dim), embedder-identity check, last-exit check; `--audit` / `--strict` (§35); `--json`; exits non-zero on failure |
 | `ingest` | `ingest.py` | `store.ingest()` / `ingest_transcript()` — tracked, repeatable (§29) |
 | `serve` | `serve.py` | `http_server.serve()` — starts JSON HTTP API on `--host`/`--port`, optional `--token` |
 | `tui` | `tui_cmd.py` | `HoukaiTui` (Textual; needs the `tui` extra) |
 | `maintenance` (group) | `maintenance.py` | `MaintenanceScheduler` — tick/run/start/stop/status |
-| `journal` (group) | `journal.py` | `Journal` — tail/show/undo/undo-last |
+| `journal` (group) | `journal.py` | `Journal` — tail/show/undo/undo-last/verify |
 | `tags` (group) | `curation.py` | list/rename/merge/delete across the collection |
 | `trash` (group) | `curation.py` | put/list/restore/purge — recoverable deletes (§26) |
 | `wakeup` | `diary.py` | `store.wakeup_pack()` (§30) |
@@ -1998,7 +2123,7 @@ rejected before a collection is opened, not after.
 | `spool` (group) | `spool.py` | status/drain/retry-failed — hook jobs (§30) |
 | `diary` (group) | `diary.py` | write/read |
 | `entities` (group) | `entities.py` | show/add/alias/block/backfill (§31) |
-| `links` (group) | `links.py` | suggest/apply/prune-auto (§31) |
+| `links` (group) | `links.py` | suggest/apply/prune-auto (§31), reindex (§12) |
 | `topics` (group) | `topics.py` | propose/apply (§31) |
 | `fact` (group) | `facts.py` | assert/retract/query/timeline/normalize (§33) |
 | `collections` (group) | `collections.py` | Chroma client — list/create/delete/copy (embeddings copied verbatim) |
@@ -2106,6 +2231,11 @@ routes into the trash — without retention the file would grow with every prune
 The sweep is reported as `trash_purged` on the tick result and in the
 one-line summary.
 
+**Two more jobs.** A tick builds the index of incoming links when the collection
+has none (§12; `links_reindex = false` turns that off). With `backup_every` set
+it also backs up the whole store (§19) and keeps the newest `backup_keep` of the
+backups it made itself; those a person made are never pruned.
+
 **Concurrent tickers serialise.** The whole load→run→save cycle holds an
 exclusive `flock` on `<state file>.lock`, so the daemon loop, a cron tick,
 and the MCP tool can share one state file without double-running a job or
@@ -2163,16 +2293,23 @@ Every mutation of the store is appended to a JSONL journal
 One compact JSON object per line:
 
 ```json
-{"ts": 1748284800.123, "op": "supersede", "actor": "reflection",
- "id": "72be7903-…", "scope": "<store-and-collection-sha256>",
- "before": {…}, "after": {…}, "meta": {"new_id": "…"}}
+{"seq":1042,"ts":1748284800.123,"op":"supersede","actor":"reflection",
+ "id":"72be7903-…","before":{…},"after":{…},"meta":{"new_id":"…"},
+ "scope":"<store-and-collection-sha256>","crc":"9f3c01aa"}
 ```
 
+- **seq** — counts up by one across all collections of the store. It is the
+  position to resume from; two entries can share a timestamp, never a number.
+  Entries written before numbering have none
+- **crc** — CRC-32 of the line without it. `houkai journal verify` reports lines
+  that no longer match, numbers that are missing and lines cut short
+
 - **op** — `remember | forget | edit | supersede | restore | link | unlink |
-  import | export | undo | nuke | rebuild_vectors`. Reflection and decay are
+  import | export | undo | nuke | rebuild_vectors | feedback | backup |
+  restore_backup`. Reflection and decay are
   not ops: their work appears as ordinary entries under their actor
 - **actor** — who performed it: `cli` / `mcp` / `http` / `reflection` /
-  `decay` / `curation` / `trash` / `purge` / `ingest` / `import` / `lib`
+  `decay` / `curation` / `trash` / `purge` / `quota` / `ingest` / `import` / `lib`
 - **scope** — SHA-256 of the canonical absolute store path, a NUL separator,
   and collection name (UTF-8). Store-bound journal reads filter ownership
   before timestamp lookup or limits; undo also rejects foreign entries.
@@ -2186,8 +2323,10 @@ One compact JSON object per line:
 
 - **Best-effort writes** — a journal failure is logged, never raised; the
   memory operation itself always wins.
-- **Crash-safe appends** — `O_APPEND` line writes are atomic on POSIX
-  (≤ PIPE_BUF); `read()` skips a truncated trailing line.
+- **Crash-safe appends** — writers take a lock, read the last number and append
+  in one step. A line cut short by a crash is closed off by the next writer and
+  skipped by readers. Without `flock` (Windows) only the writers of one process
+  are kept apart, so a store there should have one.
 - **Size-based rotation** — file size is checked every 256 appends;
   beyond `rotate_mb` (64 MB) the log is gzipped to a timestamped archive,
   and archives older than `keep_days` (90) are pruned.
@@ -2216,6 +2355,24 @@ the entry **closest** to the given time within a 1 ms tolerance (an exact
 match wins, the earliest on a tie). Batch operations (`remember_many`,
 supersede + pin move, merge) write several entries microseconds apart, so
 "first entry in the window" would have reversed a sibling instead.
+
+### The change feed
+
+`store.changes(since)` turns the journal into something another program can
+follow: a cache, a search index, a sync job.
+
+```python
+page = store.changes(since=1042, limit=500)   # ChangePage(changes, next, head, reset)
+```
+
+Each change says what to do: `upsert` (fetch the memory again), `delete`, `link`
+(its edges changed), `signal` (informational) or `reset` (list everything again).
+Carry on from `page.next`. `page.reset` means the feed cannot answer from there —
+the entries were rotated away, or everything was replaced — so list the memories
+first and then apply the page.
+
+`GET /changes?since=&wait=` waits up to 25 s for something new. The waiting
+requests are limited to 16 and hold neither the store nor its lock.
 
 ### History &amp; point-in-time queries
 
@@ -2313,9 +2470,36 @@ format they exchange if the marker is written twice.
 also applies those same two header checks, since its job is to answer "can I
 import this?". Without them any gzipped JSON object was reported as a valid
 archive with a memory count, and a file from a newer writer looked healthy
-right up until the import refused it. `houkai backup` snapshots the raw
-Chroma directory for disaster recovery (orthogonal to `.ahkai`, which is
-portable data).
+right up until the import refused it.
+
+### Backup and restore
+
+An archive moves one collection. A backup is the whole store:
+
+```
+20261223T101500.ahkbak/
+  manifest.json                    counts and SHA-256 of every file; written last
+  collections/<name>.ahkai         each with vectors, superseded and expired rows
+  sidecars/                        journal, trash, ingest records, registry, …
+```
+
+- **One moment.** Every write takes a shared lock on `write.<key>.lock`,
+  and a backup takes all of them exclusively. Operations made of several writes
+  hold it throughout, so a backup never catches one halfway. If a writer does not
+  finish in time the backup raises `BackupBusyError`.
+- **Why not copy Chroma's files**: SQLite and the vector files are only
+  consistent with each other at a moment nothing outside Chroma can name.
+- **Which files belong** is declared once, in `sidecar.SIDECARS`. Files that can
+  be built again (the link index, the wake-up block) are left out, as are locks.
+- **Restore builds beside, then swaps.** `ai_houkai.backup.restore()` checks every
+  checksum, builds the store in its own directory, opens it and counts the rows.
+  Only then is the old one moved to `<store>.pre-restore-<time>/` and the new one
+  moved in. A failure at any step leaves the old store in place.
+- **Moved stores keep their history.** Journal entries are re-scoped to the new
+  path, so undo and history work there. Numbering carries on, and a
+  `restore_backup` entry tells followers of the change feed to start over.
+- **No remote restore.** It replaces the files under a running server, so only
+  the library and the CLI offer it.
 
 ### Rebuilding the vector index
 
@@ -2331,6 +2515,30 @@ archive exists**: it may be the only copy of what the failed run dropped, and
 exporting the now-partial collection over it would lose those memories for
 good. Restore it with `import_(path, on_conflict="overwrite")` or move it aside,
 then retry.
+
+When only some memories have no vector, `unindexed()` lists them, `doctor`
+reports how many there are, and `repair_vectors()`
+(`houkai rebuild-vectors --missing`) embeds just those. Until then no recall
+finds them, though they count and list as usual. An export or backup made
+meanwhile keeps the vectors there are.
+
+### Several processes on one store
+
+An MCP server, the CLI and the client hooks open the same directory, but
+Chroma loads its vector index once per process. Rows written elsewhere are then
+in the database and not in the index: listed, never recalled, and lost from the
+index for good once this process saves its own copy over the other's.
+`freshness.py` prevents that. Before a search or a write it compares the
+journal's size with what this process has seen (one `stat`), reads only the new
+entries, and loads the index again if any of them changed a vector — some
+5–20 ms, and nothing for links, importance or feedback. It needs the journal;
+with `journal_enabled=False` only one process should use a store.
+
+A write that Chroma fails, on a full disk above all, leaves its transaction
+open, and every later call in that process would wait for ever. So the engine
+is loaded again after such a write, and until that works calls raise the
+error instead of hanging. A recall whose access times cannot be written still
+answers.
 
 ---
 
@@ -2371,7 +2579,10 @@ core memory layer, mirroring the project's lean-deps stance (cf. the stdlib
 | `POST /merge` · `GET /memories/{id}/versions` | `merge` (re-points incoming links) / `versions` (§26) |
 | `GET /tags` · `POST /tags/rename` · `POST /tags/merge` · `DELETE /tags/{tag}` | tag curation (§26); `{tag}` is percent-decoded after routing, so `DELETE /tags/my%20tag` strips `my tag` |
 | `GET /trash` · `POST /trash` · `POST /trash/restore` · `POST /trash/purge` | recoverable delete (§26) |
-| `GET /journal?n=&op=&since=` · `POST /undo` | audit-journal tail / reverse a journaled mutation (`{ts?, memory_id?}`) (§18) |
+| `GET /journal?n=&op=&since=` · `POST /undo` | audit-journal tail / reverse a journaled mutation (`{ts?, memory_id?, seq?}`) (§18) |
+| `GET /changes?since=&limit=&include=&wait=` | the change feed (§18); 429 when too many clients are waiting |
+| `POST /feedback` | whether memories helped: `{ids, signal, weight?, query?}` (§37) |
+| `POST /backup` | back up the whole store to a server-side path (§19). Like `/export`, it requires a configured auth token |
 | `POST /ingest` · `GET /sources` · `POST /sources/forget` | tracked ingestion; the body carries the text, never a path (§29) |
 | `POST /checkpoint` · `GET /diary` · `POST /diary` · `GET /wakeup` · `GET /spool` | sessions (§30) |
 | `POST /links/suggest` · `POST /links/apply` | automatic links, in two steps (§31) |
@@ -2445,6 +2656,8 @@ existing one, and `409` only for a real conflict rejection.
   not an IP literal, `localhost` or `*.localhost` (**403**). With a token
   configured any `Host` is accepted — a rebinding page cannot authenticate.
   Behind a reverse proxy that forwards a named `Host`, configure a token.
+- **A full collection.** A write past the cap (§36) is `507` with
+  `{error, used, max, needed}`.
 - **Attribution.** The server sets the store's actor to `"http"`, so journal
   entries from API writes are distinguishable from `cli` / `mcp` / `lib`.
 - **Concurrency.** The server is multi-threaded but serialises all store
@@ -2566,7 +2779,8 @@ knobs (`fusion`, `diversity`, `dedup_threshold`, `min_cosine`, `touch`) and
 nothing noticed, because nothing compared it against a declared surface.
 
 [`parity.json`](../parity.json) at the repo root is now the single source of
-truth for the MCP tool list, the HTTP routes and the recall knobs.
+truth for the MCP tool list, the resources and prompts, the HTTP routes and the
+recall knobs.
 `tests/test_parity.py` asserts against it by introspecting `mcp.list_tools()`
 and the `_ROUTES` table, so a surface added without updating the manifest
 fails the build. The manifest lists are kept sorted and unique (itself
@@ -2626,6 +2840,11 @@ see plain lists, and `store.embedder_name` reports the backend actually in use
 how an embedder swap goes unnoticed until rankings degrade.
 
 ### Packaging consequence
+
+The local model is loaded with the first text to embed, not when a store is
+opened. Loading takes some ten seconds, almost all of it importing torch, and
+most commands never embed. Only `houkai serve` loads it up front, so that no
+caller waits for it.
 
 `sentence-transformers` moved from the core dependencies into a `[local]`
 extra. `pip install ai-houkai` no longer provides an embedder; `[local]`,
@@ -2717,7 +2936,7 @@ and attach to `MemoryStore` as mixin methods.
 
 | Operation | Why it belongs in the store |
 |---|---|
-| `merge(target, other)` | Combines text, transfers outgoing links, and **re-points every incoming link** `x → other` at `x → target`. `forget` does not clean up incoming edges, so without this a merge silently strands every relationship pointing at the absorbed memory. Needs a reverse-link walk. |
+| `merge(target, other)` | Combines text, transfers outgoing links, and **re-points every incoming link** `x → other` at `x → target`. `forget` does not clean up incoming edges, so without this a merge silently strands every relationship pointing at the absorbed memory. |
 | `versions(id)` | Past text states recovered from the journal, including rotated archives. |
 | `list_tags` / `rename_tag` / `merge_tags` / `delete_tag` | There was no tag maintenance anywhere, yet `tag` is a first-class recall filter and tags accumulate typos permanently. |
 | `find_path(a, b)` | BFS over undirected links. The service's version carried a 2000-row cap that "silently returned wrong *no path* results on larger collections" — the class of bug that belongs behind a library API with a real index. |
@@ -2982,7 +3201,7 @@ must never open a store another process has open, and must never break the
 user's session. So it does no memory work at all.
 
 ```
- Claude Code event ──► ai-houkai-hook ──► spool/<key>/ job file
+ client event ───────► ai-houkai-hook ──► spool/<key>/ job file
                        (stdlib only,       │
                         always exits 0)    ▼
         MCP / HTTP server · maintenance tick · houkai spool drain
@@ -2997,13 +3216,38 @@ user's session. So it does no memory work at all.
 | `pre-compact` | Queue a checkpoint and start a background drain |
 | `session-end` | Queue what is unsaved and start a background drain |
 | `session-start` | Print the wake-up snapshot, if it is younger than `wakeup_max_age_days` |
+| `prompt` | Cursor and OpenCode only: note the message, redacted |
+
+### Three clients
+
+`hooks/harness.py` holds one frozen `Harness` per client: what its payload fields
+are called, which of its events are which of ours, and how it wants an answer.
+Nothing else in the hook knows which client it runs under.
+
+| | Claude Code | Cursor | OpenCode |
+|---|---|---|---|
+| Runs the hook | itself | itself | our plugin |
+| Counts messages by | reading the transcript | `prompt` events | `prompt` events |
+| Wake-up block goes to | the session's context | the session's context, 10,000 characters at most | the system prompt |
+| `ingest_transcript` | yes | no | no |
+
+Cursor and OpenCode hand over no transcript that could be counted, so the hook
+keeps a small state file per session: a count and the latest requests. The
+requests go once a checkpoint holds them. The count outlives the end of the
+session, because both clients let a user reopen one, and is removed after 30
+days.
+
+The OpenCode plugin supports the plugin interfaces of versions 1 and 2 from one
+file. It runs the hook without waiting for it, except at session start, and
+skips subagent sessions.
 
 - **The queue** (`ai_houkai/spool.py`) is one file per job. Two `flock` targets,
   `drain.lock` and `presence.lock`, are released by the kernel when their holder
   dies, so nothing stays locked. While a server is present, `houkai spool drain`
   leaves the work to it. A job that fails three times moves to `failed/`, where
   it is kept for 30 days. Unattended draining needs `flock`, so it is POSIX only.
-- **The cursor** (`ai_houkai/transcript_cursor.py`) remembers a byte offset plus
+
+- **The cursor** (`ai_houkai/transcript_cursor.py`, Claude Code only) remembers a byte offset plus
   a hash of the bytes before it. If a client rewrote the file, the hash
   disagrees and the count starts again: slow rather than wrong.
 - **Failures** go to `~/.ai_houkai/hooks.log`, never to the session.
@@ -3126,6 +3370,9 @@ suite compares the two (§23). Three things follow from that one table.
   operations. `core` also describes only everyday parameters; the others are
   still accepted. The point is prompt size: the suite holds `core` to 35 % of
   the full listing.
+- **Resources and prompts** follow the same two switches
+  (`data/mcp_surface.json`). `core` keeps the `wakeup` and `pinned` resources and
+  two prompts.
 - **Annotations**: MCP `readOnlyHint` / `destructiveHint` / `idempotentHint`,
   which clients use to decide what may run without asking.
 
@@ -3160,8 +3407,8 @@ that keep one request within what the database accepts.
 - An import stops at the first call when the embedder is down
   (`EmbeddingError`); a text the embedder refuses (`EmbeddingRefused`) is left
   out and listed in `errors`.
-- A graph walk reads once per hop, plus one metadata pass when it follows
-  incoming links.
+- A graph walk reads once per hop, in either direction. Following incoming links
+  costs one metadata pass more only while they are not indexed (§12).
 
 `tests/test_call_budget.py` counts the calls at two sizes. Still one by one:
 re-ingesting with `on_stale="supersede"`, where each replaced chunk has its own
@@ -3190,10 +3437,66 @@ hook finds it without knowing the store.
 | `wakeup.<key>.md` | the session-start block | rebuilt by the next drain |
 | `entities.<key>.json` | your registry | your corrections |
 | `autolinks.<key>.json` | which links were automatic | they count as yours |
+| `links.<key>.json` | that incoming links are indexed (§12) | reads scan until the next tick rebuilds it |
+| `journal.seq` | the last journal number, for a journal that starts afresh | taken from the journal files |
+| `write.<key>.lock` | nothing; writers and backups lock it | made again |
 
 ---
 
-## 36. Feature Matrix
+## 36. Quota
+
+`MemoryStore(max_memories=N, quota_policy=…)` or `[quota]` caps a collection.
+Decay bounds a store by age; this bounds it by size. Off by default.
+
+| Policy | A write that does not fit |
+|---|---|
+| `reject` | raises `QuotaExceededError`, before anything is embedded |
+| `decay` | moves the memories with the lowest decay score to the trash |
+| `lru` | moves those not recalled for longest |
+
+- **Order**: expired (deleted), superseded, then the policy. Pinned memories,
+  protected types, facts and source cards never go. If too little is left to
+  move, the write is refused.
+- **Room is made in advance.** Choosing what goes reads every row, so an eviction
+  goes down to `headroom` × the cap (0.9) and pays for many writes at once.
+- **A batch is all or nothing**, and does not evict its own rows.
+- **Evictions are ordinary trash moves** by the actor `quota`: in the journal, and
+  restorable. A restore, an undo or a merge may pass the cap rather than fail
+  halfway.
+- **Not a hard limit across processes.** Counting and writing are two steps, so two
+  writers can pass the cap by a batch; the next write corrects it.
+- `import` refuses what does not fit unless told to `evict`.
+
+---
+
+## 37. Feedback
+
+`access_count` says how often a memory came back, not whether it was of use.
+`store.feedback(ids, "helpful" | "unhelpful" | "wrong")` records that.
+
+```
+utility = (fb_pos + 1) / (fb_pos + fb_neg + 2)      0.5 when nobody said anything
+```
+
+- **It fades**, with a half-life of 90 days, and a memory holds at most 20
+  signals' worth. A bounded number of opposite signals therefore turns any verdict
+  around, a mistaken or hostile one included.
+- **`wrong` counts three times** an `unhelpful`, and the reply suggests superseding
+  or forgetting the memory. Nothing is removed by feedback alone.
+- **It changes nothing by itself.** `HybridWeights.utility` and
+  `DecayEngine(utility_weight=)` are 0 by default.
+- **Questions are private.** `query` is kept, in the journal, only with
+  `feedback_log_queries`. `houkai eval harvest` turns those into a gold set.
+
+**Experimental.** On the committed gold set (§28), with simulated feedback that
+agrees with the answers, a weight of 0.05 moves nDCG@5 from 0.931 to 0.936 and MRR
+from 0.948 to 0.961. With feedback that contradicts them, nDCG falls to 0.929. That
+gain is below the 0.02 asked of a recommended setting, and real feedback has not
+been measured. Measure on your own gold set first.
+
+---
+
+## 38. Feature Matrix
 
 One line per shipped capability; the numbered sections above explain the internals.
 
@@ -3229,7 +3532,7 @@ One line per shipped capability; the numbered sections above explain the interna
 | **Context packing** | `recall_pack` — assemble top-ranked memories into a token-budgeted, ready-to-inject block |
 | **Importance auto-assignment** | Heuristic 0–1 scoring from text (instructions > decisions > completions > observations) |
 | **Tracked ingest** | `houkai ingest` — documents and agent transcripts; filing a source again writes only what changed (§29) |
-| **Session hooks** | `ai-houkai-hook` for Claude Code — checkpoints, wake-up context, optional transcripts, through a queue that never opens the store (§30) |
+| **Session hooks** | `ai-houkai-hook` for Claude Code, Cursor and OpenCode — checkpoints, wake-up context, optional transcripts, through a queue that never opens the store (§30) |
 | **Diary & checkpoint** | Per-agent diary and one call that files a session's worth of memories (§30) |
 | **Entities** | Names recorded per memory — filter, optional ranking channel, user registry (§31) |
 | **Automatic links & topics** | Proposed as a plan, applied on request (§31) |
@@ -3242,12 +3545,16 @@ One line per shipped capability; the numbered sections above explain the interna
 | **TUI browser** | `houkai tui` — Textual UI: search, detail pane, link-graph walking |
 | **Scheduled maintenance** | Automatic decay + reflection daemon — cron, foreground loop, or background daemon |
 | **Audit journal** | Append-only JSONL log of every mutation — `journal tail` / `journal show` / `journal undo` |
+| **Change feed** | `changes(since)` over numbered, checksummed journal entries — CLI `--follow`, HTTP long-poll, MCP (§18) |
+| **Backup & restore** | The whole store at one moment, checksummed; restore builds beside and swaps (§19) |
+| **Quota** | A cap per collection: refuse, or evict to the trash by decay or last use (§36) |
+| **Feedback** | Helpful / unhelpful / wrong per memory; optional ranking and decay weight, experimental (§37) |
 | **Portable import/export** | Gzipped `.ahkai` archives with embedded vectors, conflict policies, dry-run |
 | **Recall filters** | Narrow search by `source` provenance and a `since`/`until` creation-time window |
-| **MCP server** | 55 tools for any MCP client (Claude Code, Claude Desktop) |
+| **MCP server** | 58 tools, 4 resources, 3 resource templates and 6 prompts for any MCP client |
 | **HTTP/REST API** | `houkai serve` — stdlib JSON server (remember/recall/pack/links/history/metrics), `/health` + `/ready` probes, optional bearer-token auth |
 | **Diagnostics** | `houkai doctor` — active embedder probe (latency + dim), embedder identity, store/journal checks, `--audit`; `GET /ready` readiness endpoint (200/503, auth-exempt, minimal body, ~5 s cached) |
-| **CLI (`houkai`)** | 40 commands + 12 sub-groups — CRUD, graph, curation, trash, tags, sources, sessions, entities, facts, maintenance, diagnostics, eval, I/O |
+| **CLI (`houkai`)** | 40 commands + 15 sub-groups — CRUD, graph, curation, trash, tags, sources, sessions, entities, facts, maintenance, diagnostics, eval, I/O |
 | **Surface manifest, enforced** | `parity.json` is the single source of truth for the MCP tool list, HTTP routes and recall knobs; the suite asserts the servers against it, so drift fails a build instead of going unnoticed |
 | **Multi-provider** | Claude · OpenAI · Ollama (local) agent examples |
 

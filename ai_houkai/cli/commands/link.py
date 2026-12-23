@@ -24,8 +24,7 @@ def link(
     """Add a directed link src → dst."""
     store = ctx.obj["store"]
     try:
-        src_id = out.resolve_id_prefix(store, src)
-        dst_id = out.resolve_id_prefix(store, dst)
+        src_id, dst_id = out.resolve_id_prefixes(store, [src, dst])
     except ValueError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
@@ -43,8 +42,7 @@ def unlink(
     """Remove link(s) from src to dst."""
     store = ctx.obj["store"]
     try:
-        src_id = out.resolve_id_prefix(store, src)
-        dst_id = out.resolve_id_prefix(store, dst)
+        src_id, dst_id = out.resolve_id_prefixes(store, [src, dst])
     except ValueError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
@@ -98,13 +96,11 @@ def graph(
 ) -> None:
     """Show a subgraph of memories reachable from seed ids."""
     store = ctx.obj["store"]
-    full_ids = []
-    for prefix in ids:
-        try:
-            full_ids.append(out.resolve_id_prefix(store, prefix))
-        except ValueError as e:
-            typer.echo(f"Error: {e}", err=True)
-            raise typer.Exit(1)
+    try:
+        full_ids = out.resolve_id_prefixes(store, ids)
+    except ValueError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
 
     g = store.subgraph(full_ids, depth=depth)
 

@@ -65,6 +65,19 @@ class DiaryMixin:
         wrote the first time. Without a key every call writes, even when the
         text is one the store has seen.
         """
+        mem, new = self._build_diary(agent, entry, topic, project, importance, trust,
+                                     idempotency_key)
+        if new:
+            self._add_built([mem])
+        return mem, new
+
+    def _build_diary(
+        self, agent: str, entry: str, topic: str | None = None, project: str | None = None,
+        importance: float | None = None, trust: TrustLevel = "trusted",
+        idempotency_key: str | None = None,
+    ) -> tuple["Memory", bool]:
+        """The memory for an entry still to be written, or the one written for
+        its *idempotency_key* before."""
         name = _agent_name(agent)
         idem = _idem_key(name, idempotency_key) if idempotency_key else ""
         if idem:
@@ -81,7 +94,6 @@ class DiaryMixin:
         mem = self._build_memory(entry, "episodic", tags, importance,
                                  DIARY_SCHEME + name, trust=trust)
         mem.idem_key = idem
-        self._add_built([mem])
         return mem, True
 
     def diary_read(self, agent: str, *, last_n: int = 10,
@@ -120,24 +132,28 @@ class DiaryMixin:
         if not 0.0 <= dedup_threshold <= 1.0:
             raise ValueError("dedup_threshold must be between 0 and 1")
         out = CheckpointResult()
-        self._checkpoint_items(items, dedup_threshold, out)
-        # Items are judged in bulk, so what each step found is out of order.
-        out.errors.sort(key=lambda e: e["index"])
+        note, refused = None, []
         if diary is not None:
             try:
                 unknown = set(diary) - _DIARY_FIELDS
                 if unknown:
                     raise ValueError(f"unknown diary field(s): {sorted(unknown)}")
                 fields = dict(diary)
-                mem, _ = self.diary_write(fields.pop("agent", ""),
-                                          fields.pop("entry", ""), **fields)
+                mem, new = self._build_diary(fields.pop("agent", ""),
+                                             fields.pop("entry", ""), **fields)
                 out.diary_id = mem.id
+                note = mem if new else None
             except (ValueError, TypeError) as exc:
-                out.errors.append({"index": None, "error": f"diary: {exc}"})
+                refused = [{"index": None, "error": f"diary: {exc}"}]
+        self._checkpoint_items(items, dedup_threshold, out, note)
+        # Items are judged in bulk, so what each step found is out of order.
+        out.errors.sort(key=lambda e: e["index"])
+        out.errors += refused
         return out
 
     def _checkpoint_items(self, items: Iterable[Any], threshold: float,
-                          out: CheckpointResult) -> None:
+                          out: CheckpointResult, note: "Memory | None") -> None:
+        """Store what is new among *items*, and *note* with it."""
         built: list[tuple[int, Any]] = []
         for index, item in enumerate(items):
             try:
@@ -149,8 +165,9 @@ class DiaryMixin:
                                  if m.content_hash not in same}
         scan = list(texts.values())
         # By text rather than by id: a repeated item shares them.
-        vectors = dict(zip([m.content_hash for m in scan],
-                           self._document_vectors([m.text for m in scan]) if scan else ()))
+        embedded = {m.content_hash: m.text for m in [*scan, *([note] if note else [])]}
+        vectors = dict(zip(embedded, self._document_vectors(list(embedded.values()))
+                           if embedded else ()))
         near = {m.content_hash: rows for m, rows in self._nearest_rows(
             scan, {m.id: vectors[m.content_hash] for m in scan})}
 
@@ -183,6 +200,8 @@ class DiaryMixin:
             out.conflicts += [{"id": mem.id, "other_id": c.b.id, "other_text": c.b.text[:200],
                                "similarity": round(c.similarity, 4), "reason": c.reason}
                               for c in found]
+        if note is not None:
+            added.append(note)
         if added:
             self._add_built(added, [vectors[m.content_hash] for m in added])
         self._touch_many(list(touched.values()))

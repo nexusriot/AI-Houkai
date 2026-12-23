@@ -10,6 +10,7 @@ silently strands every relationship that pointed at the absorbed memory.
 from __future__ import annotations
 
 import dataclasses
+import gzip
 import json
 import time
 
@@ -688,6 +689,40 @@ class TestTrashCorruption:
         assert [e.memory_id for e in fake_store.trash_list()] == [a.id]
         assert fake_store.trash_restore(a.id) is not None
         assert fake_store.trash_purge() >= 0
+
+
+@pytest.mark.parametrize("damage", ["cut", "changed", "junk", "not utf-8"])
+def test_what_is_trashed_after_damage_can_be_restored(tmp_path, damage):
+    """It used to be added behind the damage, where no reader gets to: the
+    memory was deleted and its only copy was out of reach."""
+    store = make_store(tmp_path / "s")
+    a, b, c = store.remember_many(["before", "at the damage", "after"])
+    store.trash(a.id)
+    size = store.trash_path.stat().st_size
+    store.trash(b.id)
+    raw = store.trash_path.read_bytes()
+    store.trash_path.write_bytes({
+        "cut": raw[:-9], "junk": b"junk",
+        "changed": raw[:size + 20] + b"\xff\xff\xff" + raw[size + 23:],
+        "not utf-8": raw + gzip.compress(b"\xff\xfe\n")}[damage])
+    store.trash(c.id)
+    store._trash_whole = None               # as another process sees it
+    left = {e.memory_id for e in store.trash_list()}
+    assert c.id in left and (damage == "junk" or a.id in left)
+    assert store.trash_restore(c.id).text == "after"
+    assert len(list(store.trash_path.parent.glob("trash.jsonl.gz.corrupt-*"))) == 1
+
+
+def test_an_undamaged_trash_is_checked_once(tmp_path, monkeypatch):
+    store = make_store(tmp_path / "s")
+    ids = [m.id for m in store.remember_many([f"row {i}" for i in range(4)])]
+    store.trash(ids[0])
+    monkeypatch.setattr(gzip, "open", lambda *a, _r=gzip.open, **k: (
+        opened.append(a[1]), _r(*a, **k))[1])
+    opened: list[str] = []
+    for mid in ids[1:]:
+        store.trash(mid)
+    assert opened == ["at"] * 3
 
 
 # Merge keeps supersede chains live and pointed at the merged row.

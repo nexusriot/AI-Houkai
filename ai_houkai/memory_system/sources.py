@@ -401,6 +401,8 @@ class SourcesMixin:
             return IngestResult(source, status, True, len(todo), len(kept), retired,
                                 len(stale), len(chunks), [], transforms, True)
         self._refuse_if_read_only()
+        now_todo = todo if max_chunks is None else todo[:max_chunks]
+        self._make_room(len(now_todo), keep=rows)
 
         filed_as = {"type": type, "trust": trust, "classify": classify}
         previous = manifest.get("filed_as")
@@ -424,7 +426,6 @@ class SourcesMixin:
             return TYPE_FOR_KIND.get(kind, type), list(dict.fromkeys(
                 [*tags, KIND_TAG + kind]))
 
-        now_todo = todo if max_chunks is None else todo[:max_chunks]
         for start in range(0, len(now_todo), batch_size):
             batch = now_todo[start:start + batch_size]
             mems = []
@@ -440,7 +441,8 @@ class SourcesMixin:
                     # old transcript must not be pruned the hour it is filed.
                     mem.created_at = chunks[i].created_at
                 mems.append(mem)
-            self._add_built(mems)
+            with self._quota_waived():
+                self._add_built(mems)
             for i, mem in zip(batch, mems):
                 placed[i] = _Entry(chunk_hash(mem.text), mem.id, True)
                 entries.append(placed[i])
@@ -454,11 +456,8 @@ class SourcesMixin:
         if previous and previous != filed_as:
             self._refile(kept, chunks, rows, shape, trust)
         moved = [(i, e.id) for i, e in kept if rows[e.id].chunk_index != i]
-        for start in range(0, len(moved), 1000):
-            # Position is bookkeeping, like an access count: not journaled.
-            part = moved[start:start + 1000]
-            self.collection.update(ids=[mid for _, mid in part],
-                                   metadatas=[{"chunk_index": i} for i, _ in part])
+        # Position is bookkeeping, like an access count: not journaled.
+        self._rows_patch({mid: {"chunk_index": i} for i, mid in moved})
         at_index = {i: e.id for i, e in enumerate(placed) if e is not None and e.live}
         self._retire_stale([rows[e.id] for e in stale], on_stale, at_index)
 
@@ -489,17 +488,15 @@ class SourcesMixin:
     def _retire_stale(self, mems: Sequence["Memory"], policy: str,
                       at_index: Mapping[int, str]) -> None:
         if policy == "keep":
-            for start in range(0, len(mems), 1000):
-                part = mems[start:start + 1000]
-                self.collection.update(ids=[m.id for m in part],
-                                       metadatas=[{"chunk_index": -1}] * len(part))
+            self._rows_patch({m.id: {"chunk_index": -1} for m in mems})
             return
-        gone = []
+        gone, replaced = [], []
         for mem in mems:
             if policy == "supersede" and mem.chunk_index in at_index:
-                self.supersede(mem.id, at_index[mem.chunk_index])
+                replaced.append((mem.id, at_index[mem.chunk_index]))
             else:
                 gone.append(mem)
+        self._supersede_pairs(replaced)
         # Parked as untracked memories, so restoring one is not undone by the
         # next ingest.
         self._trash_rows(gone, detach=True)

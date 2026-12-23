@@ -10,13 +10,16 @@ a real provider.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import numpy as np
 import pytest
+from chromadb.utils import embedding_functions
 
 from ai_houkai import embed
 from ai_houkai.embed import (
@@ -30,7 +33,7 @@ from ai_houkai.embed import (
 from ai_houkai.memory_system import MemoryStore
 from ai_houkai.memory_system.store import _get_embed_fn
 from ai_houkai.testing import FakeEmbedder, make_store
-import ai_houkai.memory_system.store as store_mod
+import ai_houkai.memory_system.recall as recall_mod
 
 
 class _StubHandler(BaseHTTPRequestHandler):
@@ -443,13 +446,97 @@ def test_cache_embeds_queries_like_chroma_does(tmp_path, monkeypatch):
 
 
 def test_cache_is_bounded_and_per_embedder(tmp_path, monkeypatch):
-    monkeypatch.setattr(store_mod, "_QUERY_EMB_MAX", 3)
-    store_mod._query_emb_cache.clear()
+    monkeypatch.setattr(recall_mod, "_QUERY_EMB_MAX", 3)
+    recall_mod._query_emb_cache.clear()
     a, b = CountingEmbedder(), CountingEmbedder()
     for i in range(5):
-        store_mod._cached_query_embedding(a, a, f"q{i}")
-    assert len(store_mod._query_emb_cache) == 3
-    store_mod._cached_query_embedding(a, a, "q4")
+        recall_mod._cached_query_embedding(a, a, f"q{i}")
+    assert len(recall_mod._query_emb_cache) == 3
+    recall_mod._cached_query_embedding(a, a, "q4")
     assert a.texts.count("q4") == 1  # served from the cache
-    store_mod._cached_query_embedding(b, b, "q4")
+    recall_mod._cached_query_embedding(b, b, "q4")
     assert b.texts == ["q4"]  # another embedder never gets a's vector
+
+
+def _found(installed: bool):
+    """``find_spec`` as if sentence-transformers were installed, or not."""
+    real = importlib.util.find_spec
+
+    def find_spec(name, package=None):
+        if name == "sentence_transformers":
+            return installed or None
+        return real(name, package)
+    return find_spec
+
+
+@pytest.fixture()
+def model_loads(monkeypatch):
+    """The names of the local models loaded, without loading any."""
+    loads: list[str] = []
+
+    class Model:
+        def __init__(self, model_name):
+            loads.append(model_name)
+            time.sleep(0.05)
+            self._model = self
+
+        def encode(self, texts, **_):
+            return np.array(FakeEmbedder()(texts))
+    monkeypatch.setattr(embed.embedding_functions,
+                        "SentenceTransformerEmbeddingFunction", Model)
+    monkeypatch.setattr(embed.importlib.util, "find_spec", _found(True))
+    local_embedder.cache_clear()
+    monkeypatch.setattr("ai_houkai.memory_system.store.local_embedder", local_embedder)
+    yield loads
+    local_embedder.cache_clear()
+
+
+def test_the_local_model_is_loaded_with_the_first_text(model_loads, tmp_path):
+    """It takes ten seconds, which every `houkai list` used to pay."""
+    path = str(tmp_path / "c")
+    store = MemoryStore(path=path, collection="lazy")
+    assert store.embedder_name == "sentence_transformer" and model_loads == []
+    a, b = store.remember_many(["one thing", "another thing"])
+    assert model_loads == ["all-MiniLM-L6-v2"]
+    store.client.close()
+
+    local_embedder.cache_clear()
+    model_loads.clear()
+    store = MemoryStore(path=path, collection="lazy")
+    store.link(a.id, b.id)
+    store.edit(a.id, importance=0.9)
+    assert len(store.list_recent(5)) == 2 and store.neighbors(b.id, direction="in")
+    store.wakeup_pack()
+    store.export(tmp_path / "e.ahkai")
+    store.trash(b.id)
+    assert model_loads == []
+    assert store.recall("one thing", k=1)[0][0].id == a.id
+    assert model_loads == ["all-MiniLM-L6-v2"]
+    store.client.close()
+
+
+def test_threads_load_the_local_model_once(model_loads):
+    embedder = local_embedder()
+    threads = [threading.Thread(target=embedder, args=(["x"],)) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(model_loads) == 1
+
+
+def test_a_missing_model_library_is_reported_on_opening(monkeypatch):
+    monkeypatch.setattr(embed.importlib.util, "find_spec", _found(False))
+    local_embedder.cache_clear()
+    with pytest.raises(ImportError, match=r"ai-houkai\[local\]"):
+        local_embedder()
+
+
+@pytest.mark.needs_model
+def test_the_local_embedder_is_chromas_own(tmp_path):
+    """Same vectors and the same persisted configuration, so stores made by
+    either open with the other."""
+    chromas = embedding_functions.SentenceTransformerEmbeddingFunction("all-MiniLM-L6-v2")
+    ours = local_embedder("all-MiniLM-L6-v2")
+    assert np.allclose(ours(["some text"]), chromas(["some text"]))
+    assert (ours.name(), ours.get_config()) == (chromas.name(), chromas.get_config())

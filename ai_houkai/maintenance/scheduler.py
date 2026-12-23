@@ -32,7 +32,9 @@ except ImportError:  # non-POSIX platform — ticks run unlocked
     fcntl = None  # type: ignore[assignment]
 
 from ai_houkai.memory_system import DecayEngine, ReflectionEngine
+from ai_houkai.backup import list_backups, prune_backups
 from ai_houkai.maintenance.state import MaintenanceState
+from ai_houkai.memory_system.backup import DEFAULT_DIR, store_id
 from ai_houkai.memory_system.spool_drain import drain
 from ai_houkai.memory_system.wakeup import refresh_snapshot
 from ai_houkai.spool import prune_failed
@@ -84,6 +86,14 @@ class TickResult:
     spool_error: str | None = None
     autolinked: int = 0
     autolink_error: str | None = None
+    # Links found when the index of incoming links was built; None = not built.
+    links_indexed: int | None = None
+    links_error: str | None = None
+    evicted: int = 0            # to get back under a cap
+    quota_error: str | None = None
+    ran_backup: bool = False
+    backup_path: str | None = None   # None when a recent enough one was found
+    backup_error: str | None = None
 
     def summary(self) -> str:
         parts: list[str] = []
@@ -113,6 +123,18 @@ class TickResult:
             parts.append(f"auto-link FAILED: {self.autolink_error}")
         elif self.autolinked:
             parts.append(f"auto-link linked {self.autolinked}")
+        if self.links_error:
+            parts.append(f"link index FAILED: {self.links_error}")
+        elif self.links_indexed is not None:
+            parts.append(f"link index built ({self.links_indexed})")
+        if self.quota_error:
+            parts.append(f"quota FAILED: {self.quota_error}")
+        elif self.evicted:
+            parts.append(f"quota evicted {self.evicted}")
+        if self.backup_error:
+            parts.append(f"backup FAILED: {self.backup_error}")
+        elif self.backup_path:
+            parts.append(f"backup written to {self.backup_path}")
         if self.spool_error:
             parts.append(f"spool FAILED: {self.spool_error}")
         elif self.spool_processed:
@@ -135,7 +157,7 @@ class MaintenanceScheduler:
         Seconds the run_forever loop sleeps between ticks.
     state_path
         Path to the JSON state file (tracks last-run timestamps and totals).
-    decay_rate, min_score, protect_types, frequency_weight
+    decay_rate, min_score, protect_types, frequency_weight, utility_weight
         Forwarded to DecayEngine. ``frequency_weight`` > 0 makes
         frequently-recalled memories resist decay (0 = off).
     min_cluster_size
@@ -158,6 +180,12 @@ class MaintenanceScheduler:
     autolink_apply
         Link memories that share names whenever reflection runs. Off by default:
         the links are otherwise only proposed, for someone to review.
+    links_reindex
+        Index incoming links when a tick finds the collection unindexed.
+    backup_every
+        Seconds between backups of the whole store.  None (default) disables them.
+    backup_keep, backup_dir
+        How many scheduled backups of this store to keep, and where.
     """
 
     def __init__(
@@ -179,10 +207,19 @@ class MaintenanceScheduler:
         summarizer=None,
         wakeup_token_budget: int = 400,
         autolink_apply: bool = False,
+        links_reindex: bool = True,
+        backup_every: int | None = None,
+        backup_keep: int = 7,
+        backup_dir: str = DEFAULT_DIR,
+        utility_weight: float = 0.0,
     ) -> None:
         self.store = store
         self.wakeup_token_budget = wakeup_token_budget
         self.autolink_apply = autolink_apply
+        self.links_reindex = links_reindex
+        self.backup_every = backup_every
+        self.backup_keep = backup_keep
+        self.backup_dir = backup_dir
         self.decay_every = decay_every
         self.reflect_every = reflect_every
         self.purge_every = purge_every
@@ -193,6 +230,7 @@ class MaintenanceScheduler:
         self.min_score = min_score
         self.protect_types = protect_types
         self.frequency_weight = frequency_weight
+        self.utility_weight = utility_weight
         self.min_cluster_size = min_cluster_size
         self.reflect_apply = reflect_apply
         self.reflect_consolidate = reflect_consolidate
@@ -216,6 +254,9 @@ class MaintenanceScheduler:
         result = TickResult()
         # First, so a decay or reflection run sees what the hooks saved.
         self._drain_spool(result)
+        self._index_links(result)
+        # Before anything below deletes what a backup should still hold.
+        self._backup(state, result, t)
 
         if self.decay_every is not None:
             next_at = state.next_run_at(state.last_decay_at, self.decay_every, now=t)
@@ -228,6 +269,7 @@ class MaintenanceScheduler:
                         min_score=self.min_score,
                         protect_types=self.protect_types,
                         frequency_weight=self.frequency_weight,
+                        utility_weight=self.utility_weight,
                     )
                     pruned = engine.prune(now=t)
                     result.decayed = len(pruned)
@@ -301,6 +343,7 @@ class MaintenanceScheduler:
                     result.purge_error = str(exc)
                     logger.exception("Purge run failed: %s", exc)
 
+        self._keep_quota(result)
         state.save(self.state_path)
         try:
             refresh_snapshot(self.store, token_budget=self.wakeup_token_budget)
@@ -315,6 +358,48 @@ class MaintenanceScheduler:
         except Exception as exc:
             result.autolink_error = str(exc)
             logger.exception("Auto-linking failed: %s", exc)
+
+    def _index_links(self, result: TickResult) -> None:
+        if not self.links_reindex:
+            return
+        try:
+            if not self.store.read_only and not self.store.links_status()["indexed"]:
+                result.links_indexed = self.store.links_reindex().edges
+        except Exception as exc:
+            result.links_error = str(exc)
+            logger.exception("Indexing links failed: %s", exc)
+
+    def _backup(self, state: MaintenanceState, result: TickResult, t: float) -> None:
+        if self.backup_every is None or t < state.next_run_at(
+                state.last_backup_at, self.backup_every, now=t):
+            return
+        result.ran_backup = True
+        try:
+            # Each collection has a schedule of its own, and a backup holds all
+            # of them: the first to be due makes it.
+            mine = store_id(self.store.path)
+            recent = [b for b in list_backups(self.backup_dir)
+                      if b.state == "ok" and b.auto and b.store_id == mine
+                      and 0 <= t - b.created_at < self.backup_every]
+            if recent:
+                state.last_backup_at = recent[0].created_at
+                return
+            result.backup_path = str(self.store.backup(self.backup_dir, auto=True).path)
+            state.last_backup_at = t
+            prune_backups(self.backup_dir, self.store.path, self.backup_keep, auto_only=True)
+        except Exception as exc:
+            result.backup_error = str(exc)
+            logger.exception("Backup failed: %s", exc)
+
+    def _keep_quota(self, result: TickResult) -> None:
+        """Writes keep to the cap; this is for one that was lowered since."""
+        try:
+            quota = self.store.quota_status()
+            if quota and quota["policy"] != "reject" and quota["used"] > quota["max"]:
+                result.evicted = len(self.store.evict())
+        except Exception as exc:
+            result.quota_error = str(exc)
+            logger.exception("Eviction failed: %s", exc)
 
     def _drain_spool(self, result: TickResult) -> None:
         try:
@@ -342,6 +427,7 @@ class MaintenanceScheduler:
             try:
                 result = self.tick()
                 if (result.ran_decay or result.ran_reflect or result.ran_purge
+                        or result.links_indexed is not None or result.links_error
                         or result.spool_processed or result.spool_error):
                     logger.info("Tick: %s", result.summary())
             except Exception as exc:

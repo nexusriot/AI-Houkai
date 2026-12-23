@@ -13,7 +13,7 @@ from ai_houkai.memory_system import (
 )
 # The scoring code reads the clock through its own module namespace, so
 # freezing it means swapping the `time` binding the store actually uses.
-from ai_houkai.memory_system import store as store_module
+from ai_houkai.memory_system import recall as recall_module
 
 
 class TestGraphSpread:
@@ -84,7 +84,7 @@ class TestGraphFusionWeighted:
         # flakes — but the claim under test ("graph=0.0 changes nothing") is a
         # property of the scoring function at a fixed instant.
         frozen = time.time()
-        monkeypatch.setattr(store_module, "time", types.SimpleNamespace(
+        monkeypatch.setattr(recall_module, "time", types.SimpleNamespace(
             time=lambda: frozen, perf_counter=time.perf_counter))
         base = store.recall("kubernetes", k=5, mode="hybrid",
                             weights=HybridWeights(), touch=False)

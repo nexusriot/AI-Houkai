@@ -31,6 +31,11 @@ def prune(
         help="Reinforcement: how strongly recall count resists decay (0 = off). "
              "Defaults to [maintenance.decay].frequency_weight.",
     ),
+    utility_weight: Optional[float] = typer.Option(
+        None, "--utility-weight",
+        help="How much feedback on a memory counts (0 = off). "
+             "Defaults to [maintenance.decay].utility_weight.",
+    ),
     apply: bool = typer.Option(False, "--apply", help="Actually delete (default is dry-run)"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
@@ -53,6 +58,7 @@ def prune(
                        else tuple(mcfg.protect_types)),
         frequency_weight=(frequency_weight if frequency_weight is not None
                           else mcfg.frequency_weight),
+        utility_weight=utility_weight if utility_weight is not None else mcfg.utility_weight,
     )
 
     candidates = engine.prune(dry_run=True)

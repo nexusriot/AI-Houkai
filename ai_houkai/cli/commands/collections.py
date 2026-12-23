@@ -19,10 +19,11 @@ from rich.table import Table
 
 from ai_houkai.cli import output as out
 from ai_houkai.embed import as_chroma_embedding_function
-from ai_houkai.memory_system.identity import copy_record, delete_record, load_record
+from ai_houkai.memory_system.identity import copy_record, load_record
 from ai_houkai.memory_system.autolinks import autolinks_path
 from ai_houkai.memory_system.entities import EntityRegistry
 from ai_houkai.memory_system.sources import copy_ledger, delete_ledger
+from ai_houkai.sidecar import inventory
 
 collections_app = typer.Typer(
     name="collections",
@@ -120,9 +121,10 @@ def delete_cmd(
         typer.echo("Aborted.")
         return
     client.delete_collection(name)
-    delete_record(ctx.obj["store"].path, name)
     delete_ledger(ctx.obj["store"].path, name)
-    autolinks_path(ctx.obj["store"].path, name).unlink(missing_ok=True)
+    for sidecar in inventory(ctx.obj["store"].path, [name]):
+        if sidecar.collection:
+            sidecar.path.unlink(missing_ok=True)
     typer.echo(f"Deleted collection {name!r} ({count} memories).")
 
 

@@ -34,12 +34,16 @@ def _decay_score(
     decay_rate: float,
     access_count: int = 0,
     frequency_weight: float = 0.0,
+    utility: float = 0.5,
+    utility_weight: float = 0.0,
 ) -> float:
-    """Mirror DecayEngine.score exactly, including frequency reinforcement."""
+    """Mirror DecayEngine.score exactly, including both adjustments."""
     days = max(0.0, (time.time() - last_accessed) / 86_400.0)
     base = importance * math.exp(-decay_rate * days)
     if frequency_weight:
         base *= 1.0 + frequency_weight * math.log1p(max(0, access_count))
+    if utility_weight:
+        base *= max(0.1, 1.0 + utility_weight * (2.0 * utility - 1.0))
     return base
 
 
@@ -105,13 +109,18 @@ def stats(
         "by_type":          dict(type_counts),
         "top_tags":         dict(tag_counts.most_common(15)),
         "store_size_bytes": store_size,
+        "links":            store.links_status(),
+        "feedback":         store.feedback_status(),
     }
+    quota = store.quota_status()
+    if quota is not None:
+        data["quota"] = quota
 
     if health:
         data["health"] = _compute_health(
             active, stale_days=stale_days, decay_rate=eff_decay_rate,
             min_score=mcfg.min_score, protect_types=tuple(mcfg.protect_types),
-            frequency_weight=eff_freq_weight,
+            frequency_weight=eff_freq_weight, utility_weight=mcfg.utility_weight,
         )
 
     if fmt == "json":
@@ -132,6 +141,7 @@ def _compute_health(
     min_score: float = _DEFAULT_MIN_SCORE,
     protect_types: tuple[str, ...] = _DEFAULT_PROTECT_TYPES,
     frequency_weight: float = 0.0,
+    utility_weight: float = 0.0,
 ) -> dict:
     now       = time.time()
     stale_ts  = now - stale_days * 86_400.0
@@ -142,7 +152,7 @@ def _compute_health(
     # what the engine would actually prune.
     scored = [
         (m, _decay_score(m.importance, m.last_accessed, decay_rate,
-                         m.access_count, frequency_weight))
+                         m.access_count, frequency_weight, m.utility, utility_weight))
         for m in active
     ]
 
@@ -218,6 +228,9 @@ def _render_basic(
         f"([green]{len(active)} active[/], [dim]{len(superseded)} superseded[/])"
     )
     console.print(f"[bold]Size[/]        {store_size / 1024:.1f} KB")
+    if data["feedback"]["rated"]:
+        console.print(f"[bold]Feedback[/]    {data['feedback']['rated']} rated, "
+                      f"mean utility {data['feedback']['mean_utility']:.2f}")
 
     if type_counts:
         t = Table(title="By type", show_header=True, header_style="bold cyan")

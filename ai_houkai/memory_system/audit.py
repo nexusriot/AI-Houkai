@@ -12,6 +12,7 @@ from ai_houkai import spool
 from .autolinks import autolinks_path
 from .cards import CARD_TAG
 from .facts import load_vocabulary
+from .link_index import INBOUND_CAP
 
 if TYPE_CHECKING:
     from .store import Memory, MemoryStore
@@ -98,6 +99,13 @@ def audit(store: "MemoryStore") -> list[AuditCheck]:
         _check("similar_tags", [f"{a} ~ {b}" for a, b in similar_tags(counts)],
                "houkai tags merge <tag to keep> <other tags>", used=bool(counts)),
         *_link_checks(mems, by_id),
+        AuditCheck("link_index", "ok") if store.links_status()["indexed"] else _check(
+            "link_index", ["incoming links are found by reading every memory"],
+            "houkai links reindex", used=any(m.links for m in mems)),
+        _check("widely_linked", [f"{_short(m)}: more than {INBOUND_CAP} incoming links"
+                                 for m in mems if m.inbound_overflow],
+               "nothing to fix: these are answered by reading every memory",
+               used=any(m.links for m in mems)),
         *_source_checks(store, live, by_id),
         *_fact_checks(store),
         _check("stale_auto_links",

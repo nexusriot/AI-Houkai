@@ -42,11 +42,14 @@ import time
 import uuid
 from typing import Any, Callable, Iterable, Literal
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 
 from .facts import FACT_TAG
 from .store import _PREFILTER_SLACK, Memory, MemoryStore, _np
 from .trust import worst_trust
+
+# Summaries stored, and embedded, in one request.
+_WRITE_TOGETHER = 32
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -150,9 +153,19 @@ class ReflectionEngine:
         if groups is None:
             groups = self.clusters()
         created: "list[Memory]" = []
+        pending: list[tuple[dict[str, Any], list[Memory]]] = []
+        # A conflict check or a cap is about each summary on its own.
+        alone = self.store._conflict_policy != "ignore" or self.store._quota_max
+
+        def store_pending() -> None:
+            batch, pending[:] = list(pending), []
+            if batch:
+                created.extend(self._write_summaries(batch, consolidate))
 
         ctx = self.store.as_actor("reflection") if not dry_run else nullcontext()
-        with ctx:
+        # What was summarised is written even if a later summary fails.
+        with ctx, ExitStack() as unwritten:
+            unwritten.callback(store_pending)
             for group in groups:
                 text  = self.summarizer(group)
 
@@ -205,25 +218,33 @@ class ReflectionEngine:
                     )
                     created.append(candidate)
                 else:
-                    new_mem = self.store.remember(
-                        text=text,
-                        type="semantic",
-                        tags=all_tags,
-                        importance=importance,
-                        source="reflection",
-                        trust=trust,
-                        pinned=pinned,
-                    )
-                    created.append(new_mem)
-
-                    if consolidate == "hard":
-                        self.store.forget_many(m.id for m in group)
-                    elif consolidate:
-                        # Soft-delete: supersede + derived_from link
-                        self.store._supersede_many([m.id for m in group], new_mem.id,
-                                                   derived=True)
+                    pending.append(({
+                        "text": text, "type": "semantic", "tags": all_tags,
+                        "importance": importance, "source": "reflection",
+                        "trust": trust, "pinned": pinned}, group))
+                    if alone or len(pending) >= _WRITE_TOGETHER:
+                        store_pending()
 
         return created
+
+    def _write_summaries(self, pending: "list[tuple[dict[str, Any], list[Memory]]]",
+                         consolidate: bool | str) -> "list[Memory]":
+        """Store summaries, embedded together, and retire what they sum up."""
+        store = self.store
+        members = [m.id for _, group in pending for m in group]
+        # Room is made first, and not from the memories being summarised.
+        store._make_room(len(pending), keep=members)
+        with store._quota_waived():
+            if len(pending) == 1:
+                new = [store.remember(**pending[0][0])]
+            else:
+                new = store.remember_many([item for item, _ in pending])
+        if consolidate == "hard":
+            store.forget_many(members)
+        elif consolidate:
+            store._supersede_pairs([(m.id, mem.id) for mem, (_, group) in zip(new, pending)
+                                    for m in group], derived=True)
+        return new
 
     def clusters(self) -> "list[list[Memory]]":
         """Return detected clusters without writing anything (for inspection)."""

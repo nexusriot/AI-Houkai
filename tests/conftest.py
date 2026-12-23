@@ -72,6 +72,12 @@ def _release_chroma_systems():
     _release_chroma_fds()
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--update-api-surface", action="store_true", default=False,
+        help="rewrite tests/fixtures/api_surface.json from the current code")
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",

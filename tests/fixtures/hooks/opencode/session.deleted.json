@@ -1,0 +1,13 @@
+{
+  "id": "evt_2a42e399f001LO3RsEbo3UuBYm",
+  "created": 1798050822559,
+  "type": "session.deleted",
+  "durable": {
+    "aggregateID": "ses_d5bd1dcdcffeHhVbRD4B8YSi7s",
+    "seq": 21,
+    "version": 2
+  },
+  "data": {
+    "sessionID": "ses_d5bd1dcdcffeHhVbRD4B8YSi7s"
+  }
+}

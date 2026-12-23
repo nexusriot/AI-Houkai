@@ -28,8 +28,9 @@ operations that have not yet been wrapped (pass-through via ``run()``)::
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, TypeVar
 
 from .store import (
@@ -55,8 +56,13 @@ from .cards import TopicsFn
 from .diary import CheckpointResult
 from .entities import EntityRegistry
 from .facts import TIMELINE_LIMIT, FactQuery, FactResult
+from .feedback import FeedbackSignal
+from .backup import BackupSummary
 from .journal import JournalEntry
+from .link_index import LinkIndexReport
+from .quota import Eviction
 from .sources import IngestResult, SourceStatus, StalePolicy
+from .timeline import ChangeInclude, ChangePage
 from ai_houkai.llm import LLM
 from ai_houkai.transcripts import NormalizedTranscript
 
@@ -97,6 +103,12 @@ class AsyncMemoryStore:
         allow_embedder_mismatch: bool = False,
         read_only: bool = False,
         unclean_exit: Literal["raise", "report"] = "raise",
+        max_memories: int | None = None,
+        quota_policy: Literal["reject", "decay", "lru"] | None = None,
+        quota_headroom: float = 0.9,
+        quota_protect_types: Collection[str] = ("procedural",),
+        quota_decay: Mapping[str, float] | None = None,
+        feedback_log_queries: bool = False,
     ) -> None:
         self.sync = MemoryStore(
             path=path,
@@ -120,6 +132,12 @@ class AsyncMemoryStore:
             allow_embedder_mismatch=allow_embedder_mismatch,
             read_only=read_only,
             unclean_exit=unclean_exit,
+            max_memories=max_memories,
+            quota_policy=quota_policy,
+            quota_headroom=quota_headroom,
+            quota_protect_types=quota_protect_types,
+            quota_decay=quota_decay,
+            feedback_log_queries=feedback_log_queries,
         )
         # Single thread: ChromaDB (SQLite) is not thread-safe under writes.
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="houkai")
@@ -407,6 +425,7 @@ class AsyncMemoryStore:
         min_trust: TrustLevel | None = None,
         sanitize_query: bool = False,
         fence: bool = False,
+        weights: HybridWeights | None = None,
     ) -> PackResult:
         return await self.run(
             self.sync.auto_context_pack,
@@ -425,7 +444,16 @@ class AsyncMemoryStore:
             min_trust=min_trust,
             sanitize_query=sanitize_query,
             fence=fence,
+            weights=weights,
         )
+
+    async def feedback(self, memory_ids: Iterable[str], signal: FeedbackSignal, *,
+                       weight: float = 1.0, query: str | None = None) -> list[Memory]:
+        """Record whether recalled memories helped — see MemoryStore.feedback."""
+        return await self.run(self.sync.feedback, memory_ids, signal, weight=weight, query=query)
+
+    async def feedback_status(self) -> dict[str, Any]:
+        return await self.run(self.sync.feedback_status)
 
     async def get(self, memory_id: str) -> Memory | None:
         return await self.run(self.sync.get, memory_id)
@@ -534,8 +562,17 @@ class AsyncMemoryStore:
         memory_ids: Iterable[str],
         *,
         depth: int = 1,
+        direction: Literal["out", "in", "both"] = "out",
     ) -> Graph:
-        return await self.run(self.sync.subgraph, memory_ids, depth=depth)
+        return await self.run(self.sync.subgraph, memory_ids, depth=depth,
+                              direction=direction)
+
+    async def links_reindex(self, *, check: bool = False) -> LinkIndexReport:
+        """Index incoming links — see MemoryStore.links_reindex."""
+        return await self.run(self.sync.links_reindex, check=check)
+
+    async def links_status(self) -> dict[str, Any]:
+        return await self.run(self.sync.links_status)
 
     async def find_conflicts(
         self,
@@ -577,8 +614,32 @@ class AsyncMemoryStore:
             since=since,
         )
 
+    async def backup(
+        self,
+        dest: str | Path,
+        *,
+        collections: Iterable[str] | None = None,
+        include_superseded: bool = True,
+        lock_timeout: float = 30.0,
+        lock: bool = True,
+        tar: bool = False,
+        label: str = "",
+        auto: bool = False,
+    ) -> BackupSummary:
+        """Write the whole store to an archive — see MemoryStore.backup."""
+        return await self.run(
+            self.sync.backup, dest, collections=collections,
+            include_superseded=include_superseded, lock_timeout=lock_timeout, lock=lock,
+            tar=tar, label=label, auto=auto)
+
     async def vector_index_ok(self) -> bool:
         return await self.run(self.sync.vector_index_ok)
+
+    async def unindexed(self) -> list[str]:
+        return await self.run(self.sync.unindexed)
+
+    async def repair_vectors(self) -> int:
+        return await self.run(self.sync.repair_vectors)
 
     async def rebuild_vectors(
         self,
@@ -599,6 +660,7 @@ class AsyncMemoryStore:
         on_conflict: Literal["skip", "overwrite", "rename", "error"] = "skip",
         regenerate_vectors: bool = False,
         dry_run: bool = False,
+        evict: bool = False,
     ) -> ImportSummary:
         return await self.run(
             self.sync.import_,
@@ -606,7 +668,23 @@ class AsyncMemoryStore:
             on_conflict=on_conflict,
             regenerate_vectors=regenerate_vectors,
             dry_run=dry_run,
+            evict=evict,
         )
+
+    async def eviction_plan(self, until: int | None = None, *,
+                            keep: Collection[str] = ()) -> list[Eviction]:
+        return await self.run(self.sync.eviction_plan, until, keep=keep)
+
+    async def evict(self, until: int | None = None) -> list[Eviction]:
+        return await self.run(self.sync.evict, until)
+
+    async def quota_status(self) -> dict[str, Any] | None:
+        return await self.run(self.sync.quota_status)
+
+    async def changes(self, since: int = 0, *, limit: int = 500,
+                      include: ChangeInclude = "ids") -> ChangePage:
+        """What happened after a journal number — see MemoryStore.changes."""
+        return await self.run(self.sync.changes, since, limit=limit, include=include)
 
     async def undo(self, entry: JournalEntry) -> bool:
         return await self.run(self.sync.undo, entry)

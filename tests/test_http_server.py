@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socket
 import threading
 import time
 from urllib.error import HTTPError
@@ -166,6 +167,22 @@ class TestHttpServer:
     def test_method_not_allowed(self, server):
         status, _ = _req(server, "DELETE", "/recall")
         assert status == 405
+
+    @pytest.mark.parametrize("method", ["PUT", "OPTIONS", "BREW"])
+    def test_any_other_method_is_refused_in_json(self, server, method):
+        conn = http.client.HTTPConnection(urlsplit(server).netloc)
+        conn.request(method, "/memories", body=b"{}")
+        reply = conn.getresponse()
+        assert reply.headers["Content-Type"] == "application/json"
+        assert "error" in json.loads(reply.read())
+        if method != "BREW":
+            assert reply.status == 405 and reply.headers["Allow"] == "GET, POST"
+        conn.close()
+
+    def test_a_malformed_request_is_refused_in_json(self, server):
+        with socket.create_connection(urlsplit(server).netloc.split(":")) as conn:
+            conn.sendall(b"GET /health HTTP/9.x\r\n\r\n")
+            assert b'{"error"' in conn.recv(4096)
 
     def test_bad_timestamp_is_400(self, server):
         status, body = _req(server, "GET", "/recall?query=x&since=garbage")

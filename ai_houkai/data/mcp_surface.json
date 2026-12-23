@@ -1,0 +1,19 @@
+{
+  "resources": {
+    "houkai://diary/{agent}": {"profile": ["standard", "full"], "template": true},
+    "houkai://facts/{subject}": {"profile": ["standard", "full"], "template": true},
+    "houkai://memory/{id}": {"profile": ["standard", "full"], "template": true},
+    "houkai://pinned": {"profile": ["core", "standard", "full"]},
+    "houkai://recent": {"profile": ["standard", "full"]},
+    "houkai://stats": {"profile": ["standard", "full"]},
+    "houkai://wakeup": {"profile": ["core", "standard", "full"]}
+  },
+  "prompts": {
+    "checkpoint-session": {"profile": ["core", "standard", "full"], "requires": ["checkpoint"]},
+    "curate-topic": {"profile": ["standard", "full"], "requires": ["recall", "supersede", "link"]},
+    "recall-first": {"profile": ["core", "standard", "full"], "requires": ["auto_context"]},
+    "remember-decision": {"profile": ["standard", "full"], "requires": ["remember"]},
+    "review-conflicts": {"profile": ["standard", "full"], "requires": ["find_conflicts", "supersede"]},
+    "what-do-you-know": {"profile": ["standard", "full"], "requires": ["recall", "fact_query"]}
+  }
+}

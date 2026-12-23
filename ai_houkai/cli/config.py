@@ -6,6 +6,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -66,6 +67,13 @@ class MaintenanceConfig:
     trash_ttl_days: float = 30.0
     # Link memories that share names on the reflect schedule, without review.
     autolink_apply: bool = False
+    # Index incoming links once, on the first tick that finds them unindexed.
+    links_reindex: bool = True
+    # Back up the whole store on a schedule. Off unless asked for.
+    backup_every: int | None = None
+    backup_keep: int = 7
+    backup_dir: str = "~/.ai_houkai/backups"
+    utility_weight: float = 0.0     # how much feedback counts in decay (0 = off)
 
 
 def _resolve_importance(value: object) -> float | str:
@@ -134,6 +142,41 @@ def load_llm() -> LLMConfig:
     )
 
 
+def load_quota() -> dict[str, Any]:
+    """The cap on a collection, as arguments for ``MemoryStore``."""
+    table: dict = {}
+    decay: dict = {}
+    if _CONFIG_FILE.exists():
+        with open(_CONFIG_FILE, "rb") as f:
+            raw = tomllib.load(f)
+        table = raw.get("quota", {})
+        decay = raw.get("maintenance", {}).get("decay", {})
+    return {
+        "max_memories": os.environ.get("AI_HOUKAI_MAX_MEMORIES") or table.get("max_memories", 0),
+        "quota_policy": os.environ.get("AI_HOUKAI_QUOTA_POLICY") or table.get("policy", "reject"),
+        "quota_headroom": float(table.get("headroom", 0.9)),
+        "quota_protect_types": tuple(table.get("protect_types", ["procedural"])),
+        # Ranked as the scheduled decay would rank them.
+        "quota_decay": {k: float(decay[k])
+                        for k in ("decay_rate", "frequency_weight", "utility_weight")
+                        if k in decay},
+    }
+
+
+def load_feedback() -> dict[str, bool]:
+    """Whether the questions feedback is about are kept, as an argument for
+    ``MemoryStore``."""
+    env = os.environ.get("AI_HOUKAI_FEEDBACK_LOG_QUERIES")
+    if env:
+        return {"feedback_log_queries": env.lower() in ("1", "true", "yes", "on")}
+    raw: dict = {}
+    if _CONFIG_FILE.exists():
+        with open(_CONFIG_FILE, "rb") as f:
+            raw = tomllib.load(f)
+    # Only a real true counts: agreeing by typo is not agreeing.
+    return {"feedback_log_queries": raw.get("feedback_log_queries") is True}
+
+
 def load_maintenance() -> MaintenanceConfig:
     file_cfg: dict = {}
     if _CONFIG_FILE.exists():
@@ -166,6 +209,7 @@ def load_maintenance() -> MaintenanceConfig:
         min_score=float(decay_cfg.get("min_score", 0.05)),
         protect_types=tuple(decay_cfg.get("protect_types", ["procedural"])),
         frequency_weight=float(decay_cfg.get("frequency_weight", 0.0)),
+        utility_weight=float(decay_cfg.get("utility_weight", 0.0)),
         min_cluster_size=int(reflect_cfg.get("min_cluster_size", 3)),
         reflect_apply=bool(reflect_cfg.get("apply", False)),
         summarizer=os.environ.get("AI_HOUKAI_SUMMARIZER")
@@ -174,4 +218,8 @@ def load_maintenance() -> MaintenanceConfig:
             reflect_cfg.get("consolidate", "soft")
         ),
         autolink_apply=m.get("autolink", {}).get("apply") is True,
+        links_reindex=bool(m.get("links_reindex", True)),
+        backup_every=_resolve_interval(m.get("backup_every")),
+        backup_keep=int(m.get("backup_keep", 7)),
+        backup_dir=os.path.expanduser(str(m.get("backup_dir", _HOUKAI_DIR / "backups"))),
     )

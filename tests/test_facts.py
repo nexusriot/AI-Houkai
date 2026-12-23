@@ -118,6 +118,17 @@ class Row:
         self.importance, self.trust = 0.5, "trusted"
 
 
+class facts_nullcontext:
+    def __init__(self, *_):
+        pass
+
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
 class Books(facts.FactsMixin):
     """Facts over a list, so thousands of histories take seconds."""
 
@@ -134,6 +145,11 @@ class Books(facts.FactsMixin):
     def _build_memory(self, text, type, tags, importance, source, *, valid_from, **kw):
         return Row(len(self.rows), "", "", "", valid_from)
 
+    def _make_room(self, n, keep=()):
+        pass
+
+    _quota_waived = _write_lock = facts_nullcontext
+
     def _add_built(self, mems):
         self.rows += mems
 
@@ -148,17 +164,13 @@ class Books(facts.FactsMixin):
             setattr(row, name, value)
         return row
 
-    def supersede(self, old, new):
-        assert old != new and not self.get(old).superseded_by
-        self.get(old).superseded_by, self.get(old).superseded_at = new, T0
+    def _end_facts(self, rows, ts):
+        return [self.edit(r.id, valid_until=ts).id for r in rows]
 
-
-class facts_nullcontext:
-    def __enter__(self):
-        return None
-
-    def __exit__(self, *exc):
-        return False
+    def _supersede_many(self, olds, new):
+        for old in olds:
+            assert old != new and not self.get(old).superseded_by
+            self.get(old).superseded_by, self.get(old).superseded_at = new, T0
 
 
 def check_history(book, ts):
@@ -208,7 +220,7 @@ class Crash(RuntimeError):
     pass
 
 
-@pytest.mark.parametrize("step", ["edit", "supersede"])
+@pytest.mark.parametrize("step", ["_end_facts", "_supersede_many"])
 @pytest.mark.parametrize("dated", [True, False])
 def test_repeating_after_a_crash_finishes_the_job(store, monkeypatch, step, dated):
     old = store.fact_assert("api", "owns", "Ana", valid_from=T0).memory
@@ -496,3 +508,47 @@ def test_a_subject_is_found_however_its_words_are_joined(store, asked):
     assert objects(res.active) == ["team-core"]
     assert store.fact_query("billing").candidates == []
     assert store.fact_query("- -").active == []
+
+
+def test_a_retraction_or_a_plan_is_one_write_whatever_its_size(store, monkeypatch):
+    for i in range(12):
+        store.fact_assert("api", "listens_on", f"port {i}", single_valued=False,
+                          valid_from=T0 + i, importance=i / 20)
+    plan = {"kind": "facts", "facts": [
+        {"id": m.id, "new_predicate": "serves_on", "new_object": m.fact_object}
+        for m in store.fact_query("api").active]}
+    calls = []
+    for name in ("add", "update", "get"):
+        real = getattr(type(store.collection), name)
+        monkeypatch.setattr(type(store.collection), name, lambda self, *a, _r=real, _n=name, **k: (
+            calls.append(_n), _r(self, *a, **k))[1])
+    assert store.apply_fact_normalize(plan, force=True) == {"applied": 12, "stale": 0}
+    assert calls.count("add") == 1 and calls.count("update") == 1
+    calls.clear()
+    assert store.fact_retract("api", "serves_on") == 12
+    assert calls == ["get", "update"]
+    assert store.fact_query("api").active == []
+    assert len(store.fact_timeline("api")) == 24
+
+
+def test_a_plan_restating_two_facts_alike_adds_one(store):
+    a = store.fact_assert("api", "listens_on", "8080", single_valued=False, valid_from=T0,
+                          importance=0.2).memory
+    b = store.fact_assert("api", "bound_to", "8080", single_valued=False, valid_from=T0,
+                          importance=0.9).memory
+    assert store.apply_fact_normalize({"kind": "facts", "facts": [
+        {"id": m.id, "new_predicate": "port", "new_object": "8080"} for m in (a, b)]},
+        force=True) == {"applied": 2, "stale": 0}
+    (only,) = store.fact_query("api").active
+    assert (only.fact_predicate, only.importance) == ("port", 0.9)
+    entry = store.journal.tail(1)[0]
+    assert store.undo(entry), "each step can still be undone alone"
+
+
+def test_a_full_store_does_not_evict_the_fact_being_replaced(tmp_path):
+    store = make_store(tmp_path / "full", max_memories=5, quota_policy="lru")
+    old = store.fact_assert("api", "owns", "Ana", valid_from=T0).memory
+    for i in range(4):
+        store.remember(f"filler {i}")
+    res = store.fact_assert("api", "owns", "Ben")
+    assert res.closed == [old.id] and store.count() <= 5

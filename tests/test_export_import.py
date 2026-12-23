@@ -7,10 +7,13 @@ import json
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from ai_houkai.cli.main import app
 from ai_houkai.memory_system import EXPORT_FORMAT, EXPORT_VERSION, MemoryStore
 from ai_houkai.memory_system import ImportConflictError
-from ai_houkai.testing import FakeEmbedder
+from ai_houkai.testing import FakeEmbedder, make_store
+import ai_houkai.memory_system.portable as portable_mod
 import ai_houkai.memory_system.store as store_mod
 
 def _new_store(tmp_path: Path, name: str = "t") -> MemoryStore:
@@ -614,7 +617,7 @@ def _archive(path, store, rows, *, with_vectors=True):
 
 def test_an_oversized_line_is_refused_before_parsing(store, tmp_path, monkeypatch):
     store.remember("one row")
-    monkeypatch.setattr(store_mod, "IMPORT_MAX_LINE_CHARS", 1000)
+    monkeypatch.setattr(portable_mod, "IMPORT_MAX_LINE_CHARS", 1000)
     arc = _archive(tmp_path, store, lambda rows: rows + [" " * 5000])
     with pytest.raises(ImportError, match="longer than"):
         store.import_(arc, on_conflict="skip")
@@ -729,8 +732,9 @@ def test_import_batches_reads_and_writes(tmp_path, monkeypatch):
     calls = _count_collection_calls(dst, monkeypatch)
     out = dst.import_(str(tmp_path / "x.ahkai"))
     assert out.imported == 40 and not out.errors
-    # dimension read + one existence read for the chunk; one add for all rows
-    assert calls["get"] <= 2 and calls["add"] == 1 and calls["upsert"] == 0
+    # dimension read + one existence read for the chunk + one pass to index
+    # incoming links; one add for all rows
+    assert calls["get"] <= 3 and calls["add"] == 1 and calls["upsert"] == 0
     assert dst.count() == 41
 
 
@@ -741,7 +745,7 @@ def test_import_overwrite_restore_is_two_calls_per_chunk(tmp_path, monkeypatch):
     calls = _count_collection_calls(s, monkeypatch)
     out = s.import_(str(tmp_path / "x.ahkai"), on_conflict="overwrite")
     assert out.overwritten == 30 and out.imported == 0 and not out.errors
-    assert calls["upsert"] == 4 and calls["get"] <= 5 and calls["add"] == 0
+    assert calls["upsert"] == 4 and calls["get"] <= 6 and calls["add"] == 0
 
 
 def test_import_into_an_empty_store_probes_the_embedder_once(tmp_path):
@@ -811,3 +815,43 @@ def test_a_failing_batched_write_is_retried_row_by_row(tmp_path, monkeypatch):
     assert dst.count() == 4 and dst.get(poison) is None
     journaled = [e.id for e in dst.journal.read() if e.op == "import"]
     assert sorted(journaled) == sorted(r["id"] for r in rows if r["id"] != poison)
+
+
+@pytest.mark.parametrize("on_conflict", ["skip", "error", "rename", "overwrite"])
+@pytest.mark.parametrize("row", ["5", "[]", "null", '"text"', '{"text": "x", "meta": [1]}'])
+def test_a_row_of_the_wrong_shape_does_not_stop_the_others(tmp_path, on_conflict, row):
+    source, target = make_store(tmp_path / "a"), make_store(tmp_path / "b")
+    source.remember_many(["one", "two"])
+    source.export(tmp_path / "x.ahkai")
+    header, *rows = gzip.open(tmp_path / "x.ahkai", "rt").read().splitlines()
+    with gzip.open(tmp_path / "y.ahkai", "wt") as f:
+        f.write("\n".join([header, row, *rows]))
+    result = target.import_(tmp_path / "y.ahkai", on_conflict=on_conflict)
+    assert (result.imported, len(result.errors), target.count()) == (2, 1, 2)
+
+
+@pytest.mark.parametrize("header", ["[]", "5", "null"])
+def test_a_header_of_the_wrong_shape_is_not_an_export(tmp_path, header):
+    with gzip.open(tmp_path / "x.ahkai", "wt") as f:
+        f.write(header + "\n")
+    with pytest.raises(ImportError):
+        make_store(tmp_path / "a").import_(tmp_path / "x.ahkai")
+
+
+def test_an_archive_changed_in_the_middle_is_refused_whole(tmp_path):
+    source, target = make_store(tmp_path / "a"), make_store(tmp_path / "b")
+    source.remember_many([f"row {i} {i * 7919}" for i in range(50)])
+    source.export(tmp_path / "x.ahkai")
+    raw = bytearray((tmp_path / "x.ahkai").read_bytes())
+    raw[len(raw) // 2:len(raw) // 2 + 8] = b"\xff" * 8
+    (tmp_path / "x.ahkai").write_bytes(raw)
+    with pytest.raises(ImportError):
+        target.import_(tmp_path / "x.ahkai")
+    assert target.count() == 0
+
+
+def test_cli_import_names_a_missing_file_before_asking(tmp_path):
+    res = CliRunner().invoke(
+        app, ["--store", str(tmp_path / "c"), "import", str(tmp_path / "absent.ahkai")])
+    assert res.exit_code == 1 and "no such file" in res.output
+    assert "Import from" not in res.output

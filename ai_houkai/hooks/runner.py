@@ -17,9 +17,9 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
-from ai_houkai.hooks.checkpoint import FOLD_RECIPE, checkpoint_entry, fold_messages
+from ai_houkai.hooks.checkpoint import add_prompt, checkpoint_entry
 from ai_houkai.hooks.config import HooksConfig, home_dir, load_all
-from ai_houkai.hooks.harness import HARNESSES, HookInput, parse_input
+from ai_houkai.hooks.harness import HARNESSES, Harness, HookInput, parse_input
 from ai_houkai.hooks.spawn import spawn_drain
 from ai_houkai.spool import enqueue, read_snapshot
 from ai_houkai.transcript_cursor import Cursor, advance, load_cursor, save_cursor
@@ -27,6 +27,7 @@ from ai_houkai.transcripts import project_from_cwd
 
 LOG_BYTES = 1024 * 1024
 STDIN_BYTES = 4 * 1024 * 1024
+STATE_DAYS = 30        # how long an idle session keeps its message count
 
 
 class Context(NamedTuple):
@@ -36,6 +37,10 @@ class Context(NamedTuple):
     hook: HookInput
 
     @property
+    def harness(self) -> Harness:
+        return HARNESSES[self.hook.harness]
+
+    @property
     def session(self) -> str:
         """The host's session id, or a stand-in derived from the file."""
         return self.hook.session_id or hashlib.sha256(
@@ -43,7 +48,9 @@ class Context(NamedTuple):
 
     @property
     def cursor_path(self) -> Path:
-        name = hashlib.sha256(self.hook.transcript.encode()).hexdigest()[:24]
+        key = self.hook.transcript if self.harness.messages == "transcript" \
+            else f"{self.hook.harness}:{self.hook.session_id}"
+        name = hashlib.sha256(key.encode()).hexdigest()[:24]
         return home_dir() / "hook_state" / f"{name}.cursor.json"
 
 
@@ -57,12 +64,22 @@ def log(message: str) -> None:
         f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message.rstrip()}\n")
 
 
+def _load_state(ctx: Context) -> Cursor | None:
+    """The session's message count and latest prompts; None when unknown."""
+    if ctx.harness.messages == "transcript":
+        return _read_transcript(ctx)
+    if not ctx.hook.session_id:
+        return None
+    cursor = load_cursor(ctx.cursor_path)
+    return cursor if cursor and cursor.recipe == ctx.harness.fold_recipe else None
+
+
 def _read_transcript(ctx: Context) -> Cursor | None:
     if not os.path.isfile(ctx.hook.transcript):
         return None
     before = load_cursor(ctx.cursor_path)
-    cursor, outcome = advance(ctx.hook.transcript, before, fold_messages,
-                              recipe=FOLD_RECIPE)
+    cursor, outcome = advance(ctx.hook.transcript, before, ctx.harness.fold,
+                              recipe=ctx.harness.fold_recipe)
     if outcome != "ok" and before is not None:
         # The count starts over with the file; what was saved stays saved.
         cursor.state["last_save"] = min(before.state.get("last_save", 0),
@@ -85,7 +102,11 @@ def _save(ctx: Context, cursor: Cursor) -> int:
             "topic": None,
             "idempotency_key": key,
         }, dedupe_key=f"checkpoint:{key}")
-    if ctx.cfg.ingest_transcript:
+    if ctx.cfg.ingest_transcript and ctx.harness.messages != "transcript":
+        if not cursor.state.get("ingest_noted"):
+            log(f"ingest_transcript is not supported for {ctx.hook.harness}; skipped")
+            cursor.state["ingest_noted"] = True
+    elif ctx.cfg.ingest_transcript:
         enqueue(ctx.store_path, ctx.collection, "transcript", {
             "path": os.path.abspath(ctx.hook.transcript),
             "format_hint": ctx.hook.harness,
@@ -96,10 +117,19 @@ def _save(ctx: Context, cursor: Cursor) -> int:
     return count
 
 
+def _on_prompt(ctx: Context) -> dict[str, Any]:
+    # A host with a transcript has the prompt there already.
+    if ctx.harness.messages == "event" and ctx.hook.session_id and ctx.hook.prompt.strip():
+        cursor = _load_state(ctx) or Cursor(ctx.harness.fold_recipe)
+        add_prompt(cursor.state, ctx.hook.prompt)
+        save_cursor(ctx.cursor_path, cursor)
+    return {}
+
+
 def _on_stop(ctx: Context) -> dict[str, Any]:
     if ctx.hook.reentered:
         return {}
-    cursor = _read_transcript(ctx)
+    cursor = _load_state(ctx)
     if cursor is None:
         return {}
     saved = 0
@@ -108,21 +138,38 @@ def _on_stop(ctx: Context) -> dict[str, Any]:
     # Last: a job queued twice is dropped by its key, one never queued is lost.
     save_cursor(ctx.cursor_path, cursor)
     if saved and ctx.cfg.toast:
-        return {"systemMessage": f"memory checkpoint saved ({saved} messages)"}
+        return {"toast": f"memory checkpoint saved ({saved} messages)"}
     return {}
 
 
+def _forget_prompts(ctx: Context, cursor: Cursor) -> None:
+    """End a session counted here. The count stays: a chat that is reopened
+    would otherwise reach 15 again and be taken for the checkpoint it had."""
+    cursor.state["recent"] = []
+    save_cursor(ctx.cursor_path, cursor)
+    oldest = time.time() - STATE_DAYS * 86400
+    for path in ctx.cursor_path.parent.glob("*.cursor.json"):
+        try:
+            if path.stat().st_mtime < oldest:
+                path.unlink()
+        except FileNotFoundError:
+            pass                       # another session's hook got there first
+
+
 def _on_session_end(ctx: Context) -> dict[str, Any]:
-    cursor = _read_transcript(ctx)
+    cursor = _load_state(ctx)
     if cursor is not None and cursor.state.get("count", 0) > cursor.state.get("last_save", 0):
         _save(ctx, cursor)
-    ctx.cursor_path.unlink(missing_ok=True)
+    if ctx.harness.messages == "transcript":
+        ctx.cursor_path.unlink(missing_ok=True)
+    elif cursor is not None:
+        _forget_prompts(ctx, cursor)
     spawn_drain(ctx.store_path, ctx.collection)
     return {}
 
 
 def _on_pre_compact(ctx: Context) -> dict[str, Any]:
-    cursor = _read_transcript(ctx)
+    cursor = _load_state(ctx)
     if cursor is not None and cursor.state.get("count", 0):
         _save(ctx, cursor)
         save_cursor(ctx.cursor_path, cursor)
@@ -135,13 +182,11 @@ def _on_session_start(ctx: Context) -> dict[str, Any]:
         return {}
     text = read_snapshot(ctx.store_path, ctx.collection,
                          max_age=ctx.cfg.wakeup_max_age_days * 86400)
-    if not text:
-        return {}
-    return {"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                   "additionalContext": text}}
+    return {"context": text} if text else {}
 
 
 EVENTS: dict[str, Callable[[Context], dict[str, Any]]] = {
+    "prompt": _on_prompt,
     "stop": _on_stop,
     "session-end": _on_session_end,
     "pre-compact": _on_pre_compact,
@@ -149,30 +194,42 @@ EVENTS: dict[str, Callable[[Context], dict[str, Any]]] = {
 }
 
 
-def handle(event: str, harness: str, payload: dict[str, Any]) -> dict[str, Any]:
-    cfg, store_path, collection = load_all()
+def handle(event: str, harness: str, payload: dict[str, Any], *,
+           store: str | None = None, collection: str | None = None) -> dict[str, Any]:
+    """What this event has to say, before it is put in the host's words."""
+    cfg, store_path, name = load_all()
     if not cfg.enabled:
         return {}
-    return EVENTS[event](Context(cfg, store_path, collection,
-                                 parse_input(harness, payload)))
+    return EVENTS[event](Context(
+        cfg, os.path.expanduser(store) if store else store_path,
+        collection or name, parse_input(harness, payload)))
 
 
 def main(argv: list[str] | None = None) -> int:
     answer: dict[str, Any] = {}
+    args = None
     try:
         parser = argparse.ArgumentParser(prog="ai-houkai-hook", exit_on_error=False)
         parser.add_argument("--event", choices=EVENTS, required=True)
         parser.add_argument("--harness", choices=HARNESSES, default="claude-code")
+        parser.add_argument("--store", help="store directory (default: AI_HOUKAI_PATH, "
+                                            "then config.toml)")
+        parser.add_argument("--collection", help="collection (default: "
+                                                 "AI_HOUKAI_COLLECTION, then config.toml)")
         args = parser.parse_args(argv)
         payload = json.loads(sys.stdin.buffer.read(STDIN_BYTES) or b"{}")
         if not isinstance(payload, dict):
             raise ValueError("the hook payload is not a JSON object")
-        answer = handle(args.event, args.harness, payload)
+        answer = handle(args.event, args.harness, payload,
+                        store=args.store, collection=args.collection)
     except (Exception, SystemExit):  # noqa: BLE001 — see the module docstring
         try:
             log(traceback.format_exc())
         except OSError:
             pass
+    if args is not None:
+        # Outside the try: Cursor waits for "continue" whatever happened above.
+        answer = HARNESSES[args.harness].render(args.event, answer)
     print(json.dumps(answer, ensure_ascii=False))
     return 0
 

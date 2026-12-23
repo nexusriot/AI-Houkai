@@ -37,6 +37,7 @@ They also lock in specific regressions:
 | `test_cli_rejects_every_shape_of_broken_archive` | a gzip failure escaping as `OSError` — the command catches `ImportError`, so a plain `.json` printed a traceback panel where every sibling corruption printed one line |
 | `test_cli_info_refuses_a_file_import_would_refuse` | `info` reporting "memories on disk: N" for a file that is not an ai-houkai export |
 | `test_cli_info_opens_no_store` | the root callback building a `MemoryStore` before *every* subcommand — twelve seconds and a stray `chroma.sqlite3` to read a gzip header |
+| `test_cli_backup_survives_a_nuke` | a backup that cannot bring back the memories, their links, their vectors and the journal |
 | `test_cli_list_limit_zero_returns_nothing` | `--limit 0` reading as "unbounded" and printing the whole store |
 
 ## Why they live outside `tests/`

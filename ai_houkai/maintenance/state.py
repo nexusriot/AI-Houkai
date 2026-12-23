@@ -42,6 +42,7 @@ class MaintenanceState:
     last_decay_at: float | None = None      # Unix timestamp of last decay run
     last_reflect_at: float | None = None    # Unix timestamp of last reflect run
     last_purge_at: float | None = None      # Unix timestamp of last TTL purge
+    last_backup_at: float | None = None     # Unix timestamp of last scheduled backup
     total_decayed: int = 0                  # cumulative memories pruned
     total_reflected: int = 0               # cumulative summaries created
     total_purged: int = 0                   # cumulative expired memories purged

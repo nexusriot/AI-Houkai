@@ -15,23 +15,21 @@ def forget(
     """Delete one or more memories."""
     store = ctx.obj["store"]
 
-    full_ids: list[str] = []
-    for prefix in ids:
-        try:
-            full_ids.append(out.resolve_id_prefix(store, prefix))
-        except ValueError as e:
-            typer.echo(f"Error: {e}", err=True)
-            raise typer.Exit(1)
+    try:
+        full_ids = list(dict.fromkeys(out.resolve_id_prefixes(store, ids)))
+    except ValueError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
 
     noun = "memory" if len(full_ids) == 1 else f"{len(full_ids)} memories"
     if not out.confirm(f"Delete {noun}?", yes=yes):
         typer.echo("Aborted.")
         return
 
-    deleted = 0
+    there = store.get_many(full_ids)
+    deleted = store.forget_many(there)
     for fid in full_ids:
-        if store.forget(fid):
-            deleted += 1
+        if fid in there:
             typer.echo(f"Deleted {out.short_id(fid)}")
         else:
             typer.echo(f"Warning: {out.short_id(fid)} not found", err=True)

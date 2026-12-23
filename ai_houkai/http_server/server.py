@@ -23,17 +23,20 @@ Routes (all JSON in / JSON out):
     POST   /recall                         same, via JSON body
     POST   /recall_pack                    token-budgeted context block (fence?)
     POST   /auto_context                   multi-angle context block (auto_context_pack; fence?)
+    POST   /feedback     {ids,signal,weight?,query?} say whether recalled memories helped
     POST   /links        {src_id,dst_id,rel?}      add a directed link
     POST   /unlink       {src_id,dst_id,rel?}      remove link(s)
     POST   /supersede    {old_id,new_id}           soft-delete + supersede link
     POST   /restore      {memory_id}               clear a supersede (un-soft-delete)
     POST   /conflicts    {memory_id?,threshold?}   duplicate / contradiction scan
     POST   /subgraph     {memory_ids,depth?}       link graph reachable from ids
-    POST   /undo         {ts?,memory_id?}          reverse a journaled mutation
+    POST   /undo         {ts?,seq?,memory_id?}     reverse a journaled mutation
     POST   /nuke         {confirm}                 delete every memory (guarded)
     GET    /journal?n=&op=&since=                  audit-journal tail
+    GET    /changes?since=&limit=&include=&wait=   what changed after a journal number (long-poll)
     POST   /export       {path,…}                  write a .ahkai archive (server-side path)
     POST   /import       {path,on_conflict?,…}     read a .ahkai archive (server-side path)
+    POST   /backup       {path?,tar?}              back up the whole store (server-side path)
     POST   /merge        {target_id,other_id,…}    fold one memory into another
     GET    /memories/{id}/versions                 past text states from the journal
     GET    /tags?include_superseded=               tag usage counts
@@ -63,7 +66,7 @@ Routes (all JSON in / JSON out):
 Optional bearer-token auth: pass ``auth_token`` (or set ``AI_HOUKAI_HTTP_TOKEN``)
 and every request must carry ``Authorization: Bearer <token>``.  ``/health`` and
 ``/ready`` stay reachable so liveness/readiness probes work without the secret.
-``/export`` and ``/import`` (which read/write server-side paths) additionally
+``/export``, ``/import`` and ``/backup`` (which read/write server-side paths) additionally
 require a token to be configured at all; a tokenless server refuses them.
 
 A read-only server (``AI_HOUKAI_READ_ONLY=1`` or ``houkai serve --read-only``)
@@ -82,6 +85,8 @@ import re
 import threading
 import time
 import uuid
+from contextlib import nullcontext
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
 import ipaddress
@@ -94,15 +99,19 @@ from ai_houkai.capabilities import (
     registry,
 )
 from ai_houkai import spool
+from ai_houkai.cli.config import load_feedback, load_quota
 from ai_houkai.hooks.config import load_hooks
 from ai_houkai.memory_system import ExpandSpec, HybridWeights, MemoryStore, RememberItem
 from ai_houkai.memory_system.curation import MergeError
 from ai_houkai.memory_system.sanitize import remote_default
 from ai_houkai.memory_system.autolinks import (MAX_LINKS, MAX_PER_MEMORY,
                                                 StalePlanError)
+from ai_houkai.memory_system.backup import DEFAULT_DIR, BackupBusyError, BackupError
 from ai_houkai.memory_system.context import CONTEXT_KEYS
 from ai_houkai.memory_system.entities import auto_entities
+from ai_houkai.memory_system.feedback import feedback_report
 from ai_houkai.memory_system.facts import TIMELINE_LIMIT
+from ai_houkai.memory_system.quota import QuotaExceededError
 from ai_houkai.memory_system.sources import INGEST_REMOTE_MAX_CHUNKS
 from ai_houkai.memory_system.spool_drain import SpoolService
 from ai_houkai.memory_system.store import (
@@ -115,10 +124,12 @@ from ai_houkai.timeparse import parse_timestamp
 class HttpError(Exception):
     """Raised by a route to short-circuit with a specific status + message."""
 
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(self, status: int, message: str,
+                 headers: "dict[str, str] | None" = None) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
+        self.headers = headers or {}
 
 
 def _mem_dict(mem: Any) -> dict[str, Any]:
@@ -132,6 +143,7 @@ def _mem_dict(mem: Any) -> dict[str, Any]:
         "created_at": mem.created_at,
         "last_accessed": mem.last_accessed,
         "access_count": mem.access_count,
+        "utility": round(mem.utility, 4),
         "polarity": mem.polarity,
         "links": [{"to": l.to, "rel": l.rel} for l in mem.links],
         "superseded_by": mem.superseded_by or None,
@@ -301,7 +313,9 @@ def _ready(store: MemoryStore, m, q, b):
 
 def _stats(store: MemoryStore, m, q, b):
     return 200, {"count": store.count(), "path": store.path,
-                 "collection": store.collection_name}
+                 "collection": store.collection_name, "links": store.links_status(),
+                 "feedback": store.feedback_status(),
+                 **({} if (quota := store.quota_status()) is None else {"quota": quota})}
 
 
 def _metrics(store: MemoryStore, m, q, b):
@@ -326,7 +340,7 @@ def _purge_expired(store: MemoryStore, m, q, b):
 
 
 def _journal_entry_dict(e: Any) -> dict[str, Any]:
-    return {"ts": e.ts, "op": e.op, "actor": e.actor, "id": e.id,
+    return {"seq": e.seq, "ts": e.ts, "op": e.op, "actor": e.actor, "id": e.id,
             "before": e.before, "after": e.after, "meta": e.meta,
             "summary": e.summary()}
 
@@ -369,6 +383,12 @@ def _body_entities(b: dict[str, Any]) -> "tuple[str, ...] | None":
     return tuple(names)
 
 
+def _evicted_since(store: MemoryStore, before: int) -> dict[str, int]:
+    """How many memories a write moved out, absent when it was none."""
+    n = store.quota_evicted - before
+    return {"evicted": n} if n else {}
+
+
 def _remember(store: MemoryStore, m, q, b):
     text = _require(b, "text")
     # Asked before the write, because remember() returns the existing row on a
@@ -377,6 +397,7 @@ def _remember(store: MemoryStore, m, q, b):
     # batch every session was told it wrote N new rows when it wrote none.
     deduped = (_body_bool(b, "idempotent")
                and store.find_by_content_hash(text) is not None)
+    evicted = store.quota_evicted
     try:
         mem = store.remember(
             text=text,
@@ -408,7 +429,7 @@ def _remember(store: MemoryStore, m, q, b):
         }
     if deduped:
         return 200, {"stored": False, **_mem_dict(mem)}
-    return 201, {"stored": True, **_mem_dict(mem)}
+    return 201, {"stored": True, **_mem_dict(mem), **_evicted_since(store, evicted)}
 
 
 def _remember_many(store: MemoryStore, m, q, b):
@@ -445,6 +466,7 @@ def _remember_many(store: MemoryStore, m, q, b):
             entities=_body_entities(it),
         ))
     started = time.time()
+    evicted = store.quota_evicted
     try:
         mems = store.remember_many(
             items,
@@ -462,7 +484,7 @@ def _remember_many(store: MemoryStore, m, q, b):
     created = {x.id for x in mems if x.created_at >= started}
     status = 201 if created else 200
     return status, {"stored": len(created),
-                    "memories": [_mem_dict(x) for x in mems]}
+                    "memories": [_mem_dict(x) for x in mems], **_evicted_since(store, evicted)}
 
 
 def _get_one(store: MemoryStore, m, q, b):
@@ -535,13 +557,14 @@ def _neighbors(store: MemoryStore, m, q, b):
 
 
 def _weights_from_body(b: dict[str, Any]) -> "HybridWeights | None":
-    """HybridWeights from the body's ``graph`` and ``entity_weight``, or None to
+    """HybridWeights from the body's ``graph``, ``entity_weight`` and ``utility_weight``, or None to
     use the store default. Only these add-on channels are exposed over HTTP; the
     core weights keep the dataclass defaults."""
     graph, entity = _body_float(b, "graph"), _body_float(b, "entity_weight")
-    if graph is None and entity is None:
+    utility = _body_float(b, "utility_weight")
+    if graph is None and entity is None and utility is None:
         return None
-    return HybridWeights(graph=graph or 0.0, entity=entity or 0.0)
+    return HybridWeights(graph=graph or 0.0, entity=entity or 0.0, utility=utility or 0.0)
 
 
 def _expand_from_body(b: dict[str, Any]) -> "ExpandSpec | None":
@@ -751,10 +774,21 @@ def _auto_context(store: MemoryStore, m, q, b):
         touch=_body_bool(b, "touch", True),
         sanitize_query=_body_bool(b, "sanitize_query", remote_default()),
         fence=_body_bool(b, "fence"),
+        weights=_weights_from_body(b),
     )
     payload = _pack_payload(res)
     payload["queries"] = res.queries
     return 200, payload
+
+
+def _feedback(store: MemoryStore, m, q, b):
+    ids, signal = b.get("ids"), _require(b, "signal")
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise ValueError("ids must be a list of strings")
+    weight = _body_float(b, "weight")
+    rated = store.feedback(ids, signal, weight=1.0 if weight is None else weight,
+                           query=_opt_str(b, "query"))
+    return 200, feedback_report(ids, rated, signal)
 
 
 def _link(store: MemoryStore, m, q, b):
@@ -816,11 +850,15 @@ def _subgraph(store: MemoryStore, m, q, b):
 
 
 def _undo(store: MemoryStore, m, q, b):
-    """Reverse a journaled mutation: the newest, one by exact ts, or the newest
-    touching a given memory."""
-    ts = _body_float(b, "ts")
+    """Reverse a journaled mutation: the newest, one by number or ts, or the
+    newest touching a given memory."""
+    ts, seq = _body_float(b, "ts"), _body_opt_int(b, "seq")
     mid = b.get("memory_id")
-    if ts is not None:
+    if seq is not None:
+        entry = store.journal.find_by_seq(seq)
+        if entry is None:
+            raise HttpError(404, f"no journal entry with seq={seq}")
+    elif ts is not None:
         entry = store.journal.find_by_ts(ts)
         if entry is None:
             raise HttpError(404, f"no journal entry at ts={ts}")
@@ -831,7 +869,7 @@ def _undo(store: MemoryStore, m, q, b):
             raise HttpError(404, "no journal entry to undo")
         entry = candidates[-1]
     ok = store.undo(entry)
-    return 200, {"ok": ok, "op": entry.op, "id": entry.id, "ts": entry.ts,
+    return 200, {"ok": ok, "op": entry.op, "id": entry.id, "ts": entry.ts, "seq": entry.seq,
                  "actor": entry.actor}
 
 
@@ -853,6 +891,53 @@ def _journal(store: MemoryStore, m, q, b):
         entries = entries[-n:]
     return 200, {"count": len(entries),
                  "entries": [_journal_entry_dict(e) for e in entries]}
+
+
+CHANGES_MAX_LIMIT = 5000
+WAIT_MAX_SECONDS = 25.0
+WAIT_POLL_SECONDS = 0.25
+WAIT_MAX_CLIENTS = 16
+_waiters = threading.BoundedSemaphore(WAIT_MAX_CLIENTS)
+
+
+def _wait_for_change(store: MemoryStore, since: int, seconds: float) -> None:
+    """Return once the journal has moved past *since*, or after *seconds*.
+
+    Runs outside the store lock and looks at the journal file only, so waiting
+    clients cost the others nothing.
+    """
+    deadline = time.monotonic() + min(seconds, WAIT_MAX_SECONDS)
+    seen = None
+    while True:
+        try:
+            stat = store.journal.path.stat()
+            now = (stat.st_ino, stat.st_size)
+        except OSError:
+            now = (0, 0)
+        if now != seen:
+            seen = now
+            if store.journal.head() != since:
+                return
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(WAIT_POLL_SECONDS, left))
+
+
+def _changes(store: MemoryStore, m, q, b):
+    since = _as_int(_qs_one(q, "since"), 0)
+    wait = _as_float(_qs_one(q, "wait")) or 0.0
+    if wait > 0:
+        if not _waiters.acquire(blocking=False):
+            raise HttpError(429, "too many waiting clients", {"Retry-After": "1"})
+        try:
+            _wait_for_change(store, since, wait)
+        finally:
+            _waiters.release()
+    page = store.changes(
+        since, limit=min(_as_int(_qs_one(q, "limit"), 500), CHANGES_MAX_LIMIT),
+        include=_qs_one(q, "include") or "ids")
+    return 200, page.to_dict()
 
 
 def _str_list(b: dict[str, Any], key: str) -> "list[str] | None":
@@ -953,6 +1038,22 @@ def _export(store: MemoryStore, m, q, b):
                  "bytes": summary.bytes, "elapsed": round(summary.elapsed, 4)}
 
 
+def _backup(store: MemoryStore, m, q, b):
+    """Back up the whole store to a server-side path (requires a token, see
+    _archive_route_allowed). There is no route to restore one: that needs this
+    very server to be stopped."""
+    path = b.get("path") or DEFAULT_DIR
+    if not isinstance(path, str):
+        raise ValueError("path must be a string")
+    try:
+        summary = store.backup(path, tar=_body_bool(b, "tar"))
+    except BackupBusyError as exc:
+        return 503, {"error": str(exc), "code": "busy"}
+    except BackupError as exc:
+        return 400, {"error": str(exc)}
+    return 200, summary.to_dict()
+
+
 def _import(store: MemoryStore, m, q, b):
     try:
         summary = store.import_(
@@ -960,6 +1061,7 @@ def _import(store: MemoryStore, m, q, b):
             on_conflict=b.get("on_conflict", "skip"),
             regenerate_vectors=_body_bool(b, "regenerate_vectors"),
             dry_run=_body_bool(b, "dry_run"),
+            evict=_body_bool(b, "evict"),
         )
     except FileNotFoundError as e:
         raise HttpError(404, f"archive not found: {e}")
@@ -1205,64 +1307,69 @@ def _apply_links(store: MemoryStore, m, q, b):
         raise HttpError(409, str(exc))
 
 
-Route = tuple[str, "re.Pattern[str]", Callable, bool]  # method, pat, fn, needs_body
+# method, pattern, fn, needs_body, locked. An unlocked route runs beside the
+# others, so it may only read files, never the collection.
+Route = tuple[str, "re.Pattern[str]", Callable, bool, bool]
 
 _ROUTES: list[Route] = [
-    ("GET",    re.compile(r"^/health$"),                         _health,      False),
-    ("GET",    re.compile(r"^/ready$"),                          _ready,       False),
-    ("GET",    re.compile(r"^/stats$"),                          _stats,       False),
-    ("GET",    re.compile(r"^/metrics$"),                        _metrics,     False),
-    ("GET",    re.compile(r"^/memories$"),                       _list,        False),
-    ("POST",   re.compile(r"^/memories$"),                       _remember,    True),
-    ("POST",   re.compile(r"^/memories/batch$"),                 _remember_many, True),
-    ("GET",    re.compile(r"^/memories/(?P<id>[^/]+)$"),         _get_one,     False),
-    ("PATCH",  re.compile(r"^/memories/(?P<id>[^/]+)$"),         _edit,        True),
-    ("DELETE", re.compile(r"^/memories/(?P<id>[^/]+)$"),         _forget,      False),
-    ("GET",    re.compile(r"^/memories/(?P<id>[^/]+)/neighbors$"), _neighbors, False),
-    ("GET",    re.compile(r"^/memories/(?P<id>[^/]+)/history$"), _history,     False),
-    ("GET",    re.compile(r"^/memories/(?P<id>[^/]+)/at$"),      _get_at,      False),
-    ("GET",    re.compile(r"^/state_at$"),                       _state_at,    False),
-    ("POST",   re.compile(r"^/purge_expired$"),                  _purge_expired, True),
-    ("GET",    re.compile(r"^/recall$"),                         _recall,      False),
-    ("POST",   re.compile(r"^/recall$"),                         _recall,      True),
-    ("POST",   re.compile(r"^/recall_pack$"),                    _recall_pack, True),
-    ("POST",   re.compile(r"^/auto_context$"),                   _auto_context, True),
-    ("POST",   re.compile(r"^/links$"),                          _link,        True),
-    ("POST",   re.compile(r"^/unlink$"),                         _unlink,      True),
-    ("POST",   re.compile(r"^/supersede$"),                      _supersede,   True),
-    ("POST",   re.compile(r"^/restore$"),                        _restore,     True),
-    ("POST",   re.compile(r"^/conflicts$"),                      _conflicts,   True),
-    ("POST",   re.compile(r"^/subgraph$"),                       _subgraph,    True),
-    ("POST",   re.compile(r"^/undo$"),                           _undo,        True),
-    ("POST",   re.compile(r"^/nuke$"),                           _nuke,        True),
-    ("GET",    re.compile(r"^/journal$"),                        _journal,     False),
-    ("POST",   re.compile(r"^/export$"),                         _export,      True),
-    ("POST",   re.compile(r"^/import$"),                         _import,      True),
-    ("POST",   re.compile(r"^/merge$"),                          _merge,       True),
-    ("GET",    re.compile(r"^/memories/(?P<id>[^/]+)/versions$"), _versions,   False),
-    ("GET",    re.compile(r"^/tags$"),                           _tags,        False),
-    ("POST",   re.compile(r"^/tags/rename$"),                    _rename_tag,  True),
-    ("POST",   re.compile(r"^/tags/merge$"),                     _merge_tags,  True),
-    ("DELETE", re.compile(r"^/tags/(?P<tag>[^/]+)$"),            _delete_tag,  False),
-    ("POST",   re.compile(r"^/find_path$"),                      _find_path,   True),
-    ("POST",   re.compile(r"^/trash$"),                          _trash,       True),
-    ("GET",    re.compile(r"^/trash$"),                          _trash_list,  False),
-    ("POST",   re.compile(r"^/trash/restore$"),                  _trash_restore, True),
-    ("POST",   re.compile(r"^/trash/purge$"),                    _trash_purge, True),
-    ("POST",   re.compile(r"^/ingest$"),                         _ingest,      True),
-    ("GET",    re.compile(r"^/sources$"),                        _sources,     False),
-    ("POST",   re.compile(r"^/sources/forget$"),                 _forget_source, True),
-    ("POST",   re.compile(r"^/checkpoint$"),                     _checkpoint,  True),
-    ("POST",   re.compile(r"^/diary$"),                          _diary_write, True),
-    ("GET",    re.compile(r"^/diary$"),                          _diary_read,  False),
-    ("GET",    re.compile(r"^/wakeup$"),                         _wakeup,      False),
-    ("GET",    re.compile(r"^/spool$"),                          _spool,       False),
-    ("POST",   re.compile(r"^/links/suggest$"),                  _suggest_links, True),
-    ("POST",   re.compile(r"^/links/apply$"),                    _apply_links, True),
-    ("POST",   re.compile(r"^/facts$"),                          _fact_assert, True),
-    ("POST",   re.compile(r"^/facts/retract$"),                  _fact_retract, True),
-    ("GET",    re.compile(r"^/facts$"),                          _fact_query,  False),
-    ("GET",    re.compile(r"^/facts/timeline$"),                 _fact_timeline, False),
+    ("GET",    re.compile(r"^/health$"),                         _health,      False, True),
+    ("GET",    re.compile(r"^/ready$"),                          _ready,       False, True),
+    ("GET",    re.compile(r"^/stats$"),                          _stats,       False, True),
+    ("GET",    re.compile(r"^/metrics$"),                        _metrics,     False, True),
+    ("GET",    re.compile(r"^/memories$"),                       _list,        False, True),
+    ("POST",   re.compile(r"^/memories$"),                       _remember,    True, True),
+    ("POST",   re.compile(r"^/memories/batch$"),                 _remember_many, True, True),
+    ("GET",    re.compile(r"^/memories/(?P<id>[^/]+)$"),         _get_one,     False, True),
+    ("PATCH",  re.compile(r"^/memories/(?P<id>[^/]+)$"),         _edit,        True, True),
+    ("DELETE", re.compile(r"^/memories/(?P<id>[^/]+)$"),         _forget,      False, True),
+    ("GET",    re.compile(r"^/memories/(?P<id>[^/]+)/neighbors$"), _neighbors, False, True),
+    ("GET",    re.compile(r"^/memories/(?P<id>[^/]+)/history$"), _history,     False, True),
+    ("GET",    re.compile(r"^/memories/(?P<id>[^/]+)/at$"),      _get_at,      False, True),
+    ("GET",    re.compile(r"^/state_at$"),                       _state_at,    False, True),
+    ("POST",   re.compile(r"^/purge_expired$"),                  _purge_expired, True, True),
+    ("GET",    re.compile(r"^/recall$"),                         _recall,      False, True),
+    ("POST",   re.compile(r"^/recall$"),                         _recall,      True, True),
+    ("POST",   re.compile(r"^/recall_pack$"),                    _recall_pack, True, True),
+    ("POST",   re.compile(r"^/auto_context$"),                   _auto_context, True, True),
+    ("POST",   re.compile(r"^/feedback$"),                       _feedback,    True, True),
+    ("POST",   re.compile(r"^/links$"),                          _link,        True, True),
+    ("POST",   re.compile(r"^/unlink$"),                         _unlink,      True, True),
+    ("POST",   re.compile(r"^/supersede$"),                      _supersede,   True, True),
+    ("POST",   re.compile(r"^/restore$"),                        _restore,     True, True),
+    ("POST",   re.compile(r"^/conflicts$"),                      _conflicts,   True, True),
+    ("POST",   re.compile(r"^/subgraph$"),                       _subgraph,    True, True),
+    ("POST",   re.compile(r"^/undo$"),                           _undo,        True, True),
+    ("POST",   re.compile(r"^/nuke$"),                           _nuke,        True, True),
+    ("GET",    re.compile(r"^/journal$"),                        _journal,     False, True),
+    ("GET",    re.compile(r"^/changes$"),                        _changes,     False, False),
+    ("POST",   re.compile(r"^/export$"),                         _export,      True, True),
+    ("POST",   re.compile(r"^/import$"),                         _import,      True, True),
+    ("POST",   re.compile(r"^/backup$"),                         _backup,      True, True),
+    ("POST",   re.compile(r"^/merge$"),                          _merge,       True, True),
+    ("GET",    re.compile(r"^/memories/(?P<id>[^/]+)/versions$"), _versions,   False, True),
+    ("GET",    re.compile(r"^/tags$"),                           _tags,        False, True),
+    ("POST",   re.compile(r"^/tags/rename$"),                    _rename_tag,  True, True),
+    ("POST",   re.compile(r"^/tags/merge$"),                     _merge_tags,  True, True),
+    ("DELETE", re.compile(r"^/tags/(?P<tag>[^/]+)$"),            _delete_tag,  False, True),
+    ("POST",   re.compile(r"^/find_path$"),                      _find_path,   True, True),
+    ("POST",   re.compile(r"^/trash$"),                          _trash,       True, True),
+    ("GET",    re.compile(r"^/trash$"),                          _trash_list,  False, True),
+    ("POST",   re.compile(r"^/trash/restore$"),                  _trash_restore, True, True),
+    ("POST",   re.compile(r"^/trash/purge$"),                    _trash_purge, True, True),
+    ("POST",   re.compile(r"^/ingest$"),                         _ingest,      True, True),
+    ("GET",    re.compile(r"^/sources$"),                        _sources,     False, True),
+    ("POST",   re.compile(r"^/sources/forget$"),                 _forget_source, True, True),
+    ("POST",   re.compile(r"^/checkpoint$"),                     _checkpoint,  True, True),
+    ("POST",   re.compile(r"^/diary$"),                          _diary_write, True, True),
+    ("GET",    re.compile(r"^/diary$"),                          _diary_read,  False, True),
+    ("GET",    re.compile(r"^/wakeup$"),                         _wakeup,      False, True),
+    ("GET",    re.compile(r"^/spool$"),                          _spool,       False, True),
+    ("POST",   re.compile(r"^/links/suggest$"),                  _suggest_links, True, True),
+    ("POST",   re.compile(r"^/links/apply$"),                    _apply_links, True, True),
+    ("POST",   re.compile(r"^/facts$"),                          _fact_assert, True, True),
+    ("POST",   re.compile(r"^/facts/retract$"),                  _fact_retract, True, True),
+    ("GET",    re.compile(r"^/facts$"),                          _fact_query,  False, True),
+    ("GET",    re.compile(r"^/facts/timeline$"),                 _fact_timeline, False, True),
 ]
 
 _ROUTE_PARAM = re.compile(r"\(\?P<(\w+)>[^)]*\)")
@@ -1312,12 +1419,15 @@ def build_handler(
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
-        def _send(self, status: int, payload: Any) -> None:
+        def _send(self, status: int, payload: Any,
+                  headers: "dict[str, str] | None" = None) -> None:
             self._drain_unread_body()
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
@@ -1404,12 +1514,12 @@ def build_handler(
             # mapping every HEAD, including HEAD /health probes, was a 405.
             command = "GET" if self.command == "HEAD" else self.command
 
-            matched_path = False
-            for method, pattern, fn, needs_body in _ROUTES:
+            allowed: list[str] = []
+            for method, pattern, fn, needs_body, locked in _ROUTES:
                 match = pattern.match(path)
                 if not match:
                     continue
-                matched_path = True
+                allowed.append(method)
                 if method != command:
                     continue
                 cap = capability_for_route(_route_name(method, pattern))
@@ -1419,11 +1529,13 @@ def build_handler(
                     return
                 try:
                     body = self._read_body() if needs_body else {}
-                    with store_lock:
+                    with store_lock if locked else nullcontext():
                         status, payload = fn(store, match, query, body)
                     self._send(status, payload)
                 except HttpError as e:
-                    self._send(e.status, {"error": e.message})
+                    self._send(e.status, {"error": e.message}, e.headers)
+                except QuotaExceededError as e:
+                    self._send(507, e.to_dict())
                 except ValueError as e:
                     # Store-level validation (bad mode/type/rel/polarity …)
                     # is caller error, not an internal fault.
@@ -1437,8 +1549,9 @@ def build_handler(
                                      "request_id": rid})
                 return
 
-            if matched_path:
-                self._send(405, {"error": "method not allowed"})
+            if allowed:
+                self._send(405, {"error": "method not allowed"},
+                           {"Allow": ", ".join(sorted(set(allowed)))})
             else:
                 self._send(404, {"error": "not found"})
 
@@ -1448,6 +1561,16 @@ def build_handler(
         do_PATCH = _dispatch
         do_DELETE = _dispatch
         do_HEAD = _dispatch
+        do_PUT = _dispatch
+        do_OPTIONS = _dispatch
+
+        def send_error(self, code: int, message: str | None = None,
+                       explain: str | None = None) -> None:
+            """What the standard library refuses by itself (an unknown method, a
+            malformed request line) is answered in JSON like everything else."""
+            self.close_connection = True
+            self._body_consumed = True
+            self._send(int(code), {"error": message or HTTPStatus(code).phrase})
 
     return Handler
 
@@ -1481,7 +1604,7 @@ def make_server(
     """
     if store is None:
         store = MemoryStore(path=path, collection=collection, actor="http",
-                            entity_fn=auto_entities())
+                            entity_fn=auto_entities(), **load_quota(), **load_feedback())
     lock = threading.Lock()
     handler = build_handler(store, auth_token=auth_token, read_only=read_only,
                             store_lock=lock)
@@ -1505,6 +1628,9 @@ def serve(
         host=host, port=port, store=store, path=path,
         collection=collection, auth_token=auth_token, read_only=read_only,
     )
+    load_model = getattr(httpd.store._embed_fn, "load", None)
+    if load_model:
+        load_model()  # now, not while the first caller waits
     hooks = load_hooks()
     service = SpoolService(httpd.store, httpd.store_lock, interval=hooks.spool_interval,
                            token_budget=hooks.wakeup_token_budget).start()

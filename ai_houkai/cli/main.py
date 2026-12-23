@@ -8,7 +8,7 @@ import typer
 
 from importlib.metadata import version, PackageNotFoundError
 
-from ai_houkai.cli.config import load as load_config
+from ai_houkai.cli.config import load as load_config, load_feedback, load_quota
 from ai_houkai.memory_system import MemoryStore
 from ai_houkai.memory_system.entities import auto_entities
 from ai_houkai.cli.commands.remember import remember
@@ -30,11 +30,13 @@ from ai_houkai.cli.commands.curation import (
 )
 from ai_houkai.cli.commands.decay import prune, purge
 from ai_houkai.cli.commands.reflect import reflect
-from ai_houkai.cli.commands.io import (backup, export_cmd, import_cmd, info_cmd,
-                                       rebuild_vectors_cmd)
+from ai_houkai.cli.commands.io import export_cmd, import_cmd, info_cmd, rebuild_vectors_cmd
+from ai_houkai.cli.commands.backup import backup_app
+from ai_houkai.cli.commands.quota import quota_app
 from ai_houkai.cli.commands.stats import stats
 from ai_houkai.cli.commands.doctor import doctor
-from ai_houkai.cli.commands.eval_cmd import eval_cmd
+from ai_houkai.cli.commands.eval_cmd import eval_app
+from ai_houkai.cli.commands.feedback import feedback
 from ai_houkai.cli.commands.ingest import ingest
 from ai_houkai.cli.commands.serve import serve
 from ai_houkai.cli.commands.collections import collections_app
@@ -47,7 +49,7 @@ from ai_houkai.cli.commands.links import links_app
 from ai_houkai.cli.commands.topics import topics_app
 from ai_houkai.cli.commands.tui_cmd import tui
 from ai_houkai.cli.commands.maintenance import maintenance_app
-from ai_houkai.cli.commands.journal import journal_app
+from ai_houkai.cli.commands.journal import changes, journal_app
 from ai_houkai.cli.commands.timetravel import (
     get_at,
     history,
@@ -92,6 +94,7 @@ class _CliContext(dict):
             entity_fn=auto_entities(cfg.auto_entities),
             # So that `doctor` and `rebuild-vectors` work on a damaged store.
             unclean_exit="report",
+            **load_quota(), **load_feedback(),
         )
         self["store"] = store
         return store
@@ -167,18 +170,21 @@ def _register() -> None:
     app.command("import")(import_cmd)
     app.command("rebuild-vectors")(rebuild_vectors_cmd)
     app.command("info")(info_cmd)
-    app.command("backup")(backup)
     app.command("stats")(stats)
     app.command("metrics")(metrics)
     app.command("history")(history)
     app.command("state-at")(state_at)
     app.command("get-at")(get_at)
+    app.command("changes")(changes)
     app.command("doctor")(doctor)
-    app.command("eval")(eval_cmd)
+    app.command("feedback")(feedback)
     app.command("ingest")(ingest)
     app.command("serve")(serve)
     app.command("tui")(tui)
     app.command("wakeup")(wakeup)
+    app.add_typer(eval_app, name="eval")
+    app.add_typer(backup_app, name="backup")
+    app.add_typer(quota_app, name="quota")
     app.add_typer(maintenance_app, name="maintenance")
     app.add_typer(journal_app, name="journal")
     app.add_typer(collections_app, name="collections")

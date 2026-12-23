@@ -10,7 +10,7 @@ from ai_houkai.memory_system import Conflict, ConflictError, MemoryStore
 from ai_houkai.memory_system.store import _cosine_sim, _negation_diff, _norm
 import math
 import random
-import ai_houkai.memory_system.store as store_mod
+import ai_houkai.memory_system.conflicts as conflicts_mod
 from ai_houkai.memory_system.store import _cosine_with_norms, _similar_pair_candidates
 
 
@@ -595,7 +595,7 @@ def test_find_conflicts_matches_the_unfiltered_scan(store, monkeypatch):
     _seed(store)
     fast_all = store.find_conflicts(threshold=0.3)
     fast_top = store.find_conflicts(threshold=0.3, limit=7)
-    monkeypatch.setattr(store_mod, "_similar_pair_candidates", lambda embs, thr: None)
+    monkeypatch.setattr(conflicts_mod, "_similar_pair_candidates", lambda embs, thr: None)
     slow_all = store.find_conflicts(threshold=0.3)
     slow_top = store.find_conflicts(threshold=0.3, limit=7)
     assert fast_all, "the seed should produce conflicts"
@@ -606,12 +606,12 @@ def test_find_conflicts_matches_the_unfiltered_scan(store, monkeypatch):
 def test_per_pair_work_is_spent_only_on_near_pairs(store, monkeypatch):
     _seed(store)
     calls = {"n": 0}
-    real = store_mod._cosine_with_norms
+    real = conflicts_mod._cosine_with_norms
 
     def counting(a, b, na, nb):
         calls["n"] += 1
         return real(a, b, na, nb)
-    monkeypatch.setattr(store_mod, "_cosine_with_norms", counting)
+    monkeypatch.setattr(conflicts_mod, "_cosine_with_norms", counting)
     store.find_conflicts(threshold=0.95)
     n = store.collection.count()
     assert calls["n"] < n * (n - 1) // 2 // 4, f"{calls['n']} exact cosines for {n} rows"

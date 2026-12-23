@@ -28,9 +28,10 @@ from ai_houkai.data import load
 from ai_houkai.llm import parse_json_reply
 
 from .autolinks import StalePlanError
+from .gateway import whole
 from .entities import SEPARATOR, entity_key, extract_entities
 from .trust import TRUST_LEVELS, TrustLevel, trust_rank
-from .validate import validate_choice
+from .validate import same_number, validate_choice
 
 if TYPE_CHECKING:
     from ai_houkai.llm import LLM
@@ -270,13 +271,11 @@ class FactsMixin:
 
         with self.as_actor("fact"):
             if same is None:
-                new = self._build_memory(
-                    f"{subject} {predicate.replace('_', ' ')} {obj}", "semantic", [FACT_TAG],
-                    importance, source, trust=trust, valid_from=t,
-                    entities=_fact_entities(subject, obj))
-                new.fact_subject, new.fact_predicate = entity_key(subject), predicate
-                new.fact_object = obj
-                self._add_built([new])
+                new = self._build_fact(subject, predicate, obj, t, importance, trust, source)
+                # Not at the cost of the facts it is about to end.
+                self._make_room(1, keep=[m.id for m in family])
+                with self._quota_waived():
+                    self._add_built([new])
             else:
                 new = same
                 changes: dict[str, float] = {}
@@ -287,22 +286,38 @@ class FactsMixin:
                 if changes:
                     new = self.edit(same.id, **changes)
             start = _start(new)
-            closed = []
+            # Ended by an earlier call that did not get to superseding them.
+            closed = [m.id for m in family if m.id != new.id and m.valid_until
+                      and same_number(m.valid_until, start) and not m.superseded_by]
             if single_valued:
-                for old in opened:
-                    if old.id != new.id and _start(old) < start:
-                        self.edit(old.id, valid_until=start)
-                        self.supersede(old.id, new.id)
-                        closed.append(old.id)
-            done = {new.id, *closed}
-            for old in family:
-                # Closed by an earlier call that did not get to this step.
-                if old.id not in done and old.valid_until == start and not old.superseded_by:
-                    self.supersede(old.id, new.id)
-                    closed.append(old.id)
+                closed += self._end_facts([m for m in opened
+                                           if m.id != new.id and _start(m) < start], start)
+            self._supersede_many(closed, new.id)
         action = "unchanged" if same is not None else "superseded" if closed else "created"
         hints = [] if known else [v for _, v in _nearest(predicate, vocabulary)]
         return FactResult(self.get(new.id), action, closed, known, hints)
+
+    def _build_fact(self, subject: str, predicate: str, obj: str, start: float,
+                    importance: float | None, trust: str, source: str | None) -> "Memory":
+        mem = self._build_memory(
+            f"{subject} {predicate.replace('_', ' ')} {obj}", "semantic", [FACT_TAG],
+            importance, source, trust=trust, valid_from=start,
+            entities=_fact_entities(subject, obj))
+        mem.fact_subject, mem.fact_predicate = entity_key(subject), predicate
+        mem.fact_object = obj
+        return mem
+
+    @whole
+    def _end_facts(self, rows: Sequence["Memory"], ts: float) -> list[str]:
+        """Close the interval of facts just read; returns their ids."""
+        changes = []
+        for mem in rows:
+            before = mem.to_dict()
+            mem.valid_until = ts
+            changes.append((before, mem))
+        self._save_edits(changes)
+        self._metric_calls["edit"] += len(changes)
+        return [m.id for m in rows]
 
     def fact_retract(self, subject: str, predicate: str, obj: str | None = None, *,
                      ended: float | None = None) -> int:
@@ -322,9 +337,7 @@ class FactsMixin:
                 raise ValueError(f"{mem.text!r} holds only from {mem.valid_from!r}: "
                                  f"it cannot end at {t!r}")
         with self.as_actor("fact"):
-            for mem in rows:
-                self.edit(mem.id, valid_until=t)
-        return len(rows)
+            return len(self._end_facts(rows, t))
 
     def fact_query(self, subject: str | None = None, predicate: str | None = None, *,
                    as_of: float | None = None, include_history: bool = False,
@@ -417,6 +430,10 @@ class FactsMixin:
             raise StalePlanError("facts changed after this plan was made — "
                                  "make a new one, or force it")
         by_id = {m.id: m for m in opened}
+        # Open facts by what they state, among them those this plan adds.
+        stated = {_stated(m): m for m in reversed(opened)}
+        added: list[Memory] = []
+        changed: dict[str, tuple[dict[str, Any], Memory]] = {}
         applied = stale = 0
         for mid, predicate, obj in rows:
             old = by_id.pop(mid, None)
@@ -427,13 +444,36 @@ class FactsMixin:
             if (old.fact_predicate, _object_key(old.fact_object)) == (predicate,
                                                                       _object_key(obj)):
                 continue
-            subject, _ = _statement(old)
-            self.fact_assert(subject, predicate, obj, valid_from=t, single_valued=False,
-                             importance=old.importance, trust=old.trust, source=old.source)
-            with self.as_actor("fact"):
-                self.edit(old.id, valid_until=t)
+            same = stated.get((old.fact_subject, predicate, _object_key(obj)))
+            if same is None:
+                subject, _ = _statement(old)
+                same = self._build_fact(subject, predicate, obj, t, old.importance,
+                                        old.trust, old.source)
+                added.append(same)
+                stated[_stated(same)] = same
+            elif not same.valid_from or old.importance > same.importance:
+                changed.setdefault(same.id, (same.to_dict(), same))
+                same.valid_from = same.valid_from or t
+                same.importance = max(same.importance, old.importance)
+            changed.setdefault(old.id, (old.to_dict(), old))
+            old.valid_until = t
+            if stated.get(_stated(old)) is old:
+                del stated[_stated(old)]
             applied += 1
+        new = {m.id for m in added}
+        with self.as_actor("fact"), self._write_lock():
+            if added:
+                self._make_room(len(added), keep=by_id.keys() | changed.keys())
+                with self._quota_waived():
+                    self._add_built(added)
+            edits = [change for mid, change in changed.items() if mid not in new]
+            self._save_edits(edits)
+            self._metric_calls["edit"] += len(edits)
         return {"applied": applied, "stale": stale}
+
+
+def _stated(mem: "Memory") -> tuple[str, str, str]:
+    return mem.fact_subject, mem.fact_predicate, _object_key(mem.fact_object)
 
 
 def _fact_entities(subject: str, obj: str) -> list[str]:

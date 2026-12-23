@@ -14,11 +14,13 @@ For the minimal setup see the [README](../README.md); for internals see
 - [Environment variables](#environment-variables)
 - [MCP clients](#mcp-clients)
 - [HTTP / REST server](#http--rest-server)
-- [Session hooks (Claude Code)](#session-hooks-claude-code)
+- [Session hooks](#session-hooks)
 - [Read-only mode and tool profiles](#read-only-mode-and-tool-profiles)
+- [A cap on the number of memories](#a-cap-on-the-number-of-memories)
 - [Decay](#decay)
 - [Reflection](#reflection)
 - [Scheduled maintenance](#scheduled-maintenance)
+- [Backup and restore](#backup-and-restore)
 - [Library usage](#library-usage)
 - [CLI reference — `houkai`](#cli-reference--houkai)
 - [Retrieval evaluation](#retrieval-evaluation)
@@ -140,11 +142,21 @@ default_type        = "semantic"
 default_importance  = 0.5        # or "auto" — heuristic scoring per memory
 editor              = "nvim"
 auto_entities       = false      # record the names each new memory mentions
+feedback_log_queries = false     # true: keep the question with each feedback
+
+[quota]                          # see "A cap on the number of memories" below
+max_memories  = 0                # 0 = no cap
+policy        = "reject"         # or "decay" / "lru": make room instead
+headroom      = 0.9              # make room down to this share of the cap
+protect_types = ["procedural"]
 
 [maintenance]                    # see "Scheduled maintenance" below
 decay_every    = "24h"
 reflect_every  = "7d"
 trash_ttl_days = 30              # drop trash entries older than this (0 = keep)
+# backup_every = "24h"           # unset = no scheduled backups
+backup_keep    = 7               # scheduled backups to keep per store
+backup_dir     = "~/.ai_houkai/backups"
 
 [maintenance.reflect]
 summarizer = "ollama:llama3.1"   # optional; default extractive (no LLM)
@@ -177,6 +189,9 @@ short text about you that opens every wake-up block.
 | `AI_HOUKAI_EMBED_BASE_URL` | store | override the embedder endpoint (vLLM, llama.cpp, …) |
 | `AI_HOUKAI_AUTO_IMPORTANCE` | MCP | `1` → heuristically score `remember` calls that omit `importance` |
 | `AI_HOUKAI_AUTO_ENTITIES` | CLI, MCP, HTTP | `1` → record the names each new memory mentions |
+| `AI_HOUKAI_MAX_MEMORIES` | CLI, MCP, HTTP | cap on the collection; `0` or unset = none |
+| `AI_HOUKAI_QUOTA_POLICY` | CLI, MCP, HTTP | at the cap: `reject` (default), `decay` or `lru` |
+| `AI_HOUKAI_FEEDBACK_LOG_QUERIES` | CLI, MCP, HTTP | `1` → keep the question with each feedback, for `houkai eval harvest` |
 | `AI_HOUKAI_ALLOW_EMBEDDER_MISMATCH` | store | `1` → use vectors recorded under another model name |
 | `AI_HOUKAI_SANITIZE_QUERY` | MCP, HTTP | `0` → search for an over-long query as given instead of the question in it |
 | `AI_HOUKAI_READ_ONLY` | MCP, HTTP | `1` → offer only operations that change nothing |
@@ -197,7 +212,7 @@ ai-houkai-mcp
 # or: python -m ai_houkai.mcp_server.server
 ```
 
-Exposed tools (55):
+Exposed tools (58):
 
 - **Core** — `remember` · `remember_many` · `get` · `edit` · `recall` · `recall_pack` · `auto_context` · `forget` · `purge_expired` · `list_recent` · `stats` · `metrics`
 - **Linking & graph** — `link` · `unlink` · `neighbors` · `subgraph` · `find_path`
@@ -205,12 +220,25 @@ Exposed tools (55):
 - **Tags** — `list_tags` · `rename_tag` · `merge_tags` · `delete_tag`
 - **Trash** — `trash` · `trash_list` · `trash_restore` · `trash_purge`
 - **History** — `history` · `state_at` · `get_at`
-- **Maintenance & audit** — `maintenance_tick` · `journal_tail` · `undo` · `nuke` · `export` · `import`
+- **Maintenance & audit** — `maintenance_tick` · `journal_tail` · `changes` · `undo` · `nuke` · `export` · `import` · `backup`
 - **Sources** — `ingest` · `list_sources` · `forget_source`
 - **Sessions** — `checkpoint` · `diary_write` · `diary_read` · `wakeup` · `spool_status`
 - **Automatic links** — `suggest_links` · `apply_links`
 - **Facts** — `fact_assert` · `fact_retract` · `fact_query` · `fact_timeline`
 - **Diagnostics** — `ready` · `eval_recall`
+- **Feedback** — `feedback`
+
+Clients that support them are also offered:
+
+- **Resources (4)** — `houkai://wakeup` · `houkai://pinned` · `houkai://recent` ·
+  `houkai://stats`
+- **Resource templates (3)** — `houkai://memory/{id}` · `houkai://diary/{agent}` ·
+  `houkai://facts/{subject}`
+- **Prompts (6)** — `recall-first` · `checkpoint-session` · `remember-decision` ·
+  `what-do-you-know` · `review-conflicts` · `curate-topic`
+
+A resource is read without counting as a use of the memories in it. A prompt is
+a ready-made request that tells the agent which tools to call.
 
 `recall` and `recall_pack` expose the full ranking surface — `fusion`,
 `diversity`, `dedup_threshold`, `min_cosine`, `graph`, `lexical_index`,
@@ -349,6 +377,7 @@ Config path: `~/.cursor/mcp.json`, or `--project` for `./.cursor/mcp.json`
 
 ```bash
 ai-houkai-install-cursor --install      # patch ~/.cursor/mcp.json
+ai-houkai-install-cursor --install --hooks   # + session hooks in ~/.cursor/hooks.json
 ai-houkai-install-cursor --verify       # smoke-test the server + registration
 ai-houkai-install-cursor --rule         # print a .cursor/rules/*.mdc snippet
 ai-houkai-install-cursor                # preview the JSON block (no write)
@@ -381,6 +410,7 @@ Config path: `~/.config/opencode/opencode.json`, or `--project` for
 
 ```bash
 ai-houkai-install-opencode --install    # patch ~/.config/opencode/opencode.json
+ai-houkai-install-opencode --install --hooks # + a plugin for session hooks
 ai-houkai-install-opencode --verify     # smoke-test the server + registration
 ai-houkai-install-opencode --agents     # print an AGENTS.md snippet
 ai-houkai-install-opencode              # preview the JSON block (no write)
@@ -459,22 +489,44 @@ token. API clients (curl, SDKs, agents) are unaffected.
 The full endpoint list, validation rules and hardening notes are in
 [DESIGN.md §20](DESIGN.md#20-http--rest-api).
 
-## Session hooks (Claude Code)
+## Session hooks
 
 Hooks save and offer memory without the agent having to remember to. They are
-opt-in and only added to Claude Code's settings:
+opt-in, for Claude Code, Cursor and OpenCode:
 
 ```bash
 ai-houkai-install-claude-code --install --hooks
-ai-houkai-install-claude-code --remove-hooks
+ai-houkai-install-cursor      --install --hooks
+ai-houkai-install-opencode    --install --hooks
 ```
 
-Existing hooks and settings are kept; `--settings PATH` picks another file.
+`--remove-hooks` takes them out again. Your other hooks and settings are kept.
+
+| Client | Written to | With `--project` | Another file |
+|---|---|---|---|
+| Claude Code | `~/.claude/settings.json` | `.claude/settings.json` | `--settings PATH` |
+| Cursor | `~/.cursor/hooks.json` | `.cursor/hooks.json` | `--hooks-path PATH` |
+| OpenCode | `~/.config/opencode/plugins/ai-houkai.js` | `.opencode/plugins/ai-houkai.js` | `--hooks-path PATH` |
+
+What differs between them:
+
+- **Cursor** passes context to the agent only at session start, and only up to
+  10,000 characters of it. Cloud agents and other modes that do not run local
+  hooks save nothing; ask the agent to call `checkpoint` there.
+- **OpenCode** has no hook commands, so the installer writes a small plugin
+  (for OpenCode 1 and 2) that runs the same `ai-houkai-hook`. It leaves
+  subagent sessions alone. The installer refuses to overwrite a file of that
+  name it did not write.
+- **`ingest_transcript`** works with Claude Code only. The other two do not hand
+  over a transcript file; the setting is ignored there and the log says so once.
 
 | Moment | Effect |
 |---|---|
 | Every 15 of your messages, before compaction, at session end | A checkpoint in the diary: project, session, your latest requests |
 | Session start | A short block with your identity, standing instructions, strongest knowledge and the last session |
+
+For Cursor and OpenCode, your latest requests are kept, with known credential
+shapes redacted, in `~/.ai_houkai/` until the next checkpoint.
 
 The hook only drops a file into a queue. A running MCP or HTTP server, the
 maintenance tick or `houkai spool drain` files it. Unattended filing needs
@@ -517,6 +569,35 @@ out administration such as `nuke`, `undo`, export and import. `core` offers 13
 everyday operations with their everyday parameters, at about a third of the
 prompt size of `full`. The installers take `--profile`.
 
+## A cap on the number of memories
+
+```toml
+[quota]
+max_memories = 20000
+policy       = "decay"
+```
+
+| Policy | At the cap |
+|---|---|
+| `reject` (default) | the write is refused: exit code 3, HTTP 507, an error over MCP |
+| `decay` | the memories with the lowest decay score go to the trash |
+| `lru` | the memories not recalled for longest go to the trash |
+
+Expired memories go first and are deleted; superseded ones go next. Pinned
+memories, `protect_types`, facts and source cards are never moved, so a write is
+still refused when nothing else is left. Room is made down to `headroom` × the
+cap, so not every write has to look for some.
+
+```bash
+houkai quota status
+houkai quota plan               # what an eviction would remove; removes nothing
+houkai quota evict --yes
+houkai trash list               # what was evicted, until the trash is emptied
+```
+
+The cap is per collection. Two processes writing at once can pass it by one
+batch; the next write corrects that.
+
 ## Decay
 
 Memories fade over time based on age and importance, and — optionally — how
@@ -524,6 +605,7 @@ often they are recalled.
 
 ```
 score = importance × exp(−λ × days_since_last_access) × (1 + frequency_weight × ln(1 + access_count))
+                   × max(0.1, 1 + utility_weight × (2 × utility − 1))
 ```
 
 Default `λ = 0.1` → half-life ≈ 7 days for a 0.5-importance memory.
@@ -669,12 +751,17 @@ purge_every   = "24h"     # TTL-expired purge + trash retention; "off" disables
 trash_ttl_days = 30       # drop trash entries older than N days (0 = keep all)
 log_path      = "~/.ai_houkai/maintenance.log"
 state_path    = "~/.ai_houkai/maintenance.state.json"   # template, see below
+links_reindex = true      # index incoming links of a store that has none yet
+backup_every  = "off"     # or "24h": back up the whole store (see below)
+backup_keep   = 7
+backup_dir    = "~/.ai_houkai/backups"
 
 [maintenance.decay]
 decay_rate       = 0.1
 min_score        = 0.05
 protect_types    = ["procedural"]   # never pruned
 frequency_weight = 0.0   # >0 → frequently-recalled memories resist decay
+utility_weight   = 0.0   # >0 → memories marked helpful do too (experimental)
 
 [maintenance.reflect]
 min_cluster_size = 3
@@ -771,6 +858,47 @@ WantedBy=default.target
 systemctl --user enable --now ai-houkai-maintenance
 journalctl --user -u ai-houkai-maintenance -f
 ```
+
+## Backup and restore
+
+```bash
+houkai backup                                  # → ~/.ai_houkai/backups/<name>.ahkbak
+houkai backup create /mnt/nas --tar --keep 7   # one file; keep the 7 newest
+houkai backup list
+houkai backup verify <archive>                 # every file against its checksum
+houkai backup restore <archive> --dry-run
+houkai backup restore <archive> --force        # replace the store that is there
+houkai backup restore <archive> --to ~/copy/.chroma --collection work
+```
+
+A backup holds every collection of the store with its vectors, plus the journal,
+trash, ingest records, entity registry and embedder record. Writers wait while it
+runs, so all of it shows one moment. If a writer does not finish within
+`--timeout` seconds the backup gives up; `--no-lock` goes ahead without waiting,
+and the result may then be inconsistent.
+
+**Restoring** replaces the whole store. Stop its servers and other users first:
+
+- The new store is built and tried beside the old one before anything moves.
+- With `--force` the old store is moved to `<store>.pre-restore-<time>/`, never
+  deleted. Remove it yourself when you no longer need it.
+- Restore refuses when another store keeps its files in the same directory.
+- Vectors are restored as they are, so the embedder must be the one that made
+  them; `--regenerate-vectors` embeds the text again.
+- `houkai restore <id>` is something else: it brings back one superseded memory.
+
+**Scheduled**: set `backup_every` under `[maintenance]`. `backup_keep` then counts
+only the scheduled ones; backups you make yourself are never pruned by it.
+
+Things to know:
+
+- **Older versions.** AI-Houkai before 0.45 does not wait for a backup. While one
+  runs, no older process may write to the same store. The directories older
+  versions made with `houkai backup` are listed as `legacy`; they are plain
+  copies of Chroma's files and cannot be restored by this command.
+- **Windows** has no `flock`: a backup keeps out writers in its own process only.
+  Stop other writers first.
+- A backup holds your memories in the clear. Its files are readable only by you.
 
 ## Library usage
 
@@ -1077,6 +1205,11 @@ houkai links suggest --out links.json
 houkai links apply links.json
 houkai links prune-auto --apply     # drop applied links whose names are gone
 
+# Links are also indexed by where they point. An old store gets the index on the
+# maintenance tick; build or check it yourself with:
+houkai links reindex
+houkai links reindex --check
+
 # One topic tag per untagged memory, from a small set a model proposes
 houkai topics propose --llm ollama:llama3.1 --out topics.json
 houkai topics apply topics.json
@@ -1153,7 +1286,7 @@ houkai reflect --apply --consolidate hard   # hard-delete source episodics
 houkai reflect --summarizer ollama:llama3.1 --apply
 ```
 
-### Import / export / backup
+### Import and export
 
 Export uses the portable **`.ahkai`** format — gzipped JSONL with a
 header line on line 1 (format/version/source/options) followed by one
@@ -1183,23 +1316,44 @@ houkai import dump.ahkai --regenerate-vectors --yes
 # Preview without writing anything
 houkai import dump.ahkai --dry-run
 
-# Snapshot the Chroma store directory itself
-houkai backup   # → ~/.ai_houkai/backups/<ISO timestamp>/
+# Into a capped collection: make room first instead of refusing what does not fit
+houkai import dump.ahkai --evict --yes
 
 # Re-embed every memory from its stored text (lost vector index, or a new
 # embedding model). Archives the collection first to
 # <store parent>/<collection>.rebuild.ahkai and deletes that only on success.
 houkai rebuild-vectors --yes
+
+# Embed only the memories that have no vector (`houkai doctor` counts them)
+houkai rebuild-vectors --missing
 ```
 
 If a rebuild fails part-way, its archive is kept and named in the error, and
 `rebuild-vectors` refuses to run again until you restore it
 (`houkai import <archive> --on-conflict overwrite --yes`) or move it aside.
 
+To copy a whole store, with its journal and trash, use
+[`houkai backup`](#backup-and-restore) instead.
+
+### Feedback
+
+```bash
+houkai feedback 72be7903 --helpful --query "how do we deploy?"
+houkai feedback 72be7903 91ac0f2e --unhelpful     # recalled, but no use here
+houkai feedback 72be7903 --wrong                  # what it says is not true
+```
+
+Says whether recalled memories helped. Agents have the `feedback` tool for it.
+Nothing changes in ranking or decay unless you set a `utility_weight`, and see
+[what it is worth](#what-the-optional-signals-are-worth) before you do. The
+question is kept only with `feedback_log_queries = true`; `houkai eval harvest`
+makes a gold set out of those.
+
 ### Audit journal
 
 Every mutation (`remember`, `forget`, `edit`, `supersede`, `restore`,
-`link`, `unlink`, `import`, `export`, `undo`, `nuke`, `rebuild_vectors`) is
+`link`, `unlink`, `feedback`, `import`, `export`, `backup`, `restore_backup`,
+`undo`, `nuke`, `rebuild_vectors`) is
 appended to an append-only JSONL journal next to the store (`journal.log`,
 rotated and gzipped at 64 MB, 90-day retention by default). Entries
 carry the actor (`cli` / `mcp` / `http` / `reflection` / `decay` /
@@ -1226,6 +1380,14 @@ houkai journal show 1748284800.123
 # The timestamp selects the closest entry (within 1 ms); undoing a supersede is
 # refused if the memory was superseded again since.
 houkai journal undo 1748284800.123 --yes
+
+# Entries are numbered: undo by number, and check that none is missing or damaged
+houkai journal undo --seq 1042 --yes
+houkai journal verify
+
+# Follow the store from another program: one JSON object per change
+houkai changes --since 1042
+houkai changes --follow --include after
 
 # Reverse the most recent mutation — the "undo my last change" shortcut
 houkai journal undo-last --yes
@@ -1334,6 +1496,7 @@ EOF
 houkai eval gold.jsonl
 houkai eval gold.jsonl --mode hybrid --fusion rrf --graph 0.15 --per-case
 houkai eval gold.jsonl --json          # for CI / A/B scripting
+houkai eval harvest --since 30d --out mine.jsonl   # a gold set from your feedback
 ```
 
 The `--json` output records the config under test alongside the scores, so
@@ -1378,7 +1541,13 @@ Measured with the default model on the small gold set in `tests/fixtures/eval`
   0.916 at 0.10, 0.913 at 0.25, and the ten applied links changed nothing (cards
   not excluded in this run, hence the lower start).
 
-All three are off by default. Measure on your own gold set before enabling one.
+- **Utility weight** (feedback): no recommendation. With feedback that agrees with
+  the gold answers, 0.05 raises nDCG from 0.931 to 0.936; with feedback that
+  contradicts them, it lowers it to 0.929. The feedback was simulated, so this
+  shows the size of the effect and not what your own feedback would do.
+  Experimental.
+
+All four are off by default. Measure on your own gold set before enabling one.
 
 ## Full-corpus lexical recall
 

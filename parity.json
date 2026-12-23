@@ -15,6 +15,8 @@
   "mcp_tools": [
     "apply_links",
     "auto_context",
+    "backup",
+    "changes",
     "checkpoint",
     "delete_tag",
     "diary_read",
@@ -26,6 +28,7 @@
     "fact_query",
     "fact_retract",
     "fact_timeline",
+    "feedback",
     "find_conflicts",
     "find_path",
     "forget",
@@ -69,9 +72,29 @@
     "versions",
     "wakeup"
   ],
+  "mcp_resources": [
+    "houkai://pinned",
+    "houkai://recent",
+    "houkai://stats",
+    "houkai://wakeup"
+  ],
+  "mcp_resource_templates": [
+    "houkai://diary/{agent}",
+    "houkai://facts/{subject}",
+    "houkai://memory/{id}"
+  ],
+  "mcp_prompts": [
+    "checkpoint-session",
+    "curate-topic",
+    "recall-first",
+    "remember-decision",
+    "review-conflicts",
+    "what-do-you-know"
+  ],
   "http_routes": [
     "DELETE /memories/{id}",
     "DELETE /tags/{tag}",
+    "GET /changes",
     "GET /diary",
     "GET /facts",
     "GET /facts/timeline",
@@ -95,12 +118,14 @@
     "GET /wakeup",
     "PATCH /memories/{id}",
     "POST /auto_context",
+    "POST /backup",
     "POST /checkpoint",
     "POST /conflicts",
     "POST /diary",
     "POST /export",
     "POST /facts",
     "POST /facts/retract",
+    "POST /feedback",
     "POST /find_path",
     "POST /import",
     "POST /ingest",
@@ -153,7 +178,8 @@
     "tag",
     "touch",
     "type",
-    "until"
+    "until",
+    "utility_weight"
   ],
   "recall_expand_knobs": [
     "expand_cap",
@@ -167,6 +193,8 @@
   "tool_capabilities": {
     "apply_links": {"class": "write", "profile": ["standard", "full"], "routes": ["POST /links/apply"], "additive": true, "idempotent": true},
     "auto_context": {"class": "read", "profile": ["core", "standard", "full"], "routes": ["POST /auto_context"], "core_params": ["task", "token_budget", "min_trust", "fence"]},
+    "backup": {"class": "maintenance", "profile": ["full"], "routes": ["POST /backup"], "filesystem": true},
+    "changes": {"class": "read", "profile": ["standard", "full"], "routes": ["GET /changes"]},
     "checkpoint": {"class": "write", "profile": ["core", "standard", "full"], "routes": ["POST /checkpoint"], "additive": true},
     "delete_tag": {"class": "write", "profile": ["standard", "full"], "routes": ["DELETE /tags/{tag}"], "destructive": true, "idempotent": true},
     "diary_read": {"class": "read", "profile": ["standard", "full"], "routes": ["GET /diary"]},
@@ -178,6 +206,7 @@
     "fact_query": {"class": "read", "profile": ["core", "standard", "full"], "routes": ["GET /facts"]},
     "fact_retract": {"class": "write", "profile": ["standard", "full"], "routes": ["POST /facts/retract"], "idempotent": true},
     "fact_timeline": {"class": "read", "profile": ["standard", "full"], "routes": ["GET /facts/timeline"]},
+    "feedback": {"class": "write", "profile": ["standard", "full"], "routes": ["POST /feedback"]},
     "find_conflicts": {"class": "read", "profile": ["standard", "full"], "routes": ["POST /conflicts"]},
     "find_path": {"class": "read", "profile": ["standard", "full"], "routes": ["POST /find_path"]},
     "forget": {"class": "write", "profile": ["core", "standard", "full"], "routes": ["DELETE /memories/{id}"], "destructive": true, "idempotent": true},

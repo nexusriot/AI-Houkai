@@ -1,4 +1,4 @@
-"""Export, import, and backup commands.
+"""Export and import commands.
 
 Uses the portable ``.ahkai`` format — gzipped JSONL with a header line
 on line 1. See docs/DESIGN.md §19 for the schema.
@@ -8,14 +8,13 @@ from __future__ import annotations
 
 import gzip
 import json
-import shutil
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 import typer
 
 from ai_houkai.cli import output as out
+from ai_houkai.sidecar import DAMAGED
 from ai_houkai.memory_system.store import (
     EXPORT_FORMAT,
     EXPORT_VERSION,
@@ -27,6 +26,8 @@ from ai_houkai.memory_system.store import (
 def rebuild_vectors_cmd(
     ctx: typer.Context,
     yes: bool = typer.Option(False, "-y", "--yes", help="Skip the confirmation"),
+    missing: bool = typer.Option(False, "--missing",
+                                 help="Embed only memories that have no vector"),
 ) -> None:
     """Rebuild the collection's vector index by re-embedding every memory.
 
@@ -37,6 +38,14 @@ def rebuild_vectors_cmd(
     importance and timestamps are preserved; only the embeddings change.
     """
     store = ctx.obj["store"]
+    if missing:
+        try:
+            repaired = store.repair_vectors()
+        except VectorIndexError as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(1)
+        typer.echo(f"Embedded {repaired} memories that had no vector")
+        return
     count = store.count()
     if not yes:
         typer.confirm(
@@ -91,20 +100,27 @@ def import_cmd(
         help="Re-embed text on import (required if model differs)",
     ),
     dry_run: bool = typer.Option(False, "--dry-run"),
+    evict: bool = typer.Option(
+        False, "--evict", help="Make room under the store's cap instead of refusing"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
     """Import memories from an .ahkai file."""
     store = ctx.obj["store"]
+    if not Path(path).is_file():
+        typer.echo(f"Error: no such file: {path}", err=True)
+        raise typer.Exit(1)
     if not dry_run and not out.confirm(f"Import from {path}?", yes=yes):
         typer.echo("Aborted.")
         return
     try:
-        summary = store.import_(
-            path,
-            on_conflict=on_conflict,        # type: ignore[arg-type]
-            regenerate_vectors=regenerate_vectors,
-            dry_run=dry_run,
-        )
+        with out.friendly_errors():
+            summary = store.import_(
+                path,
+                on_conflict=on_conflict,        # type: ignore[arg-type]
+                regenerate_vectors=regenerate_vectors,
+                dry_run=dry_run,
+                evict=evict,
+            )
     except ImportConflictError as e:
         # Not an ImportError subclass — without this clause `--on-conflict
         # error` hitting a real collision died with a raw traceback.
@@ -112,7 +128,7 @@ def import_cmd(
         for cid, reason in e.collisions[:10]:
             typer.echo(f"  ! {cid}: {reason}", err=True)
         raise typer.Exit(1)
-    except (ImportError, FileNotFoundError, ValueError) as e:
+    except (ImportError, FileNotFoundError) as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
 
@@ -145,7 +161,7 @@ def info_cmd(
             for line in f:
                 if line.strip():
                     count += 1
-    except (OSError, EOFError) as e:
+    except DAMAGED as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1)
     try:
@@ -174,20 +190,3 @@ def info_cmd(
             f"Warning: written by a newer ai-houkai (version {version} > "
             f"{EXPORT_VERSION}) — `houkai import` will refuse this file.",
             err=True)
-
-
-def backup(
-    ctx: typer.Context,
-) -> None:
-    """Snapshot the Chroma store to ~/.ai_houkai/backups/<ISO timestamp>/."""
-    cfg = ctx.obj["config"]
-    store_path = Path(cfg.store_path)
-    if not store_path.exists():
-        typer.echo(f"Error: store path {store_path} does not exist.", err=True)
-        raise typer.Exit(1)
-
-    ts = datetime.now().strftime("%Y%m%dT%H%M%S")
-    backup_dir = Path.home() / ".ai_houkai" / "backups" / ts
-    backup_dir.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(store_path, backup_dir)
-    typer.echo(f"Backup written to {backup_dir}")

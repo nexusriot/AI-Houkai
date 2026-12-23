@@ -14,7 +14,6 @@ from typer.testing import CliRunner
 
 from ai_houkai.cli.main import app
 from ai_houkai.memory_system import MemoryStore
-from ai_houkai.memory_system import curation as curation_module
 from ai_houkai.memory_system import store as store_module
 from ai_houkai.memory_system.identity import (
     EmbedderMismatchError,
@@ -277,9 +276,9 @@ def test_collections_copy_and_delete_carry_the_record(tmp_path):
     assert not record_path(tmp_path / "chroma", "dst").exists()
 
 
-def _unguarded_calls(module) -> list[str]:
+def _unguarded_calls(path: Path) -> list[str]:
     """Vector-producing collection writes that are not inside `_embeds()`."""
-    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     found = []
 
     def visit(node, guarded, function):
@@ -308,9 +307,10 @@ def _unguarded_calls(module) -> list[str]:
 def test_every_embedding_write_is_guarded():
     # rebuild_vectors is the remedy for a mismatch, so it must run under one;
     # it rewrites the record itself.
-    unguarded = [c for c in _unguarded_calls(store_module)
-                 if not c.startswith("rebuild_vectors:")]
-    assert unguarded == [] and _unguarded_calls(curation_module) == []
+    unguarded = [f"{path.name}:{c}"
+                 for path in sorted(Path(store_module.__file__).parent.glob("*.py"))
+                 for c in _unguarded_calls(path) if not c.startswith("_rows_reload:")]
+    assert unguarded == []
 
 
 def test_a_copied_store_directory_is_checked(tmp_path):
