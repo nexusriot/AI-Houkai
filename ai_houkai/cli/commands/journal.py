@@ -13,6 +13,7 @@ from rich.table import Table
 
 from ai_houkai.cli import output as out
 from ai_houkai.cli.commands.timetravel import journal_undo_last
+from ai_houkai.timeparse import parse_timestamp
 
 
 def tail(
@@ -115,6 +116,45 @@ def verify(
         raise typer.Exit(1)
 
 
+def compact(
+    ctx: typer.Context,
+    keep_days: float = typer.Option(30.0, "--keep-days",
+                                    help="Keep this many days of history as it is"),
+    before: Optional[str] = typer.Option(
+        None, "--before", help="Fold what was written before this moment instead "
+                               "(a date, a timestamp, or e.g. 7d)"),
+    fmt: str = typer.Option("text", "--format", "-f", help="text | json"),
+) -> None:
+    """Fold the older part of the journal into one entry per memory.
+
+    History from that moment on is kept as it is; before it, only the state
+    each memory had then. Entries that are folded can no longer be undone.
+    """
+    cut = parse_timestamp(before) if before else None
+    summary = ctx.obj["store"].compact_journal(keep_days=keep_days, before=cut)
+    if fmt == "json":
+        typer.echo(json.dumps(summary.to_dict(), indent=2))
+    elif not summary.folded:
+        typer.echo("Nothing to fold.")
+    else:
+        typer.echo(f"Folded {summary.folded} entries into {summary.snapshots} "
+                   f"({summary.bytes_before:,} → {summary.bytes_after:,} bytes). "
+                   f"History is whole from "
+                   f"{datetime.fromtimestamp(summary.kept_from).isoformat(timespec='seconds')}.")
+
+
+def encrypt(ctx: typer.Context) -> None:
+    """Seal the journal lines written before the key was set."""
+    typer.echo(f"Sealed {ctx.obj['store'].encrypt_journal()} line(s).")
+
+
+def decrypt(ctx: typer.Context) -> None:
+    """Write the journal plain again and stop asking for the key."""
+    changed = ctx.obj["store"].encrypt_journal(decrypt=True)
+    typer.echo(f"Opened {changed} line(s). The journal is no longer encrypted: "
+               f"unset AI_HOUKAI_KEY, or new lines will be sealed again.")
+
+
 def _some(seqs: list[int]) -> str:
     more = len(seqs) - 10
     return ", ".join(map(str, seqs[:10])) + (f" and {more} more" if more > 0 else "")
@@ -162,3 +202,6 @@ journal_app.command("show")(show)
 journal_app.command("undo")(undo)
 journal_app.command("undo-last")(journal_undo_last)
 journal_app.command("verify")(verify)
+journal_app.command("compact")(compact)
+journal_app.command("encrypt")(encrypt)
+journal_app.command("decrypt")(decrypt)

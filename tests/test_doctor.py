@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -114,6 +115,87 @@ class TestReadinessCache:
         # Recovery must be seen immediately — a not-ready result is never cached.
         store._embed_fn = real
         assert store.readiness(cache_ttl=60.0)["ready"] is True
+
+
+class TestReadinessDeadline:
+    """An embedder that never answers must not hold a readiness probe."""
+
+    @pytest.fixture()
+    def hung(self, store: MemoryStore):
+        """Make the embedder wait until released; yields (release, calls)."""
+        release, calls, real = threading.Event(), [], store._embed_fn
+
+        def waiting(texts):
+            calls.append(texts)
+            release.wait(30)
+            return real(texts)
+
+        store._embed_fn = waiting
+        yield release, calls
+        release.set()
+        inflight_probe = store._probe_inflight
+        if inflight_probe is not None:
+            inflight_probe[0].join(5)
+
+    def test_a_hung_embedder_is_not_ready_within_the_deadline(self, store, hung):
+        t0 = time.monotonic()
+        r = store.readiness(deadline=0.2)
+        assert time.monotonic() - t0 < 5
+        assert r["ready"] is False
+        assert "TimeoutError" in r["checks"]["embedder"]["error"]
+        assert r["checks"]["store"]["ok"] is True
+
+    def test_only_one_probe_is_in_flight(self, store, hung):
+        _, calls = hung
+        store.readiness(deadline=0.2)
+        t0 = time.monotonic()
+        # The first probe's deadline has passed: nothing left to wait for.
+        assert store.readiness(deadline=0.2)["ready"] is False
+        assert time.monotonic() - t0 < 0.15
+        assert len(calls) == 1
+
+    def test_recovery_is_seen_once_the_embedder_answers(self, store, hung):
+        release, _ = hung
+        assert store.readiness(deadline=0.2)["ready"] is False
+        release.set()
+        store._probe_inflight[0].join(5)
+        assert store.readiness(deadline=5)["ready"] is True
+
+    def test_no_deadline_waits_for_the_embedder(self, store, hung):
+        release, _ = hung
+        threading.Timer(0.2, release.set).start()
+        assert store.readiness()["ready"] is True
+
+    def test_failure_ttl_caches_a_failure(self, store: MemoryStore):
+        calls = []
+
+        def boom(texts):
+            calls.append(texts)
+            raise RuntimeError("down")
+
+        store._embed_fn = boom
+        assert store.readiness(failure_ttl=60.0)["ready"] is False
+        assert store.readiness(failure_ttl=60.0)["ready"] is False
+        assert len(calls) == 1
+        assert store.readiness()["ready"] is False
+        assert len(calls) == 2
+
+    def test_ready_endpoint_answers_503_within_its_deadline(self, store, hung, monkeypatch):
+        monkeypatch.setenv("AI_HOUKAI_READY_TIMEOUT", "0.2")
+        t0 = time.monotonic()
+        status, payload = http_mod._ready(store, None, None, None)
+        assert time.monotonic() - t0 < 5
+        assert status == 503
+        assert payload["checks"]["embedder"] == {"ok": False}
+
+    @pytest.mark.parametrize("raw", ["", "soon", "nan", "inf", "0", "-3"])
+    def test_an_unusable_deadline_setting_falls_back(self, raw, monkeypatch):
+        monkeypatch.setenv("AI_HOUKAI_READY_TIMEOUT", raw)
+        assert http_mod._ready_deadline() == http_mod.READY_DEADLINE
+
+    def test_the_deadline_setting_is_read(self, monkeypatch):
+        monkeypatch.setenv("AI_HOUKAI_READY_TIMEOUT", "1.5")
+        assert http_mod._ready_deadline() == 1.5
 
 
 class TestDoctorCommand:

@@ -115,6 +115,44 @@ class ConflictsMixin:
             return [c for _, _, c in sorted(heap, key=lambda t: (-t[0], t[1]))]
         return conflicts
 
+    def _pair_verdict(self, a: Memory, b: Memory, sim: float, threshold: float,
+                      contradiction_fn: ConflictFn | None = None) -> tuple[str, str] | None:
+        """``(kind, reason)`` when two memories this similar conflict, else
+        ``None``: of one type, tags not disjoint, and close enough."""
+        if a.type != b.type or sim < threshold:
+            return None
+        if a.tags and b.tags and not (set(a.tags) & set(b.tags)):
+            return None
+        cfn = contradiction_fn or self._contradiction_fn
+        if a.polarity != 0 and b.polarity != 0 and a.polarity != b.polarity:
+            return "contradiction", "polarity_diff"
+        if _negation_diff(a.text, b.text):
+            return "contradiction", "negation_diff"
+        if cfn and cfn(a, b):
+            return "contradiction", "custom_fn"
+        return "duplicate", "similarity"
+
+    def _contradictions_among(self, mems: Sequence[Memory]) -> list[Conflict]:
+        """The pairs of *mems* that contradict each other, in their order.
+
+        For a handful of memories about to be shown together: their stored
+        vectors are read once and every pair is compared, which a block of
+        fifty lines affords and a collection does not.
+        """
+        vectors = self._emb_for_ids([m.id for m in mems])
+        norms = {mid: _norm(v) for mid, v in vectors.items()}
+        found: list[Conflict] = []
+        for at, a in enumerate(mems):
+            for b in mems[at + 1:]:
+                if a.id == b.id or a.id not in vectors or b.id not in vectors:
+                    continue
+                sim = _cosine_with_norms(vectors[a.id], vectors[b.id], norms[a.id], norms[b.id])
+                verdict = self._pair_verdict(a, b, sim, self._conflict_threshold)
+                if verdict is not None and verdict[0] == "contradiction":
+                    found.append(Conflict(a=a, b=b, similarity=round(sim, 4),
+                                          kind="contradiction", reason=verdict[1]))
+        return found
+
     def _check_conflicts(
         self,
         mem: Memory,
@@ -183,23 +221,10 @@ class ConflictsMixin:
             # _find_by_content_hash skips expired rows for the same reason.
             if candidate.expires_at and candidate.expires_at <= time.time():
                 continue
-            if candidate.type != mem.type:
+            verdict = self._pair_verdict(mem, candidate, sim, threshold, contradiction_fn)
+            if verdict is None:
                 continue
-            if sim < threshold:
-                continue
-            # Tag overlap guard
-            if mem.tags and candidate.tags and not (set(mem.tags) & set(candidate.tags)):
-                continue
-            cfn = contradiction_fn or self._contradiction_fn
-            if (mem.polarity != 0 and candidate.polarity != 0
-                    and mem.polarity != candidate.polarity):
-                kind, reason = "contradiction", "polarity_diff"
-            elif _negation_diff(mem.text, candidate.text):
-                kind, reason = "contradiction", "negation_diff"
-            elif cfn and cfn(mem, candidate):
-                kind, reason = "contradiction", "custom_fn"
-            else:
-                kind, reason = "duplicate", "similarity"
+            kind, reason = verdict
             conflicts.append(Conflict(
                 a=mem, b=candidate,
                 similarity=round(sim, 4),

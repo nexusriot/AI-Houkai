@@ -263,7 +263,7 @@ class ReflectionEngine:
         # common case is one type, so build the narrowest clause that works.
         where: dict = ({"type": self.types[0]} if len(self.types) == 1
                        else {"type": {"$in": list(self.types)}})
-        res = self.store.collection.get(
+        res = self.store._get_with_vectors(
             where=where,
             include=["embeddings", "documents", "metadatas"],
         )

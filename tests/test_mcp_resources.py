@@ -7,8 +7,8 @@ import json
 import re
 
 import pytest
-from mcp.shared.exceptions import McpError
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.shared.exceptions import MCPError
+from mcp.client import Client
 
 from ai_houkai.capabilities import PROFILE_ENV, READ_ONLY_ENV
 from ai_houkai.mcp_server import resources, server
@@ -47,14 +47,14 @@ def read(uri):
 
 
 def refused(uri):
-    with pytest.raises(McpError) as exc:
+    with pytest.raises(MCPError) as exc:
         read(uri)
-    return exc.value.error
+    return exc.value
 
 
 def listed():
     return ({str(r.uri) for r in _run(server.mcp.list_resources())}
-            | {t.uriTemplate for t in _run(server.mcp.list_resource_templates())})
+            | {t.uri_template for t in _run(server.mcp.list_resource_templates())})
 
 
 def test_each_has_content(seeded):
@@ -142,12 +142,12 @@ def test_read_only_keeps_them_all(store, monkeypatch):
 
 def test_over_the_protocol(seeded):
     async def go():
-        async with create_connected_server_and_client_session(server.mcp._mcp_server) as client:
+        async with Client(server.mcp) as client:
             assert len((await client.list_resources()).resources) == 4
-            assert len((await client.list_resource_templates()).resourceTemplates) == 3
+            assert len((await client.list_resource_templates()).resource_templates) == 3
             got = await client.read_resource("houkai://pinned")
-            assert got.contents[0].mimeType == "text/markdown"
-            with pytest.raises(McpError) as exc:
+            assert got.contents[0].mime_type == "text/markdown"
+            with pytest.raises(MCPError) as exc:
                 await client.read_resource("houkai://memory/nobody")
-            assert exc.value.error.code == RESOURCE_NOT_FOUND
+            assert exc.value.code == RESOURCE_NOT_FOUND
     asyncio.run(go())

@@ -16,14 +16,17 @@ from .models import (
     RECALL_MODES, Reranker, VectorIndexError, _is_valid_at,
 )
 from .sanitize import SanitizedQuery, sanitize_query as _sanitize
-from .textmath import _bm25_score_pool, _build_where, _cosine_sim, _tokenize
+from .textmath import _bm25_score_pool, _build_where, _cosine_sim, _similar_to, _tokenize
 from .trust import TRUST_LEVELS, TrustLevel, trust_rank
-from .validate import validate_choice as _validate_choice
+from .validate import encodable, finite, validate_choice as _validate_choice
 
 # Most tokens a corpus-lexical recall will probe. Each costs one server-side
 # scan in Chroma, so a long query must not turn into a long series of them; the
 # longest tokens are the most selective, so they go first.
 _LEXICAL_MAX_TOKENS = 4
+
+# Chroma takes the number of rows wanted as a 32-bit integer.
+_MOST_ROWS = 2**31 - 1
 
 # The per-query lists a Chroma query returns, each wrapped one level deep (one
 # row per query text). Listed explicitly because rebuilding a result dict by
@@ -200,6 +203,10 @@ class RecallMixin:
         if sanitize_query:
             cleaned = _sanitize(query)
             query = cleaned.clean
+        encodable(query, "query")
+        encodable(source or "", "source")
+        if min_importance is not None:
+            finite(min_importance, "min_importance")
         _validate_choice(mode, RECALL_MODES, "mode")
         _validate_choice(fusion, FUSIONS, "fusion")
         _validate_choice(lexical_index, LEXICAL_INDEXES, "lexical_index")
@@ -225,6 +232,15 @@ class RecallMixin:
 
         t0 = time.perf_counter()
         self._metric_calls["recall"] += 1
+        # Where the time went, by stage; see metrics().
+        stages: dict[str, float] = {}
+        lap_from = t0
+
+        def lap(stage: str) -> None:
+            nonlocal lap_from
+            now = time.perf_counter()
+            stages[stage] = stages.get(stage, 0.0) + (now - lap_from)
+            lap_from = now
 
         # No count() round trip: Chroma clamps n_results to what exists and an
         # empty collection answers with no rows (the lost-index check below
@@ -252,7 +268,7 @@ class RecallMixin:
             and lexical_index == "pool" and as_of is None and entity is None
             and not excluded
         )
-        n_fetch = k if no_post_filter else max(k * overfetch, k)
+        n_fetch = min(k if no_post_filter else max(k * overfetch, k), _MOST_ROWS)
 
         # A memory replaced since T is exactly what "what was true at T" should
         # return, so as_of admits superseded rows into the pool and lets the
@@ -322,6 +338,7 @@ class RecallMixin:
             # vector segment was lost reports "nothing matches" for every
             # query, which reads as data loss rather than as the repairable
             # index problem it is.
+            lap("query")
             if not (res.get("ids") or [[]])[0] and self._vector_index_lost():
                 raise VectorIndexError(
                     f"collection {self.collection_name!r} holds {self.collection.count()} "
@@ -333,9 +350,11 @@ class RecallMixin:
             # Full-corpus lexical recall — see _lexical_candidates.
             if lexical_index == "corpus" and mode == "hybrid":
                 res = self._union_lexical(res, query, n_fetch, where, include)
+                lap("lexical")
 
             expl: dict[str, dict] | None = {} if explain else None
             scored = score_pool(res, expl)
+            lap("score")
 
             # Fast-path shortfall: the always-on validity filter can drop rows
             # the fetch-exactly-k guard cannot anticipate. When it does — and
@@ -346,7 +365,7 @@ class RecallMixin:
             if (no_post_filter and len(scored) < k
                     and len((res.get("ids") or [[]])[0]) >= n_fetch):
                 no_post_filter = False
-                n_fetch = max(k * overfetch, k)
+                n_fetch = min(max(k * overfetch, k), _MOST_ROWS)
                 continue
             break
 
@@ -354,10 +373,12 @@ class RecallMixin:
             scored = self._nominate(res, query, scored, k, expand, score_pool, eligible,
                                     expl, need_emb)
             expand = None
+            lap("expand")
 
         # Second-stage rerank over the surviving pool, before the top-k cut.
         if reranker is not None and scored:
             scored = self._apply_reranker(reranker, query, scored, expl)
+            lap("rerank")
 
         emb_by_id = self._emb_map(res) if need_emb else {}
 
@@ -392,6 +413,7 @@ class RecallMixin:
                 if extra:
                     scored = scored + extra
                     scored.sort(key=lambda x: x[1], reverse=True)
+            lap("expand")
 
         seeds = scored[:k]
         if excluded:
@@ -402,9 +424,12 @@ class RecallMixin:
                 scored, k, emb_by_id, diversity, dedup_threshold)
         else:
             out = scored[:k]
+        lap("select")
 
         if touch and out:
             self._touch_many([mem for mem, _ in out])
+            self._note_corecall([mem for mem, _ in out])
+            lap("touch")
 
         # Expand via outgoing links (rerank=False): appended after the top-k
         # cut without relevance scoring; eligibility filters still apply.
@@ -417,10 +442,14 @@ class RecallMixin:
             else:
                 out = self._expand_links(out, expand, pool_superseded, expl,
                                          eligible=eligible)
+        if expand is not None and expand.cap > 0 and not expand.rerank:
+            lap("expand")
         around = (self._neighbour_context([m for m, _ in out], context, admissible)
                   if context else {})
+        if context:
+            lap("context")
 
-        self._record_recall_latency(time.perf_counter() - t0)
+        self._record_recall_latency(time.perf_counter() - t0, stages)
         if explain or context:
             rows = [(mem, score, {**(expl.get(mem.id, {}) if expl else {}),
                                   **around.get(mem.id, {})})
@@ -580,7 +609,8 @@ class RecallMixin:
             kwargs["query_embeddings"] = [self._query_embedding(texts[0])]
         self._refresh_index()
         try:
-            return _without_deleted(self.collection.query(**kwargs))
+            with self._index_in_use():
+                return _without_deleted(self.collection.query(**kwargs))
         except Exception as e:  # noqa: BLE001 — re-raised unless it is the index
             if any(m in str(e) for m in self._INDEX_FAILURE_MARKERS):
                 raise VectorIndexError(
@@ -599,6 +629,16 @@ class RecallMixin:
         self._ensure_embedder_identity()
         return self._check_width(
             _cached_query_embeddings(self._embed_fn, self._chroma_ef, texts))
+
+    def _embed_ahead(self, queries: Sequence[str]) -> None:
+        """Put the vectors of *queries* in the cache. Touches nothing of the
+        store, so it needs no lock; the recall itself checks them."""
+        try:
+            for query in queries:
+                encodable(query, "query")
+        except ValueError:
+            return
+        _cached_query_embeddings(self._embed_fn, self._chroma_ef, queries)
 
     def _document_vectors(self, texts: Sequence[str]) -> list[list[float]]:
         """*texts* embedded the way a write embeds them, in one call.
@@ -623,7 +663,8 @@ class RecallMixin:
         """
         self._refresh_index()
         try:
-            return self.collection.get(include=include, **kwargs)
+            with self._index_in_use():
+                return self.collection.get(include=include, **kwargs)
         except Exception as exc:  # noqa: BLE001 — any backend failure here is the index
             raise VectorIndexError(
                 f"could not read vectors from collection "
@@ -676,18 +717,22 @@ class RecallMixin:
             return (s - lo) / span if span > 1e-12 else 1.0
 
         selected: list[tuple[Memory, float]] = []
-        sel_embs: list[list[float]] = []
         pool = list(scored)
+        # The similarity of each candidate to the nearest selected one, brought
+        # up to date by one row of comparisons per selection.
+        row_of: dict[str, int] = {}
+        for mem, _ in pool:
+            if emb_by_id.get(mem.id) is not None:
+                row_of.setdefault(mem.id, len(row_of))
+        similar_to = _similar_to([emb_by_id[mem_id] for mem_id in row_of])
+        nearest: list[float] | None = None
         while pool and len(selected) < k:
             best_idx = -1
             best_val: float | None = None
             for idx, (mem, score) in enumerate(pool):
-                emb = emb_by_id.get(mem.id)
-                max_sim = (
-                    max((_cosine_sim(emb, e) for e in sel_embs), default=0.0)
-                    if emb is not None else 0.0
-                )
-                if (dedup_threshold is not None and sel_embs and emb is not None
+                row = row_of.get(mem.id)
+                max_sim = nearest[row] if nearest is not None and row is not None else 0.0
+                if (dedup_threshold is not None and nearest is not None and row is not None
                         and max_sim >= dedup_threshold):
                     continue
                 if lam is not None:
@@ -701,9 +746,10 @@ class RecallMixin:
                 break  # every remaining candidate was a near-duplicate
             mem, score = pool.pop(best_idx)
             selected.append((mem, score))
-            emb = emb_by_id.get(mem.id)
-            if emb is not None:
-                sel_embs.append(emb)
+            row = row_of.get(mem.id)
+            if row is not None and len(selected) < k:
+                found = similar_to(row)
+                nearest = found if nearest is None else list(map(max, nearest, found))
         return selected
 
     def _recency(self, mem: Memory, w: HybridWeights, now: float) -> float:
@@ -846,7 +892,8 @@ class RecallMixin:
         # normalised spread. Skipped entirely (byte-identical) when graph == 0
         # or the pool has no internal edges.
         if w.graph > 0:
-            spread = self._graph_spread(candidates)
+            spread = self._graph_spread(candidates, damping=w.graph_damping,
+                                        iters=w.graph_iters)
             if spread:
                 rescored: list[tuple[Memory, float]] = []
                 for mem, score in candidates:
@@ -962,7 +1009,8 @@ class RecallMixin:
             ("recency", w.recency), ("importance", w.importance),
         ]
         if w.graph > 0:
-            spread = self._graph_spread([(r["mem"], r["cosine"]) for r in rows])
+            spread = self._graph_spread([(r["mem"], r["cosine"]) for r in rows],
+                                        damping=w.graph_damping, iters=w.graph_iters)
             for r in rows:
                 r["graph"] = spread.get(r["mem"].id, 0.0)
             if any(r["graph"] > 0 for r in rows):

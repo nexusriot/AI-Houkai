@@ -31,7 +31,7 @@ from .autolinks import StalePlanError
 from .gateway import whole
 from .entities import SEPARATOR, entity_key, extract_entities
 from .trust import TRUST_LEVELS, TrustLevel, trust_rank
-from .validate import same_number, validate_choice
+from .validate import encodable, same_number, validate_choice
 
 if TYPE_CHECKING:
     from ai_houkai.llm import LLM
@@ -92,6 +92,7 @@ def _text(value: Any, name: str, limit: int) -> str:
         raise ValueError(f"{name} must be a non-empty string")
     if "\0" in value:
         raise ValueError(f"{name} must not contain NUL")
+    encodable(value, name)
     value = " ".join(value.split())
     if len(value) > limit:
         raise ValueError(f"{name} is limited to {limit} characters")
@@ -245,7 +246,8 @@ class FactsMixin:
         started at or after *valid_from*: facts cannot be inserted into the past.
         """
         subject = _text(subject, "subject", MAX_SUBJECT)
-        obj = _text(obj, "object", MAX_OBJECT)
+        # As it will be stored, so that saying it again is seen to be the same.
+        obj = self._as_stored(_text(obj, "object", MAX_OBJECT))
         predicate = normalise_predicate(predicate)
         given = _instant(valid_from, "valid_from")
         vocabulary = load_vocabulary()

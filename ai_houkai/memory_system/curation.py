@@ -510,7 +510,8 @@ class CurationMixin:
         Legacy entries carry no collection tag and stay visible everywhere —
         see :class:`TrashEntry`.
         """
-        return entry.collection in ("", self.collection_name)
+        return (entry.collection in ("", self.collection_name)
+                and self._scope.matches(entry.memory))
 
     def trash_list(self) -> list[TrashEntry]:
         """This collection's trash, oldest first."""
@@ -550,7 +551,7 @@ class CurationMixin:
         mem = self._memory_from_dict(restored.memory)
         with self._quota_waived():
             self._rows_add([mem])
-        self._links_restore([mem])
+        self._links_restore([mem.id])
         with self.as_actor("trash"):
             self._journal("restore", mem.id, after=mem.to_dict(),
                           meta={"from": "trash"})

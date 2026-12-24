@@ -13,6 +13,7 @@ import typer
 
 from ai_houkai.memory_system.quota import QuotaExceededError
 from ai_houkai.memory_system.store import Memory
+from ai_houkai.timeparse import parse_timestamp
 
 from rich.console import Console
 from rich.table import Table
@@ -71,6 +72,15 @@ def non_negative(value: int, param: str) -> int:
     if value < 0:
         raise typer.BadParameter(f"{param} must be >= 0 — got {value}")
     return value
+
+
+def moment(value: "str | None", param: str) -> "float | None":
+    """A ``--since``-style option as a Unix timestamp: an ISO date, an epoch
+    or a span such as ``7d``; ``None`` when not given."""
+    try:
+        return parse_timestamp(value)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint=param)
 
 
 def short_id(mid: str) -> str:
@@ -252,7 +262,10 @@ def _mem_to_dict(mem: Memory) -> dict[str, Any]:
         "polarity": mem.polarity,
         "superseded_by": mem.superseded_by or None,
         "expires_at": mem.expires_at or None,
+        "valid_from": mem.valid_from,
+        "valid_until": mem.valid_until,
         "links": [{"to": l.to, "rel": l.rel} for l in mem.links],
+        **mem.scope.as_dict(),
     }
 
 

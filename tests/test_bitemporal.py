@@ -13,10 +13,15 @@ answer with today's beliefs wearing a past timestamp.
 
 from __future__ import annotations
 
-import pytest
-
-from ai_houkai.memory_system import Memory, MemoryStore
+import json
 import time
+
+import pytest
+from typer.testing import CliRunner
+
+from ai_houkai.cli.main import app
+from ai_houkai.memory_system import Memory, MemoryStore
+from ai_houkai.timeparse import parse_timestamp
 
 # A fixed timeline, well clear of "now", so the tests never race the clock.
 JAN = 1_700_000_000.0
@@ -278,3 +283,59 @@ def test_include_pinned_skips_ended_memory(store):
     past = store.recall_pack("standing rule", include_pinned=True,
                              as_of=time.time() - 1800)
     assert ended.id in {p.memory.id for p in past.items}
+
+
+class TestCliValidityWindow:
+    """`houkai remember/edit --valid-from/--valid-until` and `recall/pack --as-of`."""
+
+    MARCH, JUNE, SEPTEMBER = "2025-03-01", "2025-06-01", "2025-09-01"
+
+    @pytest.fixture()
+    def run(self, tmp_path):
+
+
+
+        def run(*args, ok=True):
+            result = CliRunner().invoke(app, ["--store", str(tmp_path / "chroma"), *args])
+            assert (result.exit_code == 0) is ok, result.output
+            if "json" in args:
+                return json.loads(result.output[result.output.find("["):])
+            return result.output
+        return run
+
+    def _texts(self, run, *args):
+        return sorted(m["text"] for m in run("recall", "where is the office", "-k", "10",
+                                             "--format", "json", *args))
+
+    def test_remember_records_the_window_and_recall_asks_about_a_moment(self, run):
+        run("remember", "the office is on Mill Lane", "--valid-until", self.JUNE)
+        run("remember", "the office is on Quay Street", "--valid-from", self.JUNE)
+        assert self._texts(run, "--as-of", self.MARCH) == ["the office is on Mill Lane"]
+        assert self._texts(run, "--as-of", self.SEPTEMBER) == ["the office is on Quay Street"]
+        # Without --as-of the question is about now.
+        assert self._texts(run) == ["the office is on Quay Street"]
+        assert "Mill Lane" in run("pack", "where is the office", "--as-of", self.MARCH)
+        assert "Quay Street" not in run("pack", "where is the office", "--as-of", self.MARCH)
+
+    def test_the_cli_agrees_with_the_library(self, run, tmp_path):
+        mid = run("remember", "the lease runs for a while", "--valid-from", self.MARCH,
+                  "--valid-until", self.SEPTEMBER).strip().splitlines()[-1]
+        listed = run("list", "--format", "json")[0]
+        assert listed["valid_from"] == parse_timestamp(self.MARCH)
+        assert listed["valid_until"] == parse_timestamp(self.SEPTEMBER)
+        assert listed["id"] == mid
+
+    def test_edit_sets_the_window_without_an_editor(self, run, monkeypatch):
+        monkeypatch.setenv("EDITOR", "false")   # would fail the command if it were opened
+        mid = run("remember", "the office is on Mill Lane").strip().splitlines()[-1]
+        assert run("edit", mid[:8], "--valid-until", self.JUNE).strip() == mid
+        assert self._texts(run, "--as-of", self.SEPTEMBER) == []
+        run("edit", mid, "--valid-until", "0")
+        assert self._texts(run, "--as-of", self.SEPTEMBER) == ["the office is on Mill Lane"]
+
+    def test_an_unusable_moment_is_reported(self, run):
+        assert "--as-of" in run("recall", "anything", "--as-of", "next tuesday", ok=False)
+        assert "--valid-from" in run("remember", "x", "--valid-from", "soonish", ok=False)
+        out = run("remember", "backwards", "--valid-from", self.JUNE,
+                  "--valid-until", self.MARCH, ok=False)
+        assert "valid_until" in out

@@ -53,9 +53,13 @@ def feedback_report(asked: Iterable[str], rated: Iterable[Memory], signal: str) 
 class FeedbackMixin:
     """Feedback on memories, mixed into :class:`MemoryStore`."""
 
+    def _init_feedback(self, log_queries: bool) -> None:
+        self._feedback_log_queries = bool(log_queries)
+
     @whole
     def feedback(self, memory_ids: Iterable[str], signal: FeedbackSignal, *,
-                 weight: float = 1.0, query: str | None = None) -> list[Memory]:
+                 weight: float = 1.0, query: str | None = None,
+                 via: str | None = None) -> list[Memory]:
         """Record that memories were ``helpful``, ``unhelpful`` or ``wrong``,
         and return them as they are now. Unknown ids are left out.
 
@@ -66,6 +70,9 @@ class FeedbackMixin:
         *query* is what was asked when the memories were recalled. It is kept,
         in the journal, only by a store opened with
         ``feedback_log_queries=True``: a question can hold anything.
+
+        *via* says where a signal nobody gave outright came from (see
+        implicit.py); it is noted in the journal.
         """
         self._refuse_if_read_only()
         validate_choice(signal, FEEDBACK_SIGNALS, "signal")
@@ -96,8 +103,10 @@ class FeedbackMixin:
         self._write_feedback(rows)
 
         meta: dict[str, Any] = {"signal": signal, "weight": weight}
+        if via:
+            meta["via"] = str(via)
         if query and self._feedback_log_queries:
-            meta["query"] = query
+            meta["query"] = self._as_stored(query)
         self._journal_many(("feedback", mem.id, {"meta": {**meta, "delta": delta}})
                            for mem, delta in zip(rows, deltas))
         return rows

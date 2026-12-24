@@ -139,6 +139,7 @@ class BackupMixin:
         try, and says so in the manifest. Restore it with
         :func:`ai_houkai.backup.restore`.
         """
+        self._whole_store_only("backup")
         started = time.time()
         target = archive_path(dest, tar=tar)
         present = sorted(c.name for c in self.client.list_collections())

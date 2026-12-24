@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 
 from ai_houkai.capabilities import PROFILE_ENV, READ_ONLY_ENV, registry
 from ai_houkai.data import load
@@ -49,7 +49,7 @@ def test_a_missing_argument_is_refused(name):
 
 
 def test_an_unknown_argument_is_refused():
-    with pytest.raises(ValueError, match="unknown"):
+    with pytest.raises(MCPError, match="unknown"):
         render("recall-first", task="x", tsk="y")
 
 
@@ -60,9 +60,9 @@ def test_the_tools_they_name_exist():
 def test_profiles(monkeypatch):
     monkeypatch.setenv(PROFILE_ENV, "core")
     assert listed() == {"recall-first", "checkpoint-session"}
-    with pytest.raises(McpError) as exc:
+    with pytest.raises(MCPError) as exc:
         render("curate-topic", topic="x")
-    assert exc.value.error.data["code"] == "not_in_profile"
+    assert exc.value.data["code"] == "not_in_profile"
     for profile in ("standard", "full"):
         monkeypatch.setenv(PROFILE_ENV, profile)
         assert listed() == set(PROMPTS)
@@ -71,6 +71,6 @@ def test_profiles(monkeypatch):
 def test_read_only_offers_what_needs_no_write(monkeypatch):
     monkeypatch.setenv(READ_ONLY_ENV, "1")
     assert listed() == {"recall-first", "what-do-you-know"}
-    with pytest.raises(McpError) as exc:
+    with pytest.raises(MCPError) as exc:
         render("checkpoint-session")
-    assert exc.value.error.data["code"] == "read_only"
+    assert exc.value.data["code"] == "read_only"

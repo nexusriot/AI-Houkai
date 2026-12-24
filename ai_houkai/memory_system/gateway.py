@@ -21,8 +21,8 @@ from typing import Any, Callable, Iterator, TypeVar
 
 from ai_houkai.sidecar import store_key, store_parent, write_lock
 
-from .link_index import Edge
-from .models import _BULK, Memory
+from .link_index import Edge, _inbound_metadata
+from .models import _BULK, InLink, Memory
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -80,16 +80,17 @@ class GatewayMixin:
         try:
             with self._write_lock(), self._writing():
                 self._refresh_index()
-                with self._engine_watched():
-                    yield
+                yield
         finally:
             _state.active -= 1
 
     def _rows_add(self, mems: Sequence[Memory], *,
                   embeddings: Sequence[Sequence[float]] | None = None,
-                  replace: bool = False) -> None:
+                  replace: bool = False,
+                  inbound: Mapping[str, Sequence[InLink]] | None = None) -> None:
         """Write new rows, embedding their text unless *embeddings* are given.
-        With *replace*, rows that exist are overwritten."""
+        With *replace*, rows that exist are overwritten. *inbound* has the
+        incoming links by id, for a caller that knows them already."""
         self._make_room(len(mems))
         self._links_start_empty()
         with self._gate():
@@ -102,11 +103,18 @@ class GatewayMixin:
                 }
                 if embeddings is not None:
                     rows["embeddings"] = list(embeddings[start:start + _BULK])
+                if inbound is not None:
+                    for mem, metadata in zip(part, rows["metadatas"]):
+                        if edges := inbound.get(mem.id):
+                            metadata.update(_inbound_metadata(edges))
                 with self._embeds():
-                    if replace:
-                        self.collection.upsert(**rows)
-                    else:
-                        self.collection.add(**rows)
+                    if embeddings is None:
+                        rows["embeddings"] = self._document_vectors(rows["documents"])
+                    with self._stored(rows["ids"], rows), self._index_in_use(changes=True):
+                        if replace:
+                            self.collection.upsert(**rows)
+                        else:
+                            self.collection.add(**rows)
             for mem in mems:
                 mem.stored_links = mem.link_pairs()
             # Only now are all of them there to be pointed at.
@@ -127,8 +135,11 @@ class GatewayMixin:
             with self._gate():
                 if reembed:
                     with self._embeds():
-                        self.collection.update(ids=ids, documents=[m.text for m in part],
-                                               metadatas=metadatas)
+                        texts = [m.text for m in part]
+                        rows = {"documents": texts, "metadatas": metadatas,
+                                "embeddings": self._document_vectors(texts)}
+                        with self._stored(ids, rows), self._index_in_use(changes=True):
+                            self.collection.update(ids=ids, **rows)
                     self._edges_changed(added, removed)
                 else:
                     # A link and its other end are written together.
@@ -137,9 +148,10 @@ class GatewayMixin:
                             metadata.update(patches.pop(mid, {}))
                         rest = list(patches)
                         room = _BULK - len(ids)
-                        self.collection.update(
-                            ids=ids + rest[:room],
-                            metadatas=metadatas + [patches[i] for i in rest[:room]])
+                        both = ids + rest[:room]
+                        rows = {"metadatas": metadatas + [patches[i] for i in rest[:room]]}
+                        with self._stored(both, rows), self._index_in_use():
+                            self.collection.update(ids=both, **rows)
                         if rest[room:]:
                             self._rows_patch({i: patches[i] for i in rest[room:]})
                 for mem in part:
@@ -157,30 +169,36 @@ class GatewayMixin:
             if bookkeeping:
                 _state.active = getattr(_state, "active", 0) + 1
                 try:
-                    self.collection.update(ids=ids, metadatas=metadatas)
+                    with self._index_in_use():
+                        self.collection.update(ids=ids, metadatas=metadatas)
                 finally:
                     _state.active -= 1
                 continue
-            with self._gate():
+            with self._gate(), self._stored(ids, {"metadatas": metadatas}), \
+                    self._index_in_use():
                 self.collection.update(ids=ids, metadatas=metadatas)
 
     def _rows_delete(self, mems: Sequence[Memory]) -> None:
         for part in _parts(mems):
             with self._gate():
-                self.collection.delete(ids=[m.id for m in part])
+                ids = [m.id for m in part]
+                with self._stored(ids), self._index_in_use(changes=True):
+                    self.collection.delete(ids=ids)
                 self._edges_changed((), (
                     e for m in part for e in _edges(m.id, m.stored_links or m.link_pairs())))
 
     def _rows_clear(self, ids: Sequence[str]) -> None:
         """Delete every row of the collection."""
         with self._gate():
-            self.collection.delete(ids=list(ids))
+            with self._stored(ids), self._index_in_use(changes=True):
+                self.collection.delete(ids=list(ids))
             self._links_mark_built(0)
 
     def _rows_reload(self, ids: Sequence[str], documents: Sequence[str],
                      metadatas: Sequence[Mapping[str, Any]]) -> None:
         """Put rows back exactly as read, embedding them again. Runs without
         the embedder check: it is how a mismatch is repaired."""
-        with self._gate():
-            self.collection.add(ids=list(ids), documents=list(documents),
-                                metadatas=[dict(m) for m in metadatas])
+        rows = {"documents": list(documents), "metadatas": [dict(m) for m in metadatas],
+                "embeddings": self._chroma_ef(input=list(documents))}
+        with self._gate(), self._stored(ids, rows), self._index_in_use(changes=True):
+            self.collection.add(ids=list(ids), **rows)

@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import os
+import sys
 from typing import Optional
+
 import typer
+from chromadb.errors import ChromaError
 
 from importlib.metadata import version, PackageNotFoundError
 
-from ai_houkai.cli.config import load as load_config, load_feedback, load_quota
-from ai_houkai.memory_system import MemoryStore
+from ai_houkai.cli.config import (load as load_config, load_corecall, load_experimental,
+                                   load_feedback, load_privacy,
+                                  load_quota)
+from ai_houkai.memory_system import MemoryStore, Scope, ScopeError
 from ai_houkai.memory_system.entities import auto_entities
 from ai_houkai.cli.commands.remember import remember
 from ai_houkai.cli.commands.recall import recall
@@ -46,6 +51,9 @@ from ai_houkai.cli.commands.diary import diary_app, wakeup
 from ai_houkai.cli.commands.entities import entities_app
 from ai_houkai.cli.commands.facts import fact_app
 from ai_houkai.cli.commands.links import links_app
+from ai_houkai.cli.commands.distill import distill_app
+from ai_houkai.cli.commands.privacy import privacy_app
+from ai_houkai.cli.commands.gap import gap_app
 from ai_houkai.cli.commands.topics import topics_app
 from ai_houkai.cli.commands.tui_cmd import tui
 from ai_houkai.cli.commands.maintenance import maintenance_app
@@ -63,7 +71,12 @@ app = typer.Typer(
     help="Manage AI-Houkai memories from the terminal.",
     no_args_is_help=True,
     add_completion=True,
+    # A traceback with local variables could show an API key.
+    pretty_exceptions_show_locals=False,
 )
+
+# What a setting, a path or a service that is wrong or away can raise.
+_EXPECTED = (ValueError, OSError, ImportError, RuntimeError, ChromaError)
 
 
 class _CliContext(dict):
@@ -94,7 +107,9 @@ class _CliContext(dict):
             entity_fn=auto_entities(cfg.auto_entities),
             # So that `doctor` and `rebuild-vectors` work on a damaged store.
             unclean_exit="report",
-            **load_quota(), **load_feedback(),
+            scope=self.get("scope"),
+            **load_quota(), **load_feedback(), **load_corecall(), **load_privacy(),
+            **load_experimental(),
         )
         self["store"] = store
         return store
@@ -122,6 +137,18 @@ def _callback(
         None, "--collection", "-C", envvar="AI_HOUKAI_COLLECTION",
         help="Override collection name",
     ),
+    owner: Optional[str] = typer.Option(
+        None, "--owner", envvar="AI_HOUKAI_OWNER_ID",
+        help="See and write only this owner's memories",
+    ),
+    agent: Optional[str] = typer.Option(
+        None, "--agent", envvar="AI_HOUKAI_AGENT_ID",
+        help="See and write only this agent's memories",
+    ),
+    session: Optional[str] = typer.Option(
+        None, "--session", envvar="AI_HOUKAI_SESSION_ID",
+        help="See and write only this session's memories",
+    ),
     _version: Optional[bool] = typer.Option(
         None, "--version", "-V",
         callback=_version_callback, is_eager=True, expose_value=False,
@@ -137,6 +164,10 @@ def _callback(
         cfg.collection = collection
 
     ctx.obj = _CliContext(cfg)
+    try:
+        ctx.obj["scope"] = Scope(owner or "", agent or "", session or "")
+    except ScopeError as exc:
+        raise typer.BadParameter(str(exc))
 
 
 def _register() -> None:
@@ -195,6 +226,9 @@ def _register() -> None:
     app.add_typer(links_app, name="links")
     app.add_typer(fact_app, name="fact")
     app.add_typer(topics_app, name="topics")
+    app.add_typer(distill_app, name="distill")
+    app.add_typer(privacy_app, name="privacy")
+    app.add_typer(gap_app, name="gap")
     app.add_typer(tags_app, name="tags")
     app.add_typer(trash_app, name="trash")
 
@@ -203,7 +237,14 @@ _register()
 
 
 def _main() -> None:
-    app()
+    try:
+        app()
+    except _EXPECTED as exc:
+        if os.environ.get("AI_HOUKAI_DEBUG"):
+            raise
+        typer.echo(f"Error: {exc or type(exc).__name__}\n"
+                   f"(AI_HOUKAI_DEBUG=1 shows where it was raised)", err=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import operator
 import re
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from .models import Memory
 
@@ -165,6 +165,24 @@ def _cosine_with_norms(a: list[float], b: list[float], na: float, nb: float) -> 
     per pair. ``sum`` sees the same products in the same order, so the value
     is bit-identical."""
     return sum(map(operator.mul, a, b)) / (na * nb) if na and nb else 0.0
+
+
+def _similar_to(vectors: Sequence[Sequence[float]]) -> Callable[[int], list[float]]:
+    """A function giving the cosine similarity of row *i* to every row.
+
+    For choices made one at a time among a few hundred rows: comparing the
+    pairs in Python took seconds with the vectors of a real embedder.
+    """
+    if _np is None or not vectors:
+        norms = [_norm(v) for v in vectors]
+        return lambda i: [_cosine_with_norms(vectors[i], v, norms[i], n)
+                          for v, n in zip(vectors, norms)]
+    rows = _np.asarray(vectors, dtype=_np.float64)
+    norms = _np.linalg.norm(rows, axis=1, keepdims=True)
+    units = _np.divide(rows, norms, out=_np.zeros_like(rows), where=norms > 0)
+    # Rounded, because the last digits can depend on where a row lies in the
+    # matrix, and equal texts have to stay equally similar.
+    return lambda i: _np.round(units @ units[i], 12).tolist()
 
 
 def _estimate_tokens(text: str) -> int:

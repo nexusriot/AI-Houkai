@@ -29,14 +29,13 @@ classifiers = [
 # own embedding_function. `pip install "ai-houkai[local]"` for the batteries.
 dependencies = [
     "chromadb>=0.5.0",
-    # Upper-bounded deliberately: mcp 2.0.0 deleted `mcp.server.fastmcp` (the
-    # FastMCP server was renamed to `mcp.server.mcpserver`), so an unbounded
-    # floor makes every fresh install resolve to a version this code cannot
-    # import. Lift the cap in the same change that ports
-    # ai_houkai/mcp_server/server.py to the 2.x API. The floor is the version
-    # the suite actually runs against — FastMCP's API churned considerably
-    # across 1.x, and older floors claimed compatibility nobody verified.
-    "mcp>=1.28.1,<2",
+    # The 2.x SDK: `mcp.server.mcpserver.MCPServer`, snake_case result fields,
+    # `subscriptions/listen`. 1.x cannot run this code (its FastMCP is a
+    # different class with different results), so the floor is a major
+    # version; within 2.x it is the release the suite runs against. Capped at
+    # the next major for the reason the old `<2` cap existed: 2.0 removed the
+    # module this server was built on.
+    "mcp>=2.4,<3",
     # config.toml parsing. tomllib landed in the 3.11 stdlib; on 3.10 the
     # config loader falls back to its backport, and the loader is reached from
     # the MCP server as well as the CLI, so this belongs in the core deps.
@@ -59,6 +58,15 @@ openai = ["openai>=1.50.0"]
 # pip install "ai-houkai[cli]"
 cli = ["typer>=0.12", "rich>=13.7"]
 
+# pip install "ai-houkai[crypto]"  — optional encryption of the journal and exports
+crypto = ["cryptography>=42"]
+
+# pip install "ai-houkai[langchain]"  — ai_houkai.integrations.langchain
+langchain = ["langchain-core>=0.3"]
+
+# pip install "ai-houkai[llamaindex]"  — ai_houkai.integrations.llamaindex
+llamaindex = ["llama-index-core>=0.13"]
+
 # pip install "ai-houkai[tui]"  — houkai tui memory browser (includes cli deps)
 tui = ["typer>=0.12", "rich>=13.7", "textual>=0.50"]
 
@@ -70,6 +78,7 @@ all = [
     "typer>=0.12",
     "rich>=13.7",
     "textual>=0.50",
+    "cryptography>=42",
 ]
 
 # pip install "ai-houkai[dev]"  — everything, including the local model
@@ -82,6 +91,7 @@ dev = [
     "typer>=0.12",
     "rich>=13.7",
     "textual>=0.50",
+    "cryptography>=42",
 ]
 
 # pip install "ai-houkai[test]"  — the FAST suite: no torch, no model download.
@@ -93,6 +103,7 @@ test = [
     "typer>=0.12",
     "rich>=13.7",
     "textual>=0.50",
+    "cryptography>=42",
 ]
 
 

@@ -44,7 +44,7 @@ import pytest
 
 from ai_houkai.memory_system import HybridWeights, MemoryStore
 from ai_houkai.memory_system.cards import CARD_TAG
-from ai_houkai.memory_system.store import CARD_EXPANSION
+from ai_houkai.memory_system.store import CARD_EXPANSION, GRAPH_WEIGHTS
 
 __all__ = ["EVAL_CONFIGS", "FakeEmbedder", "LookupEmbedder", "fake_embedder",
            "fake_store", "load_eval_fixture", "make_store"]
@@ -137,6 +137,7 @@ EVAL_CONFIGS: dict[str, dict[str, Any]] = {
     "hybrid+entity": {"default_mode": "hybrid", "weights": HybridWeights(entity=0.15),
                       **_NO_CARDS},
     "hybrid+cards": {"default_mode": "hybrid", "expand": CARD_EXPANSION, **_NO_CARDS},
+    "hybrid+graph": {"default_mode": "hybrid", "weights": GRAPH_WEIGHTS, **_NO_CARDS},
 }
 
 _TIME_FIELDS = ("created_at", "last_accessed", "expires_at", "valid_from",

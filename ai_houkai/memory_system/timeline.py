@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
+from pathlib import Path
+
+from ai_houkai.crypto import (KEYCHECK, EncryptionError, EncryptionKeyError, keycheck_path,
+                              open_store_cipher)
+
 from .gateway import whole
-from .journal import JournalEntry
-from .models import Memory
+from .journal import CompactSummary, Journal, JournalEntry, has_sealed_lines, journal_scope
+from .models import Memory, Scope
 from .validate import same_number
 
 ChangeKind = Literal["upsert", "delete", "link", "signal", "reset"]
@@ -24,6 +30,12 @@ _KINDS: dict[str, ChangeKind | None] = {
     "feedback": "signal",
     "nuke": "reset", "rebuild_vectors": "reset", "restore_backup": "reset",
     "export": None, "backup": None,
+    # A compaction's stand-in for older entries, and what took its number
+    # before: whoever was reading there has to start over.
+    "snapshot": "reset", "compact": None,
+    # An erasure removes rows without saying which; the lines it blanked say
+    # nothing at all.
+    "erase": "reset", "erased": None,
 }
 
 
@@ -80,8 +92,109 @@ def _change_kind(entry: JournalEntry) -> ChangeKind | None:
     return _KINDS.get(entry.op, "reset")
 
 
+def _replay_link(state: dict[str, dict], meta: dict, *, add: bool) -> None:
+    src, dst = meta.get("src_id"), meta.get("dst_id")
+    rel = meta.get("rel")
+    if not src or src not in state:
+        return
+    links = state[src].setdefault("links", [])
+    if add:
+        if not any(l.get("to") == dst and l.get("rel") == rel for l in links):
+            links.append({"to": dst, "rel": rel})
+    else:
+        # A rel=None unlink removes several rels, recorded in removed_rels.
+        rels = meta.get("removed_rels") or ([rel] if rel else None)
+        state[src]["links"] = [
+            l for l in links
+            if not (l.get("to") == dst and (rels is None or l.get("rel") in rels))
+        ]
+
+
+def replay(state: dict[str, dict], e: JournalEntry) -> None:
+    """Apply one journal entry to *state*, the rows of one collection by id.
+
+    What :meth:`TimelineMixin.state_at` and a compaction of the journal both
+    go by, so a compacted journal answers as the whole one did.
+    """
+    if e.op in ("remember", "import", "edit", "supersede", "restore", "snapshot") and e.after:
+        state[e.id] = dict(e.after)
+    elif e.op == "forget":
+        state.pop(e.id, None)
+    elif e.op == "nuke":
+        # One made within a scope removed that scope's rows only.
+        within = Scope.of((e.meta or {}).get("memory_scope"))
+        for mid in [m for m, row in state.items() if within.matches(row)]:
+            del state[mid]
+    elif e.op == "link":
+        _replay_link(state, e.meta or {}, add=True)
+    elif e.op == "unlink":
+        _replay_link(state, e.meta or {}, add=False)
+    elif e.op == "undo":
+        # An undo either restores a snapshot (before/after captured) or,
+        # for an undone remember, deletes the memory.
+        if e.after:
+            state[e.id] = dict(e.after)
+        elif (e.meta or {}).get("of_op") == "remember":
+            state.pop(e.id, None)
+
+
 class TimelineMixin:
     """Journal-backed history and undo, mixed into :class:`MemoryStore`."""
+
+    def _open_journal(self, journal_path: str | None, rotate_mb: int, keep_days: int,
+                      key: str | None, read_only: bool = False) -> Journal:
+        """This collection's journal. With *key* it is kept encrypted; one that
+        already is cannot be opened without the key it was encrypted with."""
+        path = Path(journal_path) if journal_path else Path(self.path).parent / "journal.log"
+        if not keycheck_path(path.parent).exists() and has_sealed_lines(path):
+            raise EncryptionError(
+                f"the journal in {path.parent} is encrypted and its key record, "
+                f"{KEYCHECK}, is missing: put that file back from a backup")
+        opened = open_store_cipher(path.parent, key, create=not read_only)
+        self._cipher = opened[0] if opened else None
+        return Journal(path, rotate_mb=rotate_mb, keep_days=keep_days,
+                       scope=journal_scope(self.path, self.collection_name),
+                       cipher=opened[1] if opened else None)
+
+    @whole
+    def compact_journal(self, *, keep_days: float = 30.0,
+                        before: float | None = None) -> CompactSummary:
+        """Fold the journal's older part into one entry per memory.
+
+        Everything written before *before* (default: more than *keep_days*
+        ago) is replaced by a snapshot of each memory as it was at that
+        moment. :meth:`state_at`, :meth:`get_at` and :meth:`history` answer as
+        before for any time from then on; earlier than that, the journal no
+        longer knows. Entries of that part can no longer be undone. The journal
+        is shared by every collection of the store, and all of it is folded.
+        """
+        self._whole_store_only("compact_journal")
+        self._refuse_if_read_only()
+        if before is None:
+            if not (isinstance(keep_days, (int, float)) and not isinstance(keep_days, bool)
+                    and keep_days >= 0):
+                raise ValueError("keep_days must be a number >= 0")
+            before = time.time() - keep_days * 86_400
+        summary = self.journal.compact(float(before), replay)
+        if summary.folded:
+            self._journal("compact", "", meta=summary.to_dict())
+        return summary
+
+    def encrypt_journal(self, *, decrypt: bool = False) -> int:
+        """Write every journal line again with this store's key, so that what
+        was written before the key was set is sealed too; returns how many
+        changed. With *decrypt*, the reverse: plain lines, and the store no
+        longer asks for a key."""
+        self._whole_store_only("encrypt_journal")
+        self._refuse_if_read_only()
+        if self.journal.cipher is None:
+            raise EncryptionKeyError("this store was opened without an encryption key")
+        if not decrypt:
+            return self.journal.recode(self.journal.cipher)
+        changed = self.journal.recode(None)
+        keycheck_path(self.journal.path.parent).unlink(missing_ok=True)
+        self._cipher = None
+        return changed
 
     @staticmethod
     def _entry_touches(entry: JournalEntry, memory_id: str) -> bool:
@@ -112,24 +225,6 @@ class TimelineMixin:
         return [e for e in self.journal.read(include_archives=include_archives)
                 if self._entry_touches(e, memory_id)]
 
-    @staticmethod
-    def _replay_link(state: dict[str, dict], meta: dict, *, add: bool) -> None:
-        src, dst = meta.get("src_id"), meta.get("dst_id")
-        rel = meta.get("rel")
-        if not src or src not in state:
-            return
-        links = state[src].setdefault("links", [])
-        if add:
-            if not any(l.get("to") == dst and l.get("rel") == rel for l in links):
-                links.append({"to": dst, "rel": rel})
-        else:
-            # A rel=None unlink removes several rels, recorded in removed_rels.
-            rels = meta.get("removed_rels") or ([rel] if rel else None)
-            state[src]["links"] = [
-                l for l in links
-                if not (l.get("to") == dst and (rels is None or l.get("rel") in rels))
-            ]
-
     def state_at(self, timestamp: float, *,
                  include_archives: bool = True) -> list[Memory]:
         """Reconstruct the live memories as of *timestamp* by replaying the journal.
@@ -143,23 +238,7 @@ class TimelineMixin:
         """
         state: dict[str, dict] = {}
         for e in self.journal.read(until=timestamp, include_archives=include_archives):
-            if e.op in ("remember", "import", "edit", "supersede", "restore") and e.after:
-                state[e.id] = dict(e.after)
-            elif e.op == "forget":
-                state.pop(e.id, None)
-            elif e.op == "nuke":
-                state.clear()
-            elif e.op == "link":
-                self._replay_link(state, e.meta or {}, add=True)
-            elif e.op == "unlink":
-                self._replay_link(state, e.meta or {}, add=False)
-            elif e.op == "undo":
-                # An undo either restores a snapshot (before/after captured) or,
-                # for an undone remember, deletes the memory.
-                if e.after:
-                    state[e.id] = dict(e.after)
-                elif (e.meta or {}).get("of_op") == "remember":
-                    state.pop(e.id, None)
+            replay(state, e)
         # A chunk's position is not journaled when it shifts, so a replayed one
         # could be wrong: report none.
         return [Memory.from_dict({**d, "chunk_index": -1}) for d in state.values()]
@@ -236,6 +315,8 @@ class TimelineMixin:
         """
         if entry.scope != self.journal.scope:
             return False
+        if self._scope and not self._journaled_in_scope(entry):
+            return False
         if entry.op == "remember":
             ok = self.forget(entry.id)
             if ok:
@@ -251,7 +332,7 @@ class TimelineMixin:
             mem = Memory.from_dict(entry.before)
             with self._quota_waived():
                 self._rows_add([mem])
-            self._links_restore([mem])
+            self._links_restore([mem.id])
             # `trash` deletes through `forget`, so undoing that entry brings the
             # row back — and a trash entry for a live memory is a recovery point
             # that recovers nothing, while making `trash_restore` a silent no-op

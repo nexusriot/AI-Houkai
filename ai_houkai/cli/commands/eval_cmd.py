@@ -25,7 +25,7 @@ from __future__ import annotations
 import json as jsonlib
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 import typer
 from rich.console import Console
@@ -33,7 +33,8 @@ from rich.table import Table
 from typer.core import TyperGroup
 
 from ai_houkai.cli import output as out
-from ai_houkai.eval import EvalCase, cases_from_feedback, check_baseline, evaluate
+from ai_houkai.eval import (EvalCase, cases_from_feedback, cases_from_gaps, check_baseline,
+                            evaluate, metrics_by_tag, signal_agreement)
 from ai_houkai.memory_system import ExpandSpec, HybridWeights
 from ai_houkai.sidecar import write_json
 from ai_houkai.timeparse import parse_timestamp
@@ -144,6 +145,10 @@ def eval_cmd(
         False, "--per-case", help="Show a row per query"),
     tag: Optional[str] = typer.Option(
         None, "--tag", help="Evaluate only the cases carrying this tag"),
+    by_tag: bool = typer.Option(
+        False, "--by-tag",
+        help="Also report the metrics over the cases of each tag, to see "
+             "which kind of question the ranking is weak at"),
     check_against: Optional[Path] = typer.Option(
         None, "--check-baseline",
         help="Exit 1 if a gated metric fell below this baseline file"),
@@ -234,6 +239,7 @@ def eval_cmd(
             "no_result_accuracy": result.no_result_accuracy,
             "latency_ms": result.latency_ms,
             **({"baseline_failures": failures} if check_against else {}),
+            **({"by_tag": metrics_by_tag(cases, result)} if by_tag else {}),
             "config": {"mode": mode, "fusion": fusion, "graph": graph,
                        "entity_weight": entity_weight, "utility_weight": utility_weight,
                        "diversity": diversity, "dedup_threshold": dedup_threshold,
@@ -262,6 +268,18 @@ def eval_cmd(
     for name, ms in result.latency_ms.items():
         table.add_row(f"latency {name}", f"{ms:.1f} ms")
     Console().print(table)
+
+    if by_tag:
+        kinds = Table(title="By tag")
+        for column in ("tag", "cases", f"hit rate@{ks}", f"recall@{ks}", "MRR", f"nDCG@{ks}",
+                       "no-result"):
+            kinds.add_column(column, justify="left" if column == "tag" else "right")
+        for name, m in metrics_by_tag(cases, result).items():
+            kinds.add_row(name, str(m["n"]), *(
+                "—" if m[key] is None else f"{m[key]:.3f}"
+                for key in ("hit_rate_at_k", "recall_at_k", "mrr", "ndcg_at_k",
+                            "no_result_accuracy")))
+        Console().print(kinds)
 
     if per_case:
         detail = Table(title="Per case")
@@ -296,6 +314,9 @@ def harvest_cmd(
     ctx: typer.Context,
     since: str = typer.Option("30d", "--since", help="How far back: 30d, 2w, or a date"),
     out_path: Optional[Path] = typer.Option(None, "--out", "-o", help="Write here, not to stdout"),
+    gaps: bool = typer.Option(False, "--gaps", help="Also the gaps closed by hand, with their answers"),
+    implicit: bool = typer.Option(
+        False, "--implicit", help="Also feedback the store drew from use (implicit_feedback)"),
 ) -> None:
     """Make a gold set from the feedback given since then.
 
@@ -309,7 +330,10 @@ def harvest_cmd(
         raise typer.BadParameter(str(e), param_hint="--since")
     entries = list(store.journal.read(since=start, include_archives=True))
     alive = store.get_many({e.id for e in entries if e.op == "feedback"})
-    cases = cases_from_feedback(entries, alive)
+    cases = cases_from_feedback(entries, alive, implicit=implicit)
+    if gaps:
+        answers = {str((e.meta or {}).get("new_id") or "") for e in entries if e.op == "supersede"}
+        cases += cases_from_gaps(entries, store.get_many(answers - {""}))
     text = "".join(jsonlib.dumps(c, ensure_ascii=False) + "\n" for c in cases)
     if out_path is None:
         typer.echo(text, nl=False)
@@ -318,3 +342,68 @@ def harvest_cmd(
     typer.echo(f"{len(cases)} case(s)." if cases else
                "No case: that takes feedback marked helpful, with the question it was about "
                "(feedback_log_queries).", err=True)
+
+
+@eval_app.command("signals")
+def signals_cmd(
+    ctx: typer.Context,
+    since: str = typer.Option("30d", "--since", help="How far back: 30d, 2w, or a date"),
+    json: bool = typer.Option(False, "--json", help="Emit raw JSON"),
+) -> None:
+    """Hold the feedback drawn from use against what was said outright.
+
+    Experimental (implicit_feedback). For memories that have both, how often
+    the two agree: the measure of whether learning from use can be trusted on
+    this store.
+    """
+    store = ctx.obj["store"]
+    try:
+        start = parse_timestamp(since)
+    except ValueError as e:
+        raise typer.BadParameter(str(e), param_hint="--since")
+    report = signal_agreement(store.journal.read(since=start, include_archives=True))
+    if json:
+        typer.echo(jsonlib.dumps(report, indent=2))
+        return
+    typer.echo(f"said outright: {report['explicit']}   drawn from use: {report['implicit']}")
+    for how, row in report["by"].items():
+        rate = "-" if row["rate"] is None else f"{row['rate']:.2f}"
+        typer.echo(f"  {how:8} {row['signals']:5} signals, {row['compared']:4} comparable, "
+                   f"agreement {rate}")
+    if report["rate"] is None:
+        typer.echo("Nothing to compare: that takes memories with feedback of both kinds.",
+                   err=True)
+    else:
+        typer.echo(f"agreement {report['rate']:.2f} over {report['compared']}")
+
+
+@eval_app.command("gaps")
+def gaps_cmd(
+    ctx: typer.Context,
+    threshold: Optional[List[float]] = typer.Option(
+        None, "--threshold", "-t", help="Similarity to try; repeat (default 0.5 0.6 0.7)"),
+    since: Optional[str] = typer.Option(None, "--since", help="How far back: 30d, 2w, or a date"),
+    json: bool = typer.Option(False, "--json", help="Emit raw JSON"),
+) -> None:
+    """Play the gaps closed by hand through automatic closing.
+
+    Experimental (gap_resolve). For each similarity: how many of those gaps
+    the store would have closed with the answer that was chosen (right), with
+    another memory (wrong), or not at all (missed). Changes nothing.
+    """
+    store = ctx.obj["store"]
+    try:
+        start = parse_timestamp(since) if since else None
+        rows = [store.gap_replay(threshold=t, since=start) for t in threshold or (0.5, 0.6, 0.7)]
+    except ValueError as e:
+        raise typer.BadParameter(str(e))
+    if json:
+        typer.echo(jsonlib.dumps(rows, indent=2))
+        return
+    typer.echo("threshold  gaps  right  wrong  missed  precision  recall")
+    for row in rows:
+        shown = ["-" if row[k] is None else f"{row[k]:.2f}" for k in ("precision", "recall")]
+        typer.echo(f"{row['threshold']:9.2f} {row['gaps']:5} {row['right']:6} {row['wrong']:6} "
+                   f"{row['missed']:7} {shown[0]:>10} {shown[1]:>7}")
+    if not rows[0]["gaps"]:
+        typer.echo("No gap closed by hand with an answer stored after it was opened.", err=True)

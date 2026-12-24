@@ -284,6 +284,9 @@ class TestAsyncSurfaceCompleteness:
             # Sync-only plumbing, or deliberately not part of the async surface.
             "as_actor", "journal", "collection", "client", "index",
             "trash_path", "embedder_name",
+            # The scope is ambient on the store: tasks running together would
+            # share it. An async store takes its scope when it is built.
+            "scoped",
         }
         missing = []
         for name in dir(MemoryStore):
@@ -366,10 +369,11 @@ class TestAsyncSurfaceParity:
     the two signatures mechanically instead of trusting review.
 
     ``as_actor`` is deliberately exempt — it is a synchronous context manager
-    for scoping the journal actor, not an awaitable operation.
+    for scoping the journal actor, not an awaitable operation. ``scoped`` is
+    exempt for the reason given above: ``AsyncMemoryStore(scope=)`` instead.
     """
 
-    EXEMPT = {"as_actor"}
+    EXEMPT = {"as_actor", "scoped"}
 
     @staticmethod
     def _sync_methods() -> dict[str, object]:

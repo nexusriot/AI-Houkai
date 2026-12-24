@@ -9,13 +9,33 @@ from .cards import CARD_TAG
 from .context import group_runs, run_lines
 from .fence import STANDING_HEADER, fence_block
 from .models import (
-    CompressedGroup, ExpandSpec, HybridWeights, Memory, MemoryType, PackResult, PackedMemory,
+    CompressedGroup, Conflict, ExpandSpec, HybridWeights, Memory, MemoryType, PackResult,
+    PackedMemory,
     _is_standing, _is_valid_at,
 )
 from .sanitize import sanitize_query as _sanitize
 from .textmath import _cluster_by_jaccard, _compress_group, _estimate_tokens, fanout_queries
 from .trust import TRUST_LEVELS, TrustLevel, trust_rank, worst_trust
+from .validate import encodable
 from .wakeup import HEADER as _WAKEUP_HEADER, _clip_entry, _identity
+
+
+_NOTE_CHARS = 80
+
+
+def _quoted(text: str) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= _NOTE_CHARS else flat[:_NOTE_CHARS - 1].rstrip() + "…"
+
+
+def _conflict_note(conflict: Conflict) -> str:
+    """One line saying that two packed memories disagree, and which is newer.
+    It takes no side: the newer one is not always the right one."""
+    a, b = conflict.a, conflict.b
+    newer = "second" if (b.valid_from or b.created_at) >= (a.valid_from or a.created_at) \
+        else "first"
+    return (f'- (conflict) "{_quoted(a.text)}" and "{_quoted(b.text)}" contradict each other; '
+            f"the {newer} is newer.")
 
 
 class PackMixin:
@@ -56,6 +76,7 @@ class PackMixin:
         entity: str | None = None,
         context: int = 0,
         exclude_tags: Iterable[str] | None = None,
+        surface_conflicts: bool = False,
     ) -> PackResult:
         """Assemble the highest-ranked memories that fit a token budget into a
         ready-to-inject context block.
@@ -96,6 +117,13 @@ class PackMixin:
 
         ``exclude_tags`` defaults to source cards when *expand* follows
         ``derived_from``, so the block holds chunks rather than index entries.
+
+        ``surface_conflicts=True`` says so in the block when two of the packed
+        memories contradict each other, instead of handing a model both as if
+        they agreed. It chooses nothing: the same memories are packed in the
+        same order, and each note is paid for from what is left of
+        ``token_budget``. A note that does not fit is left out, and
+        ``PackResult.conflicts`` lists every pair found either way.
         """
         count_fn = token_counter or _estimate_tokens
 
@@ -137,6 +165,7 @@ class PackMixin:
             ranked, token_budget=token_budget, count_fn=count_fn, header=header,
             compress=compress, compress_threshold=compress_threshold,
             compress_min_group=compress_min_group, fence=fence, extras=extras,
+            surface_conflicts=surface_conflicts,
         )
 
     def _pinned_memories(self, as_of: float | None = None) -> list[Memory]:
@@ -203,6 +232,7 @@ class PackMixin:
         compress_min_group: int = 2,
         fence: bool = False,
         extras: dict[str, dict[str, Any]] | None = None,
+        surface_conflicts: bool = False,
     ) -> PackResult:
         """Greedily pack already-ranked ``(memory, score)`` pairs to a token
         budget (shared by recall_pack and auto_context_pack). *extras* holds the
@@ -239,6 +269,21 @@ class PackMixin:
                 items.append(PackedMemory(memory=mem, score=score, tokens=cost))
                 (standing if stands else parts).append(line)
                 used += cost
+
+        # Before compression: saying that two packed lines disagree matters
+        # more than a summary of lines that were not packed.
+        conflicts: list[Conflict] | None = [] if surface_conflicts else None
+        noted = 0
+        if conflicts is not None and len(items) > 1:
+            conflicts = self._contradictions_among([p.memory for p in items])
+            for conflict in conflicts:
+                line = _conflict_note(conflict)
+                cost = count_fn(line)
+                if used + cost > token_budget:
+                    continue
+                parts.append(line)
+                used += cost
+                noted += 1
 
         compressed_groups: list[CompressedGroup] = []
         if compress and dropped:
@@ -278,6 +323,8 @@ class PackMixin:
             compressed_groups=compressed_groups,
             fenced=fence and bool(parts),
             overhead_tokens=overhead,
+            conflicts=conflicts,
+            conflicts_noted=noted,
         )
 
     def _assemble_wakeup(
@@ -377,6 +424,7 @@ class PackMixin:
         count_fn = token_counter or _estimate_tokens
         if sanitize_query:
             task = _sanitize(task).clean
+        encodable(task, "task")
         queries = fanout_queries(task, max_phrases)
 
         # One embedder call for all angles; each recall then finds its vector

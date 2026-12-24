@@ -88,3 +88,235 @@ test,entity|where do we use Redis|infra4=3
 test,entity|what was decided about Kafka|meet3=3
 test,entity|is Tomasz Zielinski available to review a carrier change|team8=3,team2=2
 test,entity|Nordlys Outdoor email languages|cust1=3,cust2=1
+# --- Tier 1: lexical | multihop | temporal | noanswer ---
+dev,lexical|KES-4012|code4012
+test,lexical|what does error KES-4012 mean|code4012
+test,lexical|KES-4013|code4013
+test,lexical|KES-4021|code4021
+test,lexical|what does error KES-4021 mean|code4021
+test,lexical|KES-4022|code4022
+dev,lexical|KES-4031|code4031
+test,lexical|what does error KES-4031 mean|code4031
+test,lexical|KES-4032|code4032
+test,lexical|KES-4044|code4044
+test,lexical|what does error KES-4044 mean|code4044
+test,lexical|KES-4051|code4051
+dev,lexical|KES-4052|code4052
+test,lexical|what does error KES-4052 mean|code4052
+test,lexical|KES-4107|code4107
+test,lexical|KES-4108|code4108
+test,lexical|what does error KES-4108 mean|code4108
+test,lexical|KES-4203|code4203
+dev,lexical|KES-4204|code4204
+test,lexical|what does error KES-4204 mean|code4204
+test,lexical|KES-4310|code4310
+test,lexical|KES-4311|code4311
+test,lexical|what does error KES-4311 mean|code4311
+test,lexical|KES-4402|code4402
+test,lexical|labels.max_batch|cfg_labels_max_batch
+test,lexical|default value of labels.max_batch|cfg_labels_max_batch
+test,lexical|labels.reprint_window_h|cfg_labels_reprint_window_h
+test,lexical|default value of labels.reprint_window_h|cfg_labels_reprint_window_h
+test,lexical|tracking.poll_interval_s|cfg_tracking_poll_interval_s
+dev,lexical|default value of tracking.poll_interval_s|cfg_tracking_poll_interval_s
+dev,lexical|tracking.stale_after_d|cfg_tracking_stale_after_d
+test,lexical|default value of tracking.stale_after_d|cfg_tracking_stale_after_d
+test,lexical|webhook.retry_backoff_ms|cfg_webhook_retry_backoff_ms
+test,lexical|default value of webhook.retry_backoff_ms|cfg_webhook_retry_backoff_ms
+test,lexical|webhook.max_attempts|cfg_webhook_max_attempts
+test,lexical|default value of webhook.max_attempts|cfg_webhook_max_attempts
+test,lexical|auth.session_idle_min|cfg_auth_session_idle_min
+dev,lexical|default value of auth.session_idle_min|cfg_auth_session_idle_min
+dev,lexical|auth.lockout_threshold|cfg_auth_lockout_threshold
+test,lexical|default value of auth.lockout_threshold|cfg_auth_lockout_threshold
+test,lexical|billing.grace_days|cfg_billing_grace_days
+test,lexical|default value of billing.grace_days|cfg_billing_grace_days
+test,lexical|billing.rounding_mode|cfg_billing_rounding_mode
+test,lexical|default value of billing.rounding_mode|cfg_billing_rounding_mode
+test,lexical|search.reindex_chunk|cfg_search_reindex_chunk
+dev,lexical|default value of search.reindex_chunk|cfg_search_reindex_chunk
+dev,lexical|export.max_rows|cfg_export_max_rows
+test,lexical|default value of export.max_rows|cfg_export_max_rows
+test,lexical|OPS-1183|ops1183
+test,lexical|OPS-1190|ops1190
+test,lexical|status of ticket OPS-1190|ops1190
+dev,lexical|OPS-1204|ops1204
+test,lexical|OPS-1217|ops1217
+test,lexical|status of ticket OPS-1217|ops1217
+test,lexical|OPS-1226|ops1226
+test,lexical|OPS-1231|ops1231
+test,lexical|status of ticket OPS-1231|ops1231
+dev,lexical|OPS-1245|ops1245
+test,lexical|OPS-1252|ops1252
+test,lexical|status of ticket OPS-1252|ops1252
+test,lexical|OPS-1260|ops1260
+test,lexical|OPS-1274|ops1274
+test,lexical|status of ticket OPS-1274|ops1274
+dev,lexical|OPS-1288|ops1288
+test,lexical|OPS-1293|ops1293
+test,lexical|status of ticket OPS-1293|ops1293
+test,lexical|kst-db-07|thing_kst_db_07
+dev,lexical|what is kst-db-07|thing_kst_db_07
+dev,lexical|kst-db-09|thing_kst_db_09
+test,lexical|kst-mq-02|thing_kst_mq_02
+test,lexical|what is kst-mq-02|thing_kst_mq_02
+test,lexical|kst-edge-11|thing_kst_edge_11
+test,lexical|kst-batch-04|thing_kst_batch_04
+dev,lexical|what is kst-batch-04|thing_kst_batch_04
+dev,lexical|ZT411|thing_zt411
+test,lexical|ZD621|thing_zd621
+test,lexical|what is ZD621|thing_zd621
+test,lexical|TC52x|thing_tc52x
+test,lexical|RFC-0042|thing_rfc_0042
+dev,lexical|what is RFC-0042|thing_rfc_0042
+dev,lexical|RFC-0057|thing_rfc_0057
+dev,multihop|what ended the blank pages in the returns portal for German merchants|hop0t
+test,multihop|what got the Lyon couriers back into the app after the spring update|hop1t
+test,multihop|why was the PostNord nightly manifest empty and what cured it|hop2t
+test,multihop|remedy for the wrong company address on invoice PDFs|hop3t
+dev,multihop|how was the double routing of Canary Islands parcels through Madrid stopped|hop4t
+test,multihop|what stopped the warehouse dashboard freezing after noon|hop5t
+test,multihop|why did Norwegian recipients get Swedish text messages and what changed|hop6t
+test,multihop|how were the timeouts on bulk label requests over a thousand parcels dealt with|hop7t
+dev,multihop|what was done about address autocomplete suggesting streets from the wrong city|hop8t
+test,multihop|how do we prevent scanned signatures being attached to the neighbouring parcel|hop9t
+test,multihop|reasoning behind choosing a managed Postgres service|hop10t
+test,multihop|what led the mobile team to a single codebase for both phone platforms|hop11t
+dev,multihop|why are tracking pages rendered on the server|hop12t
+test,multihop|what was behind stopping same-day delivery in rural postcodes|hop13t
+test,multihop|what prompted the fourteen character minimum for merchant passwords|hop14t
+test,multihop|why does the public API no longer accept XML|hop15t
+dev,multihop|reason support moved from email to a ticket form in the dashboard|hop16t
+test,multihop|why do warehouse shifts start at six|hop17t
+test,multihop|why are carrier contracts kept in the legal vault|hop18t
+test,multihop|why was the merchant loyalty programme shelved|hop19t
+dev,multihop|what is step three when onboarding a new warehouse hub|hop20t
+test,multihop|what has to be reconciled first when closing the books at month end|hop21t
+test,multihop|how long does production access last once the access board grants it|hop22t
+test,multihop|what form does the data handover take when a merchant is offboarded|hop23t
+dev,multihop|when does a new engineer take the pager after shadowing the on-call|hop24t
+test,multihop|how far ahead and by what means are merchant price changes announced|hop25t
+test,multihop|which lost parcel claims are paid without investigation|hop26t
+test,multihop|what must the driver see before a hazardous shipment is scanned out|hop27t
+dev,multihop|what happens after a red finding in the quarterly security review|hop28t
+test,multihop|when is the cut-off for the weekly merchant refund batch|hop29t
+test,multihop|which carrier is an example of still needing a paper manifest|hop30t
+test,multihop|an example of a merchant with a custom tracking page|hop31t
+dev,multihop|example of postcodes served only on fixed weekdays|hop32t
+test,multihop|an example of an outage caused by a third party|hop33t
+test,multihop|which integration is kept alive for a single customer|hop34t
+test,multihop|a small change that produced a cost saving|hop35t
+dev,multihop|a recipient complaint that revealed a product gap|hop36t
+test,multihop|example of a parcel we refuse to carry|hop37t
+test,multihop|which report is still produced by hand|hop38t
+test,multihop|an alert that is deliberately silenced at night|hop39t
+dev,multihop|how were the differing pricing calculator totals between dashboard and API reconciled|hop40t
+test,multihop|what keeps label printing going when a hub loses its internet link|hop41t
+test,multihop|what was done about damaged parcel photos filling the storage bucket|hop42t
+test,multihop|how does the merchant import tool now treat rows it cannot read|hop43t
+dev,multihop|how was dashboard search by recipient surname repaired|hop44t
+test,multihop|what prevents two hubs both reporting one parcel as received|hop45t
+test,multihop|why were password reset emails slow and what was changed|hop46t
+test,multihop|how was the stale price list on the carrier comparison page corrected|hop47t
+dev,multihop|what keeps drivers from being sent to pickup shops closed for a public holiday|hop48t
+test,multihop|what made exported reports readable in spreadsheet programs|hop49t
+test,multihop|why did we not build our own route planner|hop50t
+test,multihop|why can recipients not change the delivery address after dispatch|hop51t
+dev,multihop|why is the analytics warehouse refreshed hourly|hop52t
+test,multihop|why does customer support have no delete button for accounts|hop53t
+test,multihop|what made us publish uptime figures every month|hop54t
+test,multihop|how long is the code valid when returning a parcel from a locker|hop55t
+dev,multihop|how is a mid-month plan change for a merchant charged|hop56t
+test,multihop|deadline and check for a recipient's data export request|hop57t
+test,multihop|by when must a hub manager order extra vans for a peak day|hop58t
+test,multihop|what happens to keys and shared passwords when an engineer leaves|hop59t
+dev,temporal|what is the label backlog at the Gdansk hub now|ser_backlog38
+test,temporal|most recent figure for the label backlog at the Gdansk hub|ser_backlog38
+test,temporal|latest report on the label backlog at the Gdansk hub|ser_backlog38
+test,temporal|earliest recorded label backlog at the Gdansk hub|ser_backlog31
+test,temporal|label backlog at the Gdansk hub in week 33|ser_backlog33
+dev,temporal|label backlog at the Gdansk hub in week 36|ser_backlog36
+test,temporal|what is the on-time delivery rate now|ser_ontime38
+test,temporal|most recent figure for the on-time delivery rate|ser_ontime38
+test,temporal|latest report on the on-time delivery rate|ser_ontime38
+dev,temporal|earliest recorded on-time delivery rate|ser_ontime31
+test,temporal|on-time delivery rate in week 33|ser_ontime33
+test,temporal|on-time delivery rate in week 36|ser_ontime36
+test,temporal|what is the support ticket queue now|ser_queue38
+test,temporal|most recent figure for the support ticket queue|ser_queue38
+dev,temporal|latest report on the support ticket queue|ser_queue38
+test,temporal|earliest recorded support ticket queue|ser_queue31
+test,temporal|support ticket queue in week 33|ser_queue33
+test,temporal|support ticket queue in week 36|ser_queue36
+test,temporal|what is the weekly cloud spend now|ser_cloud38
+dev,temporal|most recent figure for the weekly cloud spend|ser_cloud38
+test,temporal|latest report on the weekly cloud spend|ser_cloud38
+test,temporal|earliest recorded weekly cloud spend|ser_cloud31
+dev,temporal|weekly cloud spend in week 33|ser_cloud33
+test,temporal|weekly cloud spend in week 36|ser_cloud36
+dev,temporal|what is the courier app crash rate now|ser_crash38
+test,temporal|most recent figure for the courier app crash rate|ser_crash38
+test,temporal|latest report on the courier app crash rate|ser_crash38
+test,temporal|earliest recorded courier app crash rate|ser_crash31
+test,temporal|courier app crash rate in week 33|ser_crash33
+dev,temporal|courier app crash rate in week 36|ser_crash36
+test,temporal|what is the parcels lost in transit now|ser_lost38
+test,temporal|most recent figure for the parcels lost in transit|ser_lost38
+test,temporal|latest report on the parcels lost in transit|ser_lost38
+dev,temporal|earliest recorded parcels lost in transit|ser_lost31
+test,temporal|parcels lost in transit in week 33|ser_lost33
+test,temporal|parcels lost in transit in week 36|ser_lost36
+dev,temporal|how long is an on-call shift|chg_oncall2=3,chg_oncall1=1
+test,temporal|how long is an on-call shift at present|chg_oncall2
+test,temporal|how long was an on-call shift originally|chg_oncall0
+test,temporal|when is the daily stand-up|chg_standup2=3,chg_standup1=1
+test,temporal|when is the daily stand-up at present|chg_standup2
+test,temporal|when was the daily stand-up originally|chg_standup0
+test,temporal|which browsers does the dashboard support|chg_browser2=3,chg_browser1=1
+test,temporal|which browsers does the dashboard support at present|chg_browser2
+dev,temporal|which browsers did the dashboard support originally|chg_browser0
+test,temporal|when does the code freeze before peak season start|chg_freeze2=3,chg_freeze1=1
+dev,temporal|when does the code freeze before peak season start at present|chg_freeze2
+test,temporal|when did the code freeze before peak season start originally|chg_freeze0
+dev,temporal|how much is the training budget per engineer|chg_budget2=3,chg_budget1=1
+test,temporal|how much is the training budget per engineer at present|chg_budget2
+test,temporal|how much was the training budget per engineer originally|chg_budget0
+test,temporal|how long are delivery photos kept|chg_retention2=3,chg_retention1=1
+test,temporal|how long are delivery photos kept at present|chg_retention2
+test,temporal|how long were delivery photos kept originally|chg_retention0
+test,temporal|how many approvals does a change need|chg_review2=3,chg_review1=1
+test,temporal|how many approvals does a change need at present|chg_review2
+dev,temporal|how many approvals did a change need originally|chg_review0
+test,temporal|who supplies our text message delivery|chg_vendor2=3,chg_vendor1=1
+dev,temporal|who supplies our text message delivery at present|chg_vendor2
+test,temporal|who supplies our text message delivery originally|chg_vendor0
+dev,noanswer|which carrier do we use for deliveries to Iceland|NONE
+test,noanswer|what is the commission rate for the reseller programme|NONE
+test,noanswer|how many electric vans does the fleet have|NONE
+test,noanswer|who is the head of the legal department|NONE
+dev,noanswer|what is the maximum insured value for jewellery|NONE
+test,noanswer|is there a student discount for merchants|NONE
+test,noanswer|which bank holds the merchant escrow accounts|NONE
+test,noanswer|how do we handle parcels addressed to military bases|NONE
+dev,noanswer|what is the salary band for a senior courier|NONE
+test,noanswer|when was the company founded|NONE
+test,noanswer|which hub handles refrigerated medicine|NONE
+test,noanswer|what is our policy on delivering alcohol to minors|NONE
+dev,noanswer|how many parcels did we carry in our first year|NONE
+test,noanswer|do we offer delivery by bicycle in Copenhagen|NONE
+test,noanswer|what is the office dog policy|NONE
+test,noanswer|who designed the company logo|NONE
+dev,noanswer|what are the opening hours of the staff canteen|NONE
+test,noanswer|which airline carries our parcels to Japan|NONE
+test,noanswer|how is carbon offsetting priced for merchants|NONE
+test,noanswer|what colour are the new courier uniforms|NONE
+dev,noanswer|is there a referral bonus for hiring warehouse staff|NONE
+test,noanswer|what is the weight limit for drone delivery|NONE
+test,noanswer|which insurer covers the warehouse buildings|NONE
+test,noanswer|how do we deliver to houseboats|NONE
+dev,noanswer|what is the dress code for hub visitors|NONE
+test,noanswer|who audits the annual accounts|NONE
+test,noanswer|how many languages does the phone support line cover|NONE
+test,noanswer|what is the share price|NONE
+dev,noanswer|do couriers get a fuel card|NONE
+test,noanswer|which law firm handles our trademark filings|NONE

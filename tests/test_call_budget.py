@@ -16,7 +16,8 @@ from ai_houkai.cli import output
 from ai_houkai.embed import EmbeddingError, EmbeddingRefused, OpenAICompatibleEmbedder
 from ai_houkai.eval import EvalCase, evaluate
 from ai_houkai.memory_system import (DecayEngine, ExpandSpec, Memory, MemoryStore,
-                                     ReflectionEngine, journal, reflection)
+                                     ReflectionEngine, journal, recall, reflection, textmath)
+from ai_houkai.memory_system.textmath import _cosine_sim
 from ai_houkai.testing import FakeEmbedder, make_store
 
 WRITES = ("add", "update", "upsert", "delete")
@@ -487,3 +488,120 @@ def test_short_ids_are_found_in_one_read_of_the_ids(budget, monkeypatch):
         output.resolve_id_prefixes(store, ["zzzz"])
     with pytest.raises(ValueError, match="Ambiguous"):
         output.resolve_id_prefixes(store, [""])
+
+
+def test_bulk_writes_fill_the_requests_of_a_hosted_embedder(tmp_path, monkeypatch):
+    """Batches of 128 cost twice the requests an embedder that takes 256 needs."""
+    sizes: list[int] = []
+
+    def post(url, payload, headers, timeout):
+        sizes.append(len(payload["input"]))
+        return {"data": [{"index": i, "embedding": FakeEmbedder()._vector(text)}
+                         for i, text in enumerate(payload["input"])]}
+    monkeypatch.setattr(embed, "_post_json", post)
+    store = MemoryStore(str(tmp_path / "s"), embedding_function=OpenAICompatibleEmbedder(
+        "", "m", "http://embedder"))
+    texts = [f"text number {i}" for i in range(300)]
+    paragraphs = "\n\n".join(f"## Head {i}\n\nParagraph {i} has quite enough words in it to "
+                             f"become a chunk of its own." for i in range(300))
+    for write in (lambda: store.remember_many(texts),
+                  lambda: store.checkpoint([f"{t} again" for t in texts]),
+                  lambda: store.ingest(paragraphs, source="text:big", max_chunks=None)):
+        sizes.clear()
+        write()
+        assert len(sizes) == 2 and sizes[0] == 256
+    sizes.clear()
+    store.rebuild_vectors()
+    assert len(sizes) == -(-store.count() // 256)
+    store.client.close()
+
+
+@pytest.mark.parametrize("regenerate", [False, True])
+def test_an_import_embeds_again_only_when_told_to(budget, tmp_path, regenerate):
+    """Asked to, it used to keep the vectors of the file if the model's name fitted."""
+    _fill(budget.store, 5, "row")
+    budget.store.export(tmp_path / "x.ahkai")
+    budget.store.nuke()
+    budget.embedder.calls.clear()
+    budget.store.import_(tmp_path / "x.ahkai", regenerate_vectors=regenerate)
+    embedded = [t for call in budget.embedder.calls for t in call if "fact number" in t]
+    assert len(embedded) == (5 if regenerate else 0)
+    assert len(budget.store.recall("row fact number 1", k=5)) == 5
+
+
+def _picked_pair_by_pair(scored, k, vectors, diversity, dedup):
+    """The choice as it is defined: every candidate against every one selected."""
+    values = [s for _, s in scored]
+    low, span = min(values), max(values) - min(values)
+    pool, chosen = list(scored), []
+    while pool and len(chosen) < k:
+        best = None
+        for i, (mem, score) in enumerate(pool):
+            known = mem.id in vectors
+            sims = [_cosine_sim(vectors[mem.id], vectors[c.id]) for c, _ in chosen
+                    if known and c.id in vectors]
+            nearest = max(sims, default=0.0)
+            if dedup is not None and sims and nearest >= dedup:
+                continue
+            value = score if diversity is None else (
+                diversity * ((score - low) / span if span > 1e-12 else 1.0)
+                - (1 - diversity) * nearest)
+            if best is None or value > best[0]:
+                best = (value, i)
+        if best is None:
+            break
+        chosen.append(pool.pop(best[1]))
+    return chosen
+
+
+@pytest.mark.parametrize("plain", [False, True], ids=["numpy", "python"])
+@pytest.mark.parametrize("diversity, dedup", [(0.5, None), (0.0, None), (1.0, 0.9),
+                                              (None, 0.8), (0.3, 0.7)])
+def test_diverse_results_are_the_ones_defined(tmp_path, monkeypatch, plain, diversity, dedup):
+    if plain:
+        monkeypatch.setattr(textmath, "_np", None)
+    store, rng = make_store(tmp_path / "s"), random.Random(4)
+    for _ in range(8):
+        n = rng.randint(1, 30)
+        scored = sorted(((Memory(id=f"m{i}", text=str(i), type="semantic"), rng.random())
+                         for i in range(n)),
+                        key=lambda hit: -hit[1])
+        # A few directions, so that near-duplicates occur; some rows have no
+        # vector, and one is all zeros.
+        vectors = {m.id: [round(rng.gauss(0, 1)) + rng.gauss(0, 0.05) for _ in range(4)]
+                   for m, _ in scored if rng.random() < 0.9}
+        if vectors:
+            vectors[next(iter(vectors))] = [0.0] * 4
+        k = rng.randint(1, n + 2)
+        got = store._mmr_select(scored, k, vectors, diversity, dedup)
+        assert [m.text for m, _ in got] == [
+            m.text for m, _ in _picked_pair_by_pair(scored, k, vectors, diversity, dedup)]
+    store.client.close()
+
+
+@pytest.mark.parametrize("k", [5, 40])
+def test_diverse_results_take_one_row_of_comparisons_each(tmp_path, monkeypatch, k):
+    """All pairs were compared for every result: k=40 took a second."""
+    rows = []
+    real = recall._similar_to
+
+    def counted(vectors):
+        row = real(vectors)
+        return lambda i: rows.append(i) or row(i)
+    monkeypatch.setattr(recall, "_similar_to", counted)
+    store = make_store(tmp_path / "s")
+    _fill(store, 80, "row")
+    assert len(store.recall("fact", k=k, diversity=0.5)) == k
+    assert len(rows) == k - 1
+    store.client.close()
+
+
+def test_a_checkpoint_finds_its_own_duplicates(tmp_path):
+    class Same(FakeEmbedder):
+        def __call__(self, input):  # noqa: A002 - Chroma's parameter name
+            return super().__call__([t.split(" v")[0] for t in input])
+    store = MemoryStore(str(tmp_path / "s"), embedding_function=Same())
+    done = store.checkpoint([f"decision {i} v{v}" for v in range(3) for i in range(4)])
+    assert (store.count(), done.duplicates) == (4, 8)
+    assert done.ids == done.ids[:4] * 3
+    store.client.close()

@@ -540,3 +540,12 @@ def test_the_local_embedder_is_chromas_own(tmp_path):
     ours = local_embedder("all-MiniLM-L6-v2")
     assert np.allclose(ours(["some text"]), chromas(["some text"]))
     assert (ours.name(), ours.get_config()) == (chromas.name(), chromas.get_config())
+
+
+@pytest.mark.parametrize("ending", ["", "/", "/v1", "/v1/"])
+def test_the_address_may_end_in_v1_or_not(stub, ending):
+    """Most services print it with /v1, and that asked for /v1/v1/embeddings."""
+    base, handler = stub
+    handler.routes["/v1/embeddings"] = (200, _openai_payload)
+    OpenAICompatibleEmbedder("", "m", base + ending)(["x"])
+    assert [r["path"] for r in handler.seen] == ["/v1/embeddings"]

@@ -4,15 +4,18 @@ Run with:
     ai-houkai-mcp
     # or: python -m ai_houkai.mcp_server.server [--read-only] [--profile core]
 
-Tools exposed (58):
+Tools exposed (64):
     remember(text, type?, tags?, importance?, source?, on_conflict?, polarity?, expires_at?, ttl_seconds?, pinned?, trust?, idempotent?)
     remember_many(items, batch_size?, on_conflict?, idempotent?)
     get(memory_id)
     edit(memory_id, text?, type?, tags?, importance?, polarity?, source?, clear_source?, expires_at?, pinned?, trust?)
     recall(query, k?, type?, tag?, min_importance?, source?, since?, until?, mode?, overfetch?, include_superseded?, include_expired?, explain?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, expand_*?, sanitize_query?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?)
-    recall_pack(query, token_budget?, type?, tag?, min_importance?, source?, since?, until?, mode?, max_items?, compress?, compress_threshold?, compress_min_group?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, header?, expand_*?, sanitize_query?, fence?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?)
+    recall_pack(query, token_budget?, type?, tag?, min_importance?, source?, since?, until?, mode?, max_items?, compress?, compress_threshold?, compress_min_group?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, header?, expand_*?, sanitize_query?, fence?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, surface_conflicts?)
     auto_context(task, token_budget?, max_phrases?, mode?, min_cosine?, touch?, header?, compress?, compress_threshold?, compress_min_group?, sanitize_query?, fence?, utility_weight?)
     feedback(ids, signal, weight?, query?)
+    gap_open(question, tags?, importance?)
+    gap_list(status?, limit?)
+    gap_resolve(gap_id, answer_id)
     forget(memory_id)
     purge_expired(dry_run?)
     list_recent(limit?, include_superseded?, include_expired?)
@@ -30,6 +33,9 @@ Tools exposed (58):
     restore(memory_id)
     undo(ts?, memory_id?, seq?)
     nuke(confirm)
+    erase_scope(owner_id?, agent_id?, session_id?, apply?, confirm?)
+    pii_scan(limit?)
+    compact_journal(keep_days?)
     eval_recall(cases, k?, mode?, fusion?, graph?, diversity?, dedup_threshold?, min_cosine?)
     merge(target_id, other_id, separator?)
     versions(memory_id)
@@ -57,7 +63,7 @@ Tools exposed (58):
     diary_read(agent, last_n?, project?, since?)
     wakeup(token_budget?, project?, min_trust?)
     spool_status()
-    suggest_links(max_links?, max_per_memory?)
+    suggest_links(max_links?, max_per_memory?, basis?, min_count?)
     apply_links(plan, force?)
     fact_assert(subject, predicate, object, valid_from?, single_valued?, importance?, trust?, source?)
     fact_retract(subject, predicate, object?, ended?)
@@ -81,6 +87,7 @@ import argparse
 import logging
 import os
 import time
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 from ai_houkai.capabilities import (
@@ -95,14 +102,18 @@ from ai_houkai import spool
 from ai_houkai.hooks.config import load_hooks
 from ai_houkai.maintenance.scheduler import MaintenanceScheduler
 from ai_houkai.maintenance.state import state_path_for
-from ai_houkai.cli.config import load_feedback, load_maintenance, load_quota
+from ai_houkai.cli.config import (load_corecall, load_experimental, load_feedback,
+                                   load_maintenance, load_privacy,
+                                   load_quota)
 from ai_houkai.mcp_server import prompts, resources
 from ai_houkai.mcp_server.gated import GatedMCP
-from ai_houkai.memory_system import MemoryStore
+from ai_houkai.memory_system import MemoryStore, Scope
 from ai_houkai.memory_system.importance import score_importance
 from ai_houkai.memory_system.curation import MergeError
 from ai_houkai.memory_system.sanitize import remote_default
 from ai_houkai.memory_system.autolinks import MAX_LINKS, MAX_PER_MEMORY
+from ai_houkai.memory_system.corecall import MIN_COUNT
+from ai_houkai.memory_system.gaps import gap_report
 from ai_houkai.memory_system.backup import DEFAULT_DIR, BackupError
 from ai_houkai.memory_system.context import CONTEXT_KEYS
 from ai_houkai.memory_system.entities import auto_entities
@@ -128,7 +139,14 @@ SERVER_INSTRUCTIONS = (
     "memory."
 )
 
-mcp = GatedMCP("AI-Houkai", instructions=SERVER_INSTRUCTIONS)
+def _package_version() -> str:
+    try:
+        return version("ai-houkai")
+    except PackageNotFoundError:    # run from a checkout that was never installed
+        return ""
+
+
+mcp = GatedMCP("AI-Houkai", instructions=SERVER_INSTRUCTIONS, version=_package_version())
 
 log = logging.getLogger(__name__)
 
@@ -159,11 +177,16 @@ def get_store() -> MemoryStore:
             importance_fn=score_importance if auto_importance else None,
             entity_fn=auto_entities(),
             read_only=read_only_from_env(),
-            **load_quota(), **load_feedback(),
+            scope=Scope.from_env(),
+            **load_quota(), **load_feedback(), **load_corecall(), **load_privacy(),
+            **load_experimental(),
         )
         if _serving:
             _start_service(_store)
     return _store
+
+
+mcp.notifier.get_store = get_store
 
 
 def _start_service(store: MemoryStore) -> None:
@@ -267,7 +290,7 @@ def remember(
 @mcp.tool()
 def remember_many(
     items: list[dict[str, Any]],
-    batch_size: int = 128,
+    batch_size: int = 256,
     on_conflict: str | None = None,
     idempotent: bool = False,
 ) -> dict[str, Any]:
@@ -510,6 +533,7 @@ def recall(
             "expires_at": m.expires_at or None,
         }
 
+    get_store().note_recall(query, [hit[0].id for hit in hits])
     if explain or context:
         rows = []
         for m, score, extra in hits:
@@ -556,6 +580,7 @@ def recall_pack(
     as_of: float | None = None,
     sanitize_query: bool | None = None,
     fence: bool = False,
+    surface_conflicts: bool = False,
     entity: str | None = None,
     entity_weight: float | None = None,
     utility_weight: float | None = None,
@@ -592,6 +617,11 @@ def recall_pack(
     both pinned and trusted are rendered above it. Recommended whenever the
     text goes straight into a prompt. sanitize_query, entity, entity_weight and
     utility_weight behave as on `recall`. context renders each hit with its neighbouring chunks.
+
+    surface_conflicts=true adds a line to the block for each pair of packed
+    memories that contradict each other, saying which is newer, and returns
+    them as `conflicts`. It packs the same memories in the same order and takes
+    the notes out of the same budget; do not read both sides as agreeing.
     """
     pack = get_store().recall_pack(
         query=query,
@@ -627,6 +657,7 @@ def recall_pack(
         entity=entity,
         context=context,
         exclude_tags=exclude_tags,
+        surface_conflicts=surface_conflicts,
     )
     return {
         "text": pack.text,
@@ -655,6 +686,7 @@ def recall_pack(
             for cg in pack.compressed_groups
         ],
         **_fence_info(pack),
+        **pack.conflict_info(),
     }
 
 
@@ -768,6 +800,52 @@ def feedback(ids: list[str], signal: str, weight: float = 1.0,
     return {"ok": True, **feedback_report(ids, rated, signal)}
 
 
+@mcp.tool()
+def gap_open(question: str, tags: list[str] | None = None,
+             importance: float | None = None) -> dict[str, Any]:
+    """Record that you looked for something and memory does not hold it.
+
+    question: what is not known, as you would ask it. The gap is kept, so the
+    next search for it finds "this is not known" instead of nothing, and it is
+    closed when the answer arrives (`gap_resolve`). Asking an open one again
+    stores nothing and counts as one more asking. Recall first: do not open a
+    gap for something memory already answers.
+    """
+    try:
+        gap, new = get_store().gap_open(question, tags=tags or (), importance=importance)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, "new": new, **gap_report(gap)}
+
+
+@mcp.tool()
+def gap_list(status: str = "open", limit: int = 50) -> dict[str, Any]:
+    """List what memory is known not to hold, newest first.
+
+    status: open | resolved | all. A resolved gap names the memory that
+    answered it (answered_by).
+    """
+    try:
+        gaps = get_store().gap_list(status, limit=limit)  # type: ignore[arg-type]
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, "gaps": [gap_report(g) for g in gaps], **get_store().gap_status()}
+
+
+@mcp.tool()
+def gap_resolve(gap_id: str, answer_id: str) -> dict[str, Any]:
+    """Close a gap: the memory answer_id answers it.
+
+    Store the answer with `remember` first. The gap leaves the working set and
+    points at its answer; `restore` reopens it, and it reopens by itself if the
+    answer is forgotten.
+    """
+    try:
+        return {"ok": True, **gap_report(get_store().gap_resolve(gap_id, answer_id))}
+    except (KeyError, ValueError) as e:
+        return {"ok": False, "error": str(e.args[0] if e.args else e)}
+
+
 def _mem_dict(mem: Any) -> dict[str, Any]:
     """Full memory record shared by the get / restore / subgraph tools."""
     return {
@@ -794,6 +872,7 @@ def _mem_dict(mem: Any) -> dict[str, Any]:
         "valid_from": mem.valid_from,
         "valid_until": mem.valid_until,
         "links": [{"to": lnk.to, "rel": lnk.rel} for lnk in mem.links],
+        **mem.scope.as_dict(),
     }
 
 
@@ -808,6 +887,7 @@ def get(memory_id: str) -> dict[str, Any]:
     mem = get_store().get(memory_id)
     if mem is None:
         return {"found": False, "id": memory_id}
+    get_store().note_use([mem.id], "opened")
     return {"found": True, **_mem_dict(mem)}
 
 
@@ -1005,7 +1085,9 @@ def stats() -> dict[str, Any]:
     store = get_store()
     return {"count": store.count(), "path": store.path,
             "collection": store.collection_name, "links": store.links_status(),
-            "feedback": store.feedback_status(), **_quota_info(store)}
+            "feedback": store.feedback_status(),
+            **({"scope": store.scope.as_dict()} if store.scope else {}),
+            **_quota_info(store)}
 
 
 @mcp.tool()
@@ -1020,6 +1102,7 @@ def link(
     """
     try:
         get_store().link(src_id=src_id, dst_id=dst_id, rel=rel)
+        get_store().note_use([src_id, dst_id], "linked")
         return {"ok": True, "src_id": src_id, "dst_id": dst_id, "rel": rel}
     except (KeyError, ValueError) as e:
         return {"ok": False, "error": str(e)}
@@ -1175,6 +1258,41 @@ def nuke(confirm: str = "") -> dict[str, Any]:
         return {"ok": False, "deleted": 0,
                 "error": 'refusing to nuke: pass confirm="DELETE ALL"'}
     return {"ok": True, "deleted": get_store().nuke()}
+
+
+@mcp.tool()
+def erase_scope(owner_id: str = "", agent_id: str = "", session_id: str = "",
+                apply: bool = False, confirm: str = "") -> dict[str, Any]:
+    """Erase everything written for one owner, agent or session, from every
+    file the store keeps: memories, trash, journal history. Irreversible.
+
+    Without apply it only counts what would go. Guarded: applying needs
+    confirm="ERASE". Returns a receipt; "complete" is false when something
+    could not be cleaned, and "residue" names the files. Best-effort: backups
+    and archives made earlier are not touched. Needs a server that is not
+    itself bound to a scope.
+    """
+    if apply and confirm != "ERASE":
+        return {"applied": False, "error": 'refusing to erase: pass confirm="ERASE"'}
+    return get_store().erase_scope(
+        {"owner_id": owner_id, "agent_id": agent_id, "session_id": session_id}, apply=apply)
+
+
+@mcp.tool()
+def pii_scan(limit: int = 50) -> dict[str, Any]:
+    """Which memories hold personal data (emails, phone and card numbers,
+    IBANs, credentials). Read-only. Returns ids and kinds, never a value."""
+    return get_store().pii_scan(limit=limit)
+
+
+@mcp.tool()
+def compact_journal(keep_days: float = 30.0) -> dict[str, Any]:
+    """Fold journal history older than keep_days into one snapshot per memory.
+
+    History from then on is kept as it is; older entries can no longer be
+    undone or inspected one by one. Returns what was folded.
+    """
+    return get_store().compact_journal(keep_days=keep_days).to_dict()
 
 
 @mcp.tool()
@@ -1759,13 +1877,24 @@ def spool_status() -> dict[str, Any]:
 
 @mcp.tool()
 def suggest_links(max_links: int = MAX_LINKS,
-                  max_per_memory: int = MAX_PER_MEMORY) -> dict[str, Any]:
+                  max_per_memory: int = MAX_PER_MEMORY,
+                  basis: str = "entities",
+                  min_count: int = MIN_COUNT) -> dict[str, Any]:
     """Propose links between memories that mention the same names; writes nothing.
 
     Review the plan, drop what does not belong together, and pass the rest to
     apply_links. An empty plan usually means no entities are recorded.
+
+    basis="corecall" proposes instead from use: pairs that recalls returned
+    together at least min_count times. Empty unless the store counts that
+    (corecall = true in the config file, or AI_HOUKAI_CORECALL=1).
     """
     try:
+        if basis == "corecall":
+            return get_store().plan_corecall_links(
+                min_count=min_count, max_links=max_links, max_per_memory=max_per_memory)
+        if basis != "entities":
+            raise ValueError("basis must be 'entities' or 'corecall'")
         return get_store().plan_autolinks(max_links=max_links,
                                           max_per_memory=max_per_memory)
     except ValueError as e:
@@ -1780,6 +1909,8 @@ def apply_links(plan: dict[str, Any], force: bool = False) -> dict[str, Any]:
     what still can be. Each link is journaled and can be undone on its own.
     """
     try:
+        if isinstance(plan, dict) and plan.get("kind") == "corecall":
+            return get_store().apply_corecall_links(plan)
         return get_store().apply_autolinks(plan, force=force)
     except ValueError as e:
         return {"applied": 0, "error": str(e)}

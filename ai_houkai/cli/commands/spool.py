@@ -52,7 +52,7 @@ def drain_cmd(
     """File everything that is waiting, unless a running server will."""
     cfg = ctx.obj["config"]
     if not spool.has_pending(cfg.store_path, cfg.collection):
-        # A session-end hook asks for this even when it queued nothing.
+        # Run by hand or by a scheduler, this may well find nothing.
         spool.prune_failed(cfg.store_path, cfg.collection)
         typer.echo("Nothing to drain.")
         return

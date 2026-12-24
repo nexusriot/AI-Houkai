@@ -14,6 +14,7 @@ from typing import Optional
 import typer
 
 from ai_houkai.cli import output as out
+from ai_houkai.crypto import is_encrypted_archive, read_key_file
 from ai_houkai.sidecar import DAMAGED
 from ai_houkai.memory_system.store import (
     EXPORT_FORMAT,
@@ -72,8 +73,11 @@ def export_cmd(
     include_superseded: bool = typer.Option(False, "--include-superseded"),
     no_vectors: bool = typer.Option(False, "--no-vectors",
                                     help="Omit embeddings — smaller file"),
+    plain: bool = typer.Option(False, "--plain",
+                               help="Do not encrypt, even though the store has a key"),
 ) -> None:
-    """Export memories to a portable .ahkai file (gzipped JSONL)."""
+    """Export memories to a portable .ahkai file (gzipped JSONL), sealed with
+    the store's encryption key if it has one."""
     store = ctx.obj["store"]
     summary = store.export(
         path,
@@ -81,10 +85,12 @@ def export_cmd(
         include_superseded=include_superseded,
         types=[type] if type else None,
         tags=[tag] if tag else None,
+        encrypt=False if plain else None,
     )
     typer.echo(
         f"Exported {summary.count} memories → {summary.path} "
-        f"({summary.bytes:,} bytes, {summary.elapsed:.2f}s)"
+        f"({summary.bytes:,} bytes, {summary.elapsed:.2f}s"
+        f"{', encrypted' if summary.encrypted else ''})"
     )
 
 
@@ -102,6 +108,9 @@ def import_cmd(
     dry_run: bool = typer.Option(False, "--dry-run"),
     evict: bool = typer.Option(
         False, "--evict", help="Make room under the store's cap instead of refusing"),
+    key_file: Optional[str] = typer.Option(
+        None, "--key-file", help="File holding the key the archive was encrypted with, "
+                                 "when it is not the store's"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
     """Import memories from an .ahkai file."""
@@ -120,6 +129,7 @@ def import_cmd(
                 regenerate_vectors=regenerate_vectors,
                 dry_run=dry_run,
                 evict=evict,
+                key=read_key_file(key_file) if key_file else None,
             )
     except ImportConflictError as e:
         # Not an ImportError subclass — without this clause `--on-conflict
@@ -152,6 +162,10 @@ def info_cmd(
     if not fp.exists():
         typer.echo(f"Error: no such file: {fp}", err=True)
         raise typer.Exit(1)
+    if is_encrypted_archive(fp):
+        typer.echo(f"{fp}: an encrypted ai-houkai archive ({fp.stat().st_size:,} bytes). "
+                   f"Its header is sealed; import it into a store opened with its key.")
+        return
     try:
         with gzip.open(fp, "rt", encoding="utf-8") as f:
             header_line = f.readline()

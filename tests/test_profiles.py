@@ -41,7 +41,7 @@ def test_core_costs_about_a_third(monkeypatch):
 def test_core_parameters_exist(monkeypatch):
     full = tools(monkeypatch, "full")
     for name, cap in registry().items():
-        schema = full[name].inputSchema
+        schema = full[name].input_schema
         assert set(cap.core_params) <= set(schema.get("properties", {})), name
         if cap.core_params:
             assert "core" in cap.profiles, name
@@ -51,12 +51,12 @@ def test_core_parameters_exist(monkeypatch):
 def test_core_does_not_describe_what_it_leaves_out(monkeypatch):
     full, core = tools(monkeypatch, "full"), tools(monkeypatch, "core")
     for name, tool in core.items():
-        hidden = set(full[name].inputSchema["properties"]) - set(tool.inputSchema["properties"])
+        hidden = set(full[name].input_schema["properties"]) - set(tool.input_schema["properties"])
         for param in hidden:
             assert f"{param}:" not in tool.description, (name, param)
         assert tool.description.split("\n")[0] == full[name].description.split("\n")[0]
         for param in ("trust", "context"):
-            if param in tool.inputSchema["properties"] and f"{param}:" in full[name].description:
+            if param in tool.input_schema["properties"] and f"{param}:" in full[name].description:
                 assert f"{param}:" in tool.description, (name, param)
 
 
@@ -73,6 +73,9 @@ def test_a_parameter_left_out_still_works(monkeypatch, tmp_path):
         def recall(self, query, **kw):
             seen.update(kw)
             return []
+
+        def note_recall(self, query, ids):
+            pass
     monkeypatch.setattr(server, "get_store", Store)
     monkeypatch.setenv(PROFILE_ENV, "core")
     asyncio.run(server.mcp.call_tool("recall", {"query": "x", "diversity": 0.5}))

@@ -140,7 +140,7 @@ class SourcesMixin:
         classify: bool = False,
         on_stale: StalePolicy = "trash",
         restore_missing: bool = False,
-        batch_size: int = 128,
+        batch_size: int = 256,
         dry_run: bool = False,
         max_chunks: int | None = None,
         card: bool = False,
@@ -200,7 +200,7 @@ class SourcesMixin:
         classify: bool = False,
         on_stale: StalePolicy = "trash",
         restore_missing: bool = False,
-        batch_size: int = 128,
+        batch_size: int = 256,
         dry_run: bool = False,
         max_chunks: int | None = None,
         card: bool = False,
@@ -243,7 +243,7 @@ class SourcesMixin:
         """Every tracked source, most recently ingested first. Reads the ledger
         only, so counts are as of each source's last ingest."""
         found = [read_json(p) for p in
-                 sorted(ledger_dir(self.path, self.collection_name).glob("*.json"))]
+                 sorted(self._ledger_dir().glob("*.json"))]
         out = [self._status_of(m) for m in found if m is not None]
         out = [s for s in out if s.source.startswith(prefix or "")]
         return sorted(out, key=lambda s: (-s.updated_at, s.source))
@@ -282,9 +282,18 @@ class SourcesMixin:
             updated_at=float(manifest.get("updated_at", 0.0)),
             card_id=manifest.get("card_id"))
 
+    def _ledger_dir(self) -> Path:
+        """This collection's manifests; a scope keeps its own beside them, so
+        the same source can be filed once in each."""
+        root = ledger_dir(self.path, self.collection_name)
+        if not self._scope:
+            return root
+        key = json.dumps(self._scope.as_dict(), sort_keys=True).encode("utf-8")
+        return root / f"scope.{hashlib.sha256(key).hexdigest()[:24]}"
+
     def _manifest_path(self, source: str) -> Path:
         name = hashlib.sha256(source.encode("utf-8", "replace")).hexdigest()[:24]
-        return ledger_dir(self.path, self.collection_name) / f"{name}.json"
+        return self._ledger_dir() / f"{name}.json"
 
     def _save_manifest(self, path: Path, manifest: dict[str, Any],
                        entries: Sequence[_Entry]) -> None:

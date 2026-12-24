@@ -112,7 +112,9 @@ def test_a_short_session_is_saved_when_it_ends(env, capsys):
 
 def test_an_empty_session_leaves_nothing(env, capsys):
     env.fire("session-end", capsys)
+    env.fire("pre-compact", capsys)
     assert env.jobs() == []
+    assert not env.spawned, "a process of its own, to find nothing to do"
 
 
 def test_compaction_always_saves(env, capsys):

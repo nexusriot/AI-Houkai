@@ -5,7 +5,7 @@ Routes (all JSON in / JSON out):
     GET    /health                         liveness + memory count
     GET    /ready                           readiness — backend + embedder probe (200/503)
     GET    /stats                          store statistics
-    GET    /metrics                        runtime counters + recall latency
+    GET    /metrics?format=                runtime counters + recall latency (json|prometheus)
     GET    /memories?limit=&include_superseded=&include_expired=
                                            recent memories (list_recent)
     POST   /memories                       store a memory (remember; ttl_seconds/expires_at)
@@ -21,9 +21,12 @@ Routes (all JSON in / JSON out):
     POST   /purge_expired  {dry_run?}      hard-delete memories whose TTL passed
     GET    /recall?query=&k=&type=&tag=&min_importance=&source=&since=&until=&mode=&overfetch=&include_expired=&explain=&sanitize_query=
     POST   /recall                         same, via JSON body
-    POST   /recall_pack                    token-budgeted context block (fence?)
+    POST   /recall_pack                    token-budgeted context block (fence?, surface_conflicts?)
     POST   /auto_context                   multi-angle context block (auto_context_pack; fence?)
     POST   /feedback     {ids,signal,weight?,query?} say whether recalled memories helped
+    POST   /gaps         {question,tags?,importance?} record that something is not known
+    GET    /gaps         ?status=open|resolved|all&limit=  what is known not to be held
+    POST   /gaps/{id}/resolve {answer_id}  close a gap with the memory that answers it
     POST   /links        {src_id,dst_id,rel?}      add a directed link
     POST   /unlink       {src_id,dst_id,rel?}      remove link(s)
     POST   /supersede    {old_id,new_id}           soft-delete + supersede link
@@ -32,6 +35,9 @@ Routes (all JSON in / JSON out):
     POST   /subgraph     {memory_ids,depth?}       link graph reachable from ids
     POST   /undo         {ts?,seq?,memory_id?}     reverse a journaled mutation
     POST   /nuke         {confirm}                 delete every memory (guarded)
+    POST   /erase        {owner_id?,agent_id?,session_id?,apply?,confirm?,verify?}  erase one scope everywhere (guarded; counts only without apply)
+    GET    /privacy/scan?limit=                    which memories hold personal data (no values)
+    POST   /journal/compact {keep_days?,before?}   fold the journal's older part into snapshots
     GET    /journal?n=&op=&since=                  audit-journal tail
     GET    /changes?since=&limit=&include=&wait=   what changed after a journal number (long-poll)
     POST   /export       {path,…}                  write a .ahkai archive (server-side path)
@@ -56,7 +62,7 @@ Routes (all JSON in / JSON out):
     GET    /diary?agent=&last_n=&project=&since=   an agent's latest entries
     GET    /wakeup?token_budget=&project=&min_trust=  start-of-session context
     GET    /spool                                  the client hooks' queue
-    POST   /links/suggest {max_links?,max_per_memory?}  propose links between memories sharing names
+    POST   /links/suggest {max_links?,max_per_memory?,basis?,min_count?}  propose links (shared names, or co-recall)
     POST   /links/apply  {plan,force?}             create the links of such a plan
     POST   /facts        {subject,predicate,object,…}  state a fact; ends the value it replaces
     POST   /facts/retract {subject,predicate,object?,ended?}  end a fact without a successor
@@ -78,8 +84,11 @@ The handler is intentionally framework-free: a single regex routing table maps
 
 from __future__ import annotations
 
+import errno
+import functools
 import hmac
 import json
+import logging
 import os
 import re
 import threading
@@ -99,14 +108,21 @@ from ai_houkai.capabilities import (
     registry,
 )
 from ai_houkai import spool
-from ai_houkai.cli.config import load_feedback, load_quota
+from ai_houkai.cli.config import (load_corecall, load_experimental, load_feedback, load_privacy,
+                                   load_quota)
+from ai_houkai import prometheus
+from ai_houkai.embed import EmbeddingError, EmbeddingRefused
 from ai_houkai.hooks.config import load_hooks
-from ai_houkai.memory_system import ExpandSpec, HybridWeights, MemoryStore, RememberItem
+from ai_houkai.memory_system import ExpandSpec, HybridWeights, MemoryStore, RememberItem, Scope
 from ai_houkai.memory_system.curation import MergeError
-from ai_houkai.memory_system.sanitize import remote_default
+from ai_houkai.memory_system.models import SCOPE_FIELDS, ReadOnlyError
+from ai_houkai.memory_system.sanitize import remote_default, sanitize_query
+from ai_houkai.memory_system.textmath import fanout_queries
 from ai_houkai.memory_system.autolinks import (MAX_LINKS, MAX_PER_MEMORY,
                                                 StalePlanError)
 from ai_houkai.memory_system.backup import DEFAULT_DIR, BackupBusyError, BackupError
+from ai_houkai.memory_system.corecall import MIN_COUNT
+from ai_houkai.memory_system.gaps import gap_report
 from ai_houkai.memory_system.context import CONTEXT_KEYS
 from ai_houkai.memory_system.entities import auto_entities
 from ai_houkai.memory_system.feedback import feedback_report
@@ -114,11 +130,14 @@ from ai_houkai.memory_system.facts import TIMELINE_LIMIT
 from ai_houkai.memory_system.quota import QuotaExceededError
 from ai_houkai.memory_system.sources import INGEST_REMOTE_MAX_CHUNKS
 from ai_houkai.memory_system.spool_drain import SpoolService
+from ai_houkai.memory_system.validate import finite
 from ai_houkai.memory_system.store import (
     ConflictError,
     ImportConflictError,
 )
 from ai_houkai.timeparse import parse_timestamp
+
+log = logging.getLogger(__name__)
 
 
 class HttpError(Exception):
@@ -158,6 +177,9 @@ def _mem_dict(mem: Any) -> dict[str, Any]:
         # it. 0 on either end means unbounded.
         "valid_from": mem.valid_from,
         "valid_until": mem.valid_until,
+        # Whose it is; the levels that are set, so an unscoped memory reads as
+        # it always did.
+        **mem.scope.as_dict(),
     }
 
 
@@ -188,7 +210,7 @@ def _as_float(value: Optional[str]) -> Optional[float]:
     if value is None or value == "":
         return None
     try:
-        return float(value)
+        return finite(value, "value")
     except ValueError as exc:
         raise HttpError(400, f"'{value}' is not a valid number") from exc
 
@@ -227,12 +249,10 @@ def _body_float(body: dict[str, Any], key: str) -> Optional[float]:
         return None
     if isinstance(v, bool):
         raise HttpError(400, f"{key}: {v!r} is not a valid number")
-    if isinstance(v, (int, float)):
-        return float(v)
-    if isinstance(v, str):
+    if isinstance(v, (int, float, str)):
         try:
-            return float(v)
-        except ValueError:
+            return finite(v, key)
+        except (ValueError, OverflowError):
             pass
     raise HttpError(400, f"{key}: {v!r} is not a valid number")
 
@@ -267,6 +287,16 @@ def _body_tags(body: dict[str, Any], key: str = "tags") -> list[str]:
     raise HttpError(400, f"{key}: must be a string or a list of strings")
 
 
+def _body_text(body: dict[str, Any], key: str, default: Optional[str] = None) -> Optional[str]:
+    """An optional string that may be empty; null and absent mean *default*."""
+    v = body.get(key)
+    if v is None:
+        return default
+    if not isinstance(v, str):
+        raise HttpError(400, f"{key}: must be a string")
+    return v
+
+
 def _time(value: Any) -> Optional[float]:
     try:
         return parse_timestamp(value)
@@ -292,6 +322,30 @@ def _health(store: MemoryStore, m, q, b):
     return 200, {"status": "ok", "count": store.count()}
 
 
+# A request names its scope in these headers; see Scope.
+SCOPE_HEADERS = {"owner_id": "X-Houkai-Owner", "agent_id": "X-Houkai-Agent",
+                 "session_id": "X-Houkai-Session"}
+
+
+def _request_scope(headers: Any) -> Scope:
+    """The scope a request asks for; narrower than the server's own or 400."""
+    return Scope(**{name: (headers.get(header) or "").strip()
+                    for name, header in SCOPE_HEADERS.items()})
+
+
+READY_DEADLINE = 5.0
+
+
+def _ready_deadline() -> float:
+    """Seconds /ready waits for the embedder: ``AI_HOUKAI_READY_TIMEOUT``, or
+    :data:`READY_DEADLINE` when that is unset or not a positive number."""
+    try:
+        value = finite(os.environ.get("AI_HOUKAI_READY_TIMEOUT", ""), "AI_HOUKAI_READY_TIMEOUT")
+    except (ValueError, OverflowError):
+        return READY_DEADLINE
+    return value if value > 0 else READY_DEADLINE
+
+
 def _ready(store: MemoryStore, m, q, b):
     # Readiness (distinct from the always-open liveness /health): exercises the
     # backend and an actual embed so orchestrators learn whether the store can
@@ -301,8 +355,11 @@ def _ready(store: MemoryStore, m, q, b):
     # overall flag and a per-check ok bool. Raw error strings, provider
     # latency/dim, and file paths are withheld so an unauthenticated probe can't
     # enumerate backend internals — use `houkai doctor` (local/authenticated)
-    # for the detailed report. cache_ttl bounds embed calls under rapid polling.
-    r = store.readiness(cache_ttl=5.0)
+    # for the detailed report. cache_ttl bounds embed calls under rapid polling,
+    # failure_ttl does so while the embedder is down, and the deadline keeps an
+    # embedder that never answers from holding the probe, and the store lock
+    # with it.
+    r = store.readiness(cache_ttl=5.0, deadline=_ready_deadline(), failure_ttl=1.0)
     safe = {
         "ready": r["ready"],
         "checks": {name: {"ok": bool(c.get("ok"))}
@@ -315,12 +372,25 @@ def _stats(store: MemoryStore, m, q, b):
     return 200, {"count": store.count(), "path": store.path,
                  "collection": store.collection_name, "links": store.links_status(),
                  "feedback": store.feedback_status(),
+                 **({"scope": store.scope.as_dict()} if store.scope else {}),
                  **({} if (quota := store.quota_status()) is None else {"quota": quota})}
+
+
+class _Text(str):
+    """A response body sent as it is, with this content type, not as JSON."""
+    content_type = "text/plain; charset=utf-8"
 
 
 def _metrics(store: MemoryStore, m, q, b):
     # Runtime counters + recall latency (process-local, reset on restart).
-    return 200, store.metrics()
+    fmt = _qs_one(q, "format") or "json"
+    if fmt == "json":
+        return 200, store.metrics()
+    if fmt != "prometheus":
+        raise HttpError(400, "format: must be json or prometheus")
+    page = _Text(prometheus.render(store.metrics(), quota=store.quota_status()))
+    page.content_type = prometheus.CONTENT_TYPE
+    return 200, page
 
 
 def _list(store: MemoryStore, m, q, b):
@@ -406,7 +476,7 @@ def _remember(store: MemoryStore, m, q, b):
             type=b.get("type") or "semantic",
             tags=_body_tags(b),
             importance=_body_float(b, "importance"),
-            source=b.get("source"),
+            source=_body_text(b, "source"),
             polarity=_body_int(b, "polarity", 0),
             expires_at=_body_float(b, "expires_at"),
             ttl_seconds=_body_float(b, "ttl_seconds"),
@@ -455,7 +525,7 @@ def _remember_many(store: MemoryStore, m, q, b):
             type=it.get("type") or "semantic",
             tags=tuple(_body_tags(it)),
             importance=_body_float(it, "importance"),
-            source=it.get("source"),
+            source=_body_text(it, "source"),
             polarity=_body_int(it, "polarity", 0),
             expires_at=_body_float(it, "expires_at"),
             ttl_seconds=_body_float(it, "ttl_seconds"),
@@ -470,7 +540,7 @@ def _remember_many(store: MemoryStore, m, q, b):
     try:
         mems = store.remember_many(
             items,
-            batch_size=_body_int(b, "batch_size", 128),
+            batch_size=_body_int(b, "batch_size", 256),
             on_conflict=b.get("on_conflict"),
             idempotent=_body_bool(b, "idempotent"),
         )
@@ -491,6 +561,7 @@ def _get_one(store: MemoryStore, m, q, b):
     mem = store.get(m.group("id"))
     if mem is None:
         raise HttpError(404, "memory not found")
+    store.note_use([mem.id], "opened")
     return 200, _mem_dict(mem)
 
 
@@ -509,7 +580,7 @@ def _edit(store: MemoryStore, m, q, b):
     # sentinel-based edit()). An explicit [] clears tags.
     kwargs: dict[str, Any] = {}
     if b.get("text") is not None:
-        kwargs["text"] = b["text"]
+        kwargs["text"] = _body_text(b, "text")
     if b.get("type") is not None:
         kwargs["type"] = b["type"]
     if b.get("tags") is not None:
@@ -532,7 +603,7 @@ def _edit(store: MemoryStore, m, q, b):
         # null = unchanged; an explicit 0 clears the TTL.
         kwargs["expires_at"] = _body_float(b, "expires_at")
     if "source" in b:
-        kwargs["source"] = b["source"]
+        kwargs["source"] = _body_text(b, "source")
     if not kwargs:
         raise HttpError(400, "no editable fields in body")
     try:
@@ -571,22 +642,24 @@ def _expand_from_body(b: dict[str, Any]) -> "ExpandSpec | None":
     """Build ExpandSpec from a body ``expand`` object, or None for no
     expansion. Unspecified fields fall back to ExpandSpec defaults."""
     exp = b.get("expand")
-    if not isinstance(exp, dict):
+    if exp is None:
         return None
+    if not isinstance(exp, dict):
+        raise HttpError(400, "expand: must be an object")
     kwargs: dict[str, Any] = {}
     rels = exp.get("rels")
     if isinstance(rels, list) and rels:
         kwargs["rels"] = tuple(str(r) for r in rels)
     if exp.get("depth") is not None:
-        kwargs["depth"] = int(exp["depth"])
+        kwargs["depth"] = _body_int(exp, "depth", 1)
     if exp.get("cap") is not None:
-        kwargs["cap"] = int(exp["cap"])
+        kwargs["cap"] = _body_int(exp, "cap", 0)
     if exp.get("score") is not None:
-        kwargs["score"] = float(exp["score"])
+        kwargs["score"] = _body_float(exp, "score")
     if exp.get("decay") is not None:
-        kwargs["decay"] = float(exp["decay"])
+        kwargs["decay"] = _body_float(exp, "decay")
     if exp.get("rerank") is not None:
-        kwargs["rerank"] = bool(exp["rerank"])
+        kwargs["rerank"] = _body_bool(exp, "rerank")
     if exp.get("score_by") is not None:
         kwargs["score_by"] = str(exp["score_by"])
     return ExpandSpec(**kwargs)
@@ -608,9 +681,9 @@ def _recall_params(q, b):
             "query": _require(b, "query"),
             "k": _body_int(b, "k", 5),
             "type": get("type"),
-            "tag": get("tag"),
+            "tag": _body_text(b, "tag"),
             "min_importance": _body_float(b, "min_importance"),
-            "source": get("source"),
+            "source": _body_text(b, "source"),
             "since": _time(get("since")),
             "until": _time(get("until")),
             "mode": get("mode") or "semantic",
@@ -674,11 +747,11 @@ def _recall(store: MemoryStore, m, q, b):
     # The store's configured reranker (if any) applies automatically; a
     # callable can't cross the JSON boundary, so it's a library/server-config
     # concern, not a per-request param.
+    hits = store.recall(**p)
+    store.note_recall(p["query"], [hit[0].id for hit in hits])
     if p["context"] and not p["explain"]:
-        return 200, {"results": [{**_hit_dict(mem, s), **extra}
-                                 for mem, s, extra in store.recall(**p)]}
+        return 200, {"results": [{**_hit_dict(mem, s), **extra} for mem, s, extra in hits]}
     if p.get("explain"):
-        hits = store.recall(**p)
         payload: dict[str, Any] = {}
         if hits and "_query" in hits[0][2]:
             payload["query"] = hits[0][2].pop("_query")
@@ -687,7 +760,6 @@ def _recall(store: MemoryStore, m, q, b):
         payload["results"] = [{**_hit_dict(mem, s, expl), **near}
                               for (mem, s, expl), near in zip(hits, around)]
         return 200, payload
-    hits = store.recall(**p)
     return 200, {"results": [_hit_dict(mem, s) for mem, s in hits]}
 
 
@@ -717,6 +789,7 @@ def _pack_payload(res: Any) -> dict[str, Any]:
         # Only when asked for, so an unfenced response is unchanged.
         **({"fenced": True, "overhead_tokens": res.overhead_tokens}
            if res.fenced else {}),
+        **res.conflict_info(),
     }
 
 
@@ -725,9 +798,9 @@ def _recall_pack(store: MemoryStore, m, q, b):
         query=_require(b, "query"),
         token_budget=_body_int(b, "token_budget", 800),
         type=b.get("type"),
-        tag=b.get("tag"),
+        tag=_body_text(b, "tag"),
         min_importance=_body_float(b, "min_importance"),
-        source=b.get("source"),
+        source=_body_text(b, "source"),
         since=_time(b.get("since")),
         until=_time(b.get("until")),
         mode=b.get("mode") or "hybrid",
@@ -743,7 +816,7 @@ def _recall_pack(store: MemoryStore, m, q, b):
         include_pinned=_body_bool(b, "include_pinned"),
         max_items=_body_int(b, "max_items", 50),
         include_superseded=_body_bool(b, "include_superseded"),
-        header=b.get("header", "## Relevant memory"),
+        header=_body_text(b, "header", "## Relevant memory"),
         compress=_body_bool(b, "compress"),
         compress_threshold=_compress_threshold(b),
         compress_min_group=_body_int(b, "compress_min_group", 2),
@@ -753,6 +826,7 @@ def _recall_pack(store: MemoryStore, m, q, b):
         entity=_opt_str(b, "entity"),
         context=_body_int(b, "context", 0),
         exclude_tags=_body_exclude(b),
+        surface_conflicts=_body_bool(b, "surface_conflicts"),
     )
     return 200, _pack_payload(res)
 
@@ -765,7 +839,7 @@ def _auto_context(store: MemoryStore, m, q, b):
         max_phrases=_body_int(b, "max_phrases", 3),
         mode=b.get("mode") or "hybrid",
         min_cosine=_body_float(b, "min_cosine"),
-        header=b.get("header", "## Relevant memory"),
+        header=_body_text(b, "header", "## Relevant memory"),
         compress=_body_bool(b, "compress"),
         compress_threshold=_compress_threshold(b),
         compress_min_group=_body_int(b, "compress_min_group", 2),
@@ -799,7 +873,28 @@ def _link(store: MemoryStore, m, q, b):
         # unknown id → 404; a bad rel/self-link (ValueError) becomes 400
         # via the dispatcher.
         raise HttpError(404, e.args[0] if e.args else str(e))
+    store.note_use([b["src_id"], b["dst_id"]], "linked")
     return 200, {"ok": True}
+
+
+def _gap_open(store: MemoryStore, m, q, b):
+    gap, new = store.gap_open(_require(b, "question"), tags=_body_tags(b),
+                              importance=_body_float(b, "importance"))
+    return (201 if new else 200), {"new": new, **gap_report(gap)}
+
+
+def _gap_list(store: MemoryStore, m, q, b):
+    gaps = store.gap_list(_qs_one(q, "status") or "open",  # type: ignore[arg-type]
+                          limit=_as_int(_qs_one(q, "limit"), 50))
+    return 200, {"gaps": [gap_report(g) for g in gaps], **store.gap_status()}
+
+
+def _gap_resolve(store: MemoryStore, m, q, b):
+    try:
+        gap = store.gap_resolve(m.group("id"), _require(b, "answer_id"))
+    except KeyError as e:
+        raise HttpError(404, e.args[0] if e.args else str(e))
+    return 200, gap_report(gap)
 
 
 def _unlink(store: MemoryStore, m, q, b):
@@ -879,6 +974,34 @@ def _nuke(store: MemoryStore, m, q, b):
     if b.get("confirm") != "DELETE ALL":
         raise HttpError(400, 'refusing to nuke: pass {"confirm": "DELETE ALL"}')
     return 200, {"ok": True, "deleted": store.nuke()}
+
+
+def _erase(store: MemoryStore, m, q, b):
+    """Erase one scope from every file the store keeps. Counts only unless
+    ``apply``; applying needs the confirm string, like /nuke."""
+    scope = {name: _body_text(b, name) or "" for name in SCOPE_FIELDS}
+    apply = _body_bool(b, "apply")
+    if apply and b.get("confirm") != "ERASE":
+        raise HttpError(400, 'refusing to erase: pass {"confirm": "ERASE"}')
+    try:
+        return 200, store.erase_scope(scope, apply=apply, verify=_body_bool(b, "verify", True))
+    except ReadOnlyError as e:
+        raise HttpError(409, str(e))
+
+
+def _privacy_scan(store: MemoryStore, m, q, b):
+    return 200, store.pii_scan(limit=max(_as_int(_qs_one(q, "limit"), 50), 0))
+
+
+def _journal_compact(store: MemoryStore, m, q, b):
+    keep_days = _body_float(b, "keep_days")
+    try:
+        summary = store.compact_journal(
+            keep_days=30.0 if keep_days is None else keep_days,
+            before=_time(_body_text(b, "before")))
+    except ReadOnlyError as e:
+        raise HttpError(409, str(e))
+    return 200, summary.to_dict()
 
 
 def _journal(store: MemoryStore, m, q, b):
@@ -1022,6 +1145,25 @@ def _archive_route_allowed(path: str, auth_token: str | None) -> bool:
     return bool(auth_token) or path not in _FILESYSTEM_PATHS
 
 
+def _on_disk(fn: Callable) -> Callable:
+    """For the routes given a path of this machine: one that cannot be used is
+    the caller's mistake."""
+    @functools.wraps(fn)
+    def route(store: MemoryStore, m, q, b):
+        path = b.get("path")
+        if isinstance(path, str) and path and not path.strip():
+            raise HttpError(400, "path is blank")
+        try:
+            return fn(store, m, q, b)
+        except OSError as e:
+            if e.errno in (errno.ENOSPC, errno.EDQUOT, errno.EIO):
+                raise
+            log.warning("%s %r: %s", fn.__name__, path, e)
+            raise HttpError(400, f"cannot use this path: {e.strerror or 'input/output error'}")
+    return route
+
+
+@_on_disk
 def _export(store: MemoryStore, m, q, b):
     """Write a .ahkai archive to a server-side path. The path is resolved on
     the server; these routes require a configured auth token (see
@@ -1038,6 +1180,7 @@ def _export(store: MemoryStore, m, q, b):
                  "bytes": summary.bytes, "elapsed": round(summary.elapsed, 4)}
 
 
+@_on_disk
 def _backup(store: MemoryStore, m, q, b):
     """Back up the whole store to a server-side path (requires a token, see
     _archive_route_allowed). There is no route to restore one: that needs this
@@ -1054,6 +1197,7 @@ def _backup(store: MemoryStore, m, q, b):
     return 200, summary.to_dict()
 
 
+@_on_disk
 def _import(store: MemoryStore, m, q, b):
     try:
         summary = store.import_(
@@ -1080,7 +1224,7 @@ def _import(store: MemoryStore, m, q, b):
 def _merge(store: MemoryStore, m, q, b):
     try:
         mem = store.merge(_require(b, "target_id"), _require(b, "other_id"),
-                          separator=b.get("separator", "\n\n"))
+                          separator=_body_text(b, "separator", "\n\n"))
     except MergeError as e:
         raise HttpError(404 if e.not_found else 400, str(e))
     return 200, _mem_dict(mem)
@@ -1292,6 +1436,14 @@ def _spool(store: MemoryStore, m, q, b):
 
 
 def _suggest_links(store: MemoryStore, m, q, b):
+    basis = b.get("basis") or "entities"
+    if basis == "corecall":
+        return 200, store.plan_corecall_links(
+            min_count=_body_int(b, "min_count", MIN_COUNT),
+            max_links=_body_int(b, "max_links", MAX_LINKS),
+            max_per_memory=_body_int(b, "max_per_memory", MAX_PER_MEMORY))
+    if basis != "entities":
+        raise HttpError(400, "basis: must be 'entities' or 'corecall'")
     return 200, store.plan_autolinks(
         max_links=_body_int(b, "max_links", MAX_LINKS),
         max_per_memory=_body_int(b, "max_per_memory", MAX_PER_MEMORY))
@@ -1302,6 +1454,8 @@ def _apply_links(store: MemoryStore, m, q, b):
     if not isinstance(plan, dict):
         raise HttpError(400, "plan: must be the object /links/suggest returned")
     try:
+        if plan.get("kind") == "corecall":
+            return 200, store.apply_corecall_links(plan)
         return 200, store.apply_autolinks(plan, force=_body_bool(b, "force"))
     except StalePlanError as exc:
         raise HttpError(409, str(exc))
@@ -1332,6 +1486,9 @@ _ROUTES: list[Route] = [
     ("POST",   re.compile(r"^/recall_pack$"),                    _recall_pack, True, True),
     ("POST",   re.compile(r"^/auto_context$"),                   _auto_context, True, True),
     ("POST",   re.compile(r"^/feedback$"),                       _feedback,    True, True),
+    ("POST",   re.compile(r"^/gaps$"),                           _gap_open,    True, True),
+    ("GET",    re.compile(r"^/gaps$"),                           _gap_list,    False, True),
+    ("POST",   re.compile(r"^/gaps/(?P<id>[^/]+)/resolve$"),     _gap_resolve, True, True),
     ("POST",   re.compile(r"^/links$"),                          _link,        True, True),
     ("POST",   re.compile(r"^/unlink$"),                         _unlink,      True, True),
     ("POST",   re.compile(r"^/supersede$"),                      _supersede,   True, True),
@@ -1340,6 +1497,9 @@ _ROUTES: list[Route] = [
     ("POST",   re.compile(r"^/subgraph$"),                       _subgraph,    True, True),
     ("POST",   re.compile(r"^/undo$"),                           _undo,        True, True),
     ("POST",   re.compile(r"^/nuke$"),                           _nuke,        True, True),
+    ("POST",   re.compile(r"^/erase$"),                          _erase,       True, True),
+    ("GET",    re.compile(r"^/privacy/scan$"),                   _privacy_scan, False, True),
+    ("POST",   re.compile(r"^/journal/compact$"),                _journal_compact, True, True),
     ("GET",    re.compile(r"^/journal$"),                        _journal,     False, True),
     ("GET",    re.compile(r"^/changes$"),                        _changes,     False, False),
     ("POST",   re.compile(r"^/export$"),                         _export,      True, True),
@@ -1371,6 +1531,28 @@ _ROUTES: list[Route] = [
     ("GET",    re.compile(r"^/facts$"),                          _fact_query,  False, True),
     ("GET",    re.compile(r"^/facts/timeline$"),                 _fact_timeline, False, True),
 ]
+
+
+def _embed_ahead(store: MemoryStore, fn: Callable, q: dict[str, list[str]],
+                 b: dict[str, Any]) -> None:
+    """Embed what a search is about to look for, before it takes the store's
+    lock: the search then finds the vectors in the cache, and nobody else has
+    waited for the embedding service. Anything wrong is left for the route."""
+    if not getattr(store._embed_fn, "concurrent", False):
+        return
+    if fn is _auto_context:
+        text = b.get("task")
+    elif fn in (_recall, _recall_pack):
+        text = b.get("query") or _qs_one(q, "query")
+    else:
+        return
+    if not isinstance(text, str) or not text.strip():
+        return
+    if _body_bool(b, "sanitize_query", _as_bool(_qs_one(q, "sanitize_query"), remote_default())):
+        text = sanitize_query(text).clean
+    store._embed_ahead(fanout_queries(text, _body_int(b, "max_phrases", 3))
+                       if fn is _auto_context else [text])
+
 
 _ROUTE_PARAM = re.compile(r"\(\?P<(\w+)>[^)]*\)")
 
@@ -1422,9 +1604,12 @@ def build_handler(
         def _send(self, status: int, payload: Any,
                   headers: "dict[str, str] | None" = None) -> None:
             self._drain_unread_body()
-            body = json.dumps(payload).encode("utf-8")
+            if isinstance(payload, _Text):
+                body, content_type = payload.encode("utf-8"), payload.content_type
+            else:
+                body, content_type = json.dumps(payload).encode("utf-8"), "application/json"
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             for name, value in (headers or {}).items():
                 self.send_header(name, value)
@@ -1482,10 +1667,16 @@ def build_handler(
             self._body_consumed = True
             try:
                 data = json.loads(raw or b"{}")
-            except json.JSONDecodeError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise HttpError(400, f"invalid JSON body: {exc}") from exc
             if not isinstance(data, dict):
                 raise HttpError(400, "JSON body must be an object")
+            if b"\\u" in raw:
+                try:
+                    json.dumps(data, ensure_ascii=False).encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise HttpError(400, "JSON body has half of a surrogate pair, "
+                                         "which is not text") from exc
             return data
 
         def _dispatch(self) -> None:
@@ -1529,22 +1720,33 @@ def build_handler(
                     return
                 try:
                     body = self._read_body() if needs_body else {}
-                    with store_lock if locked else nullcontext():
+                    _embed_ahead(store, fn, query, body)
+                    scope = _request_scope(self.headers)
+                    # The scope is the store's while the request runs, so a
+                    # scoped request never runs beside another.
+                    with store_lock if locked or scope else nullcontext(), \
+                            store.scoped(scope):
                         status, payload = fn(store, match, query, body)
                     self._send(status, payload)
                 except HttpError as e:
                     self._send(e.status, {"error": e.message}, e.headers)
                 except QuotaExceededError as e:
                     self._send(507, e.to_dict())
+                except EmbeddingRefused as e:
+                    self._send(400, {"error": str(e)})
+                except EmbeddingError as e:
+                    # Not a fault of this server, and worth another try.
+                    log.warning("%s %s: %s", method, path, e)
+                    self._send(503, {"error": "the embedding service is not available"})
                 except ValueError as e:
                     # Store-level validation (bad mode/type/rel/polarity …)
                     # is caller error, not an internal fault.
                     self._send(400, {"error": str(e)})
                 except Exception:  # noqa: BLE001 — surface as 500, keep serving
                     # Don't leak internals (exception type/message/trace) to the
-                    # client; tag with a request id so it can be correlated to a
-                    # server-side log if one is wired up.
+                    # client; the request id finds the traceback in the log.
                     rid = uuid.uuid4().hex[:12]
+                    log.exception("request %s failed: %s %s", rid, method, path)
                     self._send(500, {"error": "internal server error",
                                      "request_id": rid})
                 return
@@ -1604,7 +1806,10 @@ def make_server(
     """
     if store is None:
         store = MemoryStore(path=path, collection=collection, actor="http",
-                            entity_fn=auto_entities(), **load_quota(), **load_feedback())
+                            entity_fn=auto_entities(), scope=Scope.from_env(),
+                            **load_quota(), **load_feedback(), **load_corecall(),
+                            **load_experimental(),
+                            **load_privacy())
     lock = threading.Lock()
     handler = build_handler(store, auth_token=auth_token, read_only=read_only,
                             store_lock=lock)

@@ -222,6 +222,18 @@ class TestEvalCli:
         missing = self._run(tmp_path, "eval", gold, "--tag", "nope")
         assert missing.exit_code == 1 and "nope" in missing.stderr
 
+    def test_by_tag_reports_each_kind_of_case(self, tmp_path):
+        gold = self._gold(tmp_path, self._seed(tmp_path))
+        plain = json.loads(self._run(tmp_path, "eval", gold, "--json").stdout)
+        assert "by_tag" not in plain
+        out = json.loads(self._run(tmp_path, "eval", gold, "--json", "--by-tag").stdout)
+        assert sum(m["n"] for m in out["by_tag"].values()) >= out["n"]
+        dev = out["by_tag"]["dev"]
+        assert dev["n"] == 1 and set(dev) == {
+            "n", "hit_rate_at_k", "recall_at_k", "mrr", "ndcg_at_k", "no_result_accuracy"}
+        table = self._run(tmp_path, "eval", gold, "--by-tag")
+        assert table.exit_code == 0 and "By tag" in table.stdout and "dev" in table.stdout
+
     def test_baseline_round_trip(self, tmp_path):
         gold = self._gold(tmp_path, self._seed(tmp_path))
         base = tmp_path / "baseline.json"

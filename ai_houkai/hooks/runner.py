@@ -18,10 +18,11 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 from ai_houkai.hooks.checkpoint import add_prompt, checkpoint_entry
-from ai_houkai.hooks.config import HooksConfig, home_dir, load_all
+from ai_houkai.hooks.config import HooksConfig, home_dir, load_all, load_privacy_mode
 from ai_houkai.hooks.harness import HARNESSES, Harness, HookInput, parse_input
 from ai_houkai.hooks.spawn import spawn_drain
-from ai_houkai.spool import enqueue, read_snapshot
+from ai_houkai.privacy import redact_pii
+from ai_houkai.spool import enqueue, has_pending, prune_failed, read_snapshot
 from ai_houkai.transcript_cursor import Cursor, advance, load_cursor, save_cursor
 from ai_houkai.transcripts import project_from_cwd
 
@@ -35,6 +36,7 @@ class Context(NamedTuple):
     store_path: str
     collection: str
     hook: HookInput
+    privacy: str = "off"   # the store's privacy tier
 
     @property
     def harness(self) -> Harness:
@@ -64,10 +66,20 @@ def log(message: str) -> None:
         f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message.rstrip()}\n")
 
 
+def _private(ctx: Context, cursor: Cursor | None) -> Cursor | None:
+    """*cursor* with the prompts it quotes as the store would keep them, so
+    that neither the state file nor a queued job holds what the store would
+    not."""
+    if cursor is not None and ctx.privacy == "redact":
+        cursor.state["recent"] = [redact_pii(line)[0]
+                                  for line in cursor.state.get("recent", [])]
+    return cursor
+
+
 def _load_state(ctx: Context) -> Cursor | None:
     """The session's message count and latest prompts; None when unknown."""
     if ctx.harness.messages == "transcript":
-        return _read_transcript(ctx)
+        return _private(ctx, _read_transcript(ctx))
     if not ctx.hook.session_id:
         return None
     cursor = load_cursor(ctx.cursor_path)
@@ -122,7 +134,7 @@ def _on_prompt(ctx: Context) -> dict[str, Any]:
     if ctx.harness.messages == "event" and ctx.hook.session_id and ctx.hook.prompt.strip():
         cursor = _load_state(ctx) or Cursor(ctx.harness.fold_recipe)
         add_prompt(cursor.state, ctx.hook.prompt)
-        save_cursor(ctx.cursor_path, cursor)
+        save_cursor(ctx.cursor_path, _private(ctx, cursor))
     return {}
 
 
@@ -164,8 +176,17 @@ def _on_session_end(ctx: Context) -> dict[str, Any]:
         ctx.cursor_path.unlink(missing_ok=True)
     elif cursor is not None:
         _forget_prompts(ctx, cursor)
-    spawn_drain(ctx.store_path, ctx.collection)
+    _drain(ctx)
     return {}
+
+
+def _drain(ctx: Context) -> None:
+    """Have what is queued filed. That takes a process of its own, which loads
+    the whole package, so there is none when nothing is queued."""
+    if has_pending(ctx.store_path, ctx.collection):
+        spawn_drain(ctx.store_path, ctx.collection)
+    else:
+        prune_failed(ctx.store_path, ctx.collection)
 
 
 def _on_pre_compact(ctx: Context) -> dict[str, Any]:
@@ -173,7 +194,7 @@ def _on_pre_compact(ctx: Context) -> dict[str, Any]:
     if cursor is not None and cursor.state.get("count", 0):
         _save(ctx, cursor)
         save_cursor(ctx.cursor_path, cursor)
-    spawn_drain(ctx.store_path, ctx.collection)
+    _drain(ctx)
     return {}
 
 
@@ -202,7 +223,7 @@ def handle(event: str, harness: str, payload: dict[str, Any], *,
         return {}
     return EVENTS[event](Context(
         cfg, os.path.expanduser(store) if store else store_path,
-        collection or name, parse_input(harness, payload)))
+        collection or name, parse_input(harness, payload), load_privacy_mode()))
 
 
 def main(argv: list[str] | None = None) -> int:

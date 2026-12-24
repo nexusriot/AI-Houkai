@@ -6,11 +6,13 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+from contextlib import contextmanager
 
 import pytest
 from chromadb.errors import InternalError
 
-from ai_houkai.memory_system import MemoryStore
+from ai_houkai.memory_system import MemoryStore, ReflectionEngine
 from ai_houkai.memory_system import freshness
 from ai_houkai.testing import FakeEmbedder
 
@@ -273,3 +275,168 @@ def test_a_full_disk_neither_hangs_nor_loses_anything(tmp_path):
          "sh", str(root), sys.executable, FULL_DISK],
         capture_output=True, text=True, timeout=60)
     assert "survived" in done.stdout, done.stderr[-2000:]
+
+
+WORKER = """
+import random, sys, time
+from ai_houkai.memory_system import MemoryStore
+from ai_houkai.testing import FakeEmbedder
+seed, rng = int(sys.argv[2]), random.Random(int(sys.argv[2]))
+store = MemoryStore(path=sys.argv[1], collection="shared", embedding_function=FakeEmbedder())
+mine, end = [], time.time() + 8
+while time.time() < end:
+    if seed == 0:
+        assert store.recall(f"question {rng.random()}", k=3)
+    elif rng.random() < .7 or len(mine) < 3:
+        mine += [m.id for m in store.remember_many(
+            [f"{seed} {rng.random()}" for _ in range(rng.randint(1, 200))])]
+    elif rng.random() < .5:
+        store.forget(mine.pop())
+    else:
+        store.edit(rng.choice(mine), text=f"edited {rng.random()}")
+"""
+
+
+def test_processes_using_a_store_at_the_same_moment(tmp_path, store):
+    """Chroma's index files are not guarded: errors, crashes, rows without a
+    vector and rows the journal did not know were the result."""
+    store.remember_many([f"seed {i}" for i in range(980)])  # it saves every 1,000
+    workers = [subprocess.Popen([sys.executable, "-c", WORKER, str(tmp_path / "chroma"), str(i)],
+                                stderr=subprocess.PIPE, text=True) for i in range(3)]
+    def write(name: str) -> None:
+        while any(w.poll() is None for w in workers):
+            mem = store.remember(f"{name} {time.time()}")
+            store.edit(mem.id, text=f"{mem.text} again")
+    threads = [threading.Thread(target=write, args=(f"thread {i}",)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for worker in workers:
+        _, err = worker.communicate(timeout=60)
+        assert worker.returncode == 0, err[-2000:]
+    for thread in threads:
+        thread.join(60)
+    want: dict[str, str] = {}
+    for entry in store.journal.read(include_archives=True):
+        if entry.op == "forget":
+            del want[entry.id]
+        elif entry.after and "text" in entry.after:
+            want[entry.id] = entry.after["text"]
+    rows = store.collection.get()
+    assert dict(zip(rows["ids"], rows["documents"])) == want
+    assert store.unindexed() == []
+    assert store.journal.verify().ok
+
+
+class _FailsAfter:
+    """A collection whose writes happen and are reported as failed."""
+
+    def __init__(self, real, *, stored: bool = True) -> None:
+        self._real, self._stored = real, stored
+
+    def __getattr__(self, name):
+        method = getattr(self._real, name)
+        if name not in ("add", "update", "upsert", "delete"):
+            return method
+
+        def write(*args, **kwargs):
+            if self._stored:
+                method(*args, **kwargs)
+            raise InternalError("Error in compaction: Failed to apply logs")
+        return write
+
+
+def test_a_write_that_happened_is_not_an_error(store, caplog):
+    other = store.remember("another")
+    before = len(list(store.journal.read()))
+    store.collection = _FailsAfter(store.collection)
+    mem = store.remember("stored", tags=["a"], importance=0.3)
+    store.edit(mem.id, text="stored and edited", tags=["b"])
+    store.link(mem.id, other.id)
+    store.unlink(mem.id, other.id)
+    store.forget(other.id)
+    assert (store.get(mem.id).text, store.get(other.id)) == ("stored and edited", None)
+    assert [e.op for e in store.journal.read()][before:] == [
+        "remember", "edit", "link", "unlink", "forget"]
+    assert "the write is stored" in caplog.text
+
+
+def test_a_write_that_did_not_happen_is_one(store):
+    mem = store.remember("there")
+    before = len(list(store.journal.read()))
+    store.collection = _FailsAfter(store.collection, stored=False)
+    for write in (lambda: store.remember("new"), lambda: store.edit(mem.id, text="changed"),
+                  lambda: store.edit(mem.id, importance=0.1), lambda: store.forget(mem.id)):
+        with pytest.raises(InternalError):
+            write()
+    assert store.get(mem.id).text == "there"
+    assert len(list(store.journal.read())) == before
+
+
+def test_the_index_is_locked_whenever_it_is_used_and_never_while_embedding(
+        tmp_path, monkeypatch):
+    held = []
+    real = freshness.exclusive_lock
+
+    @contextmanager
+    def lock(path, **kw):
+        with real(path, **kw) as got:
+            held.append(path)
+            try:
+                yield got
+            finally:
+                held.pop()
+    monkeypatch.setattr(freshness, "exclusive_lock", lock)
+
+    class Embedder(FakeEmbedder):
+        def __call__(self, input):  # noqa: A002 - Chroma's parameter name
+            assert not held, "embedding under the lock"
+            return super().__call__(input)
+    s = MemoryStore(path=str(tmp_path / "s"), collection="shared", embedding_function=Embedder())
+    cls = type(s.collection)
+    for name in ("add", "update", "upsert", "delete", "query", "get"):
+        def call(self, *a, _real=getattr(cls, name), _name=name, **kw):
+            if _name != "get" or "embeddings" in (kw.get("include") or ()):
+                assert len(held) == 1, f"{_name} without the lock"
+            return _real(self, *a, **kw)
+        monkeypatch.setattr(cls, name, call)
+    a, b = s.remember("one"), s.remember("two", on_conflict="warn")
+    s.remember_many(["three", "four"])
+    s.edit(a.id, text="one again")
+    s.link(a.id, b.id)
+    s.recall("one", diversity=0.5, mode="hybrid", lexical_index="corpus")
+    s.find_conflicts()
+    s.checkpoint(["five", "one again"])
+    ReflectionEngine(s, types=("semantic",)).clusters()
+    s.trash_restore(s.trash(b.id) and b.id)
+    s.export(tmp_path / "x.ahkai")
+    s.import_(tmp_path / "x.ahkai", on_conflict="overwrite")
+    s.import_(tmp_path / "x.ahkai", on_conflict="overwrite", regenerate_vectors=True)
+    s.rebuild_vectors()
+    assert s.unindexed() == [] and s.vector_index_ok()
+    s.backup(tmp_path / "b")
+    s.nuke()
+    s.client.close()
+
+
+def test_the_first_call_of_an_engine_is_locked(store, monkeypatch):
+    """Whatever it is, Chroma first brings the index up to date in it."""
+    calls = []
+    cls = type(store.collection)
+    real = cls.count
+    monkeypatch.setattr(cls, "count", lambda self: (
+        calls.append(getattr(freshness._holding, "index", False)), real(self))[1])
+    store.client._server.start()
+    assert store.count() == 5
+    assert calls == [True, False]
+    calls.clear()
+    assert store.count() == 5
+    assert calls == [False]
+
+
+def test_a_store_without_a_journal_can_be_shared_too(tmp_path, elsewhere):
+    mine = _open(tmp_path, journal_enabled=False)
+    mine.remember("mine")
+    mine.recall("mine")
+    elsewhere("store.journal_enabled = store._journal_enabled = False; store.remember('theirs')")
+    assert _top(mine, "theirs") == "theirs"
+    mine.client.close()

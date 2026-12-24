@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -37,6 +38,11 @@ from ai_houkai.embed import (
 )
 
 from .autolinks import AutolinkMixin
+from .corecall import CorecallMixin
+from .gaps import GapsMixin
+from .implicit import ImplicitMixin
+from .distill import DistillMixin
+from .erasure import ErasureMixin
 from .cards import CardsMixin
 from .context import ContextMixin
 from .curation import CurationMixin
@@ -49,30 +55,31 @@ from .freshness import FreshnessMixin
 from .gateway import GatewayMixin, whole
 from .identity import EmbedderRecord
 from .backup import BackupMixin
-from .journal import Journal, JournalEntry, journal_scope
+from .journal import JournalEntry
+from .scope import ScopeMixin
 from .link_index import LinkIndexMixin
 from .links import LinksMixin
 from .packing import PackMixin
+from .privacy import PrivacyMixin
 from .quota import QuotaMixin
 from .sources import SourcesMixin, delete_ledger
 from .timeline import TimelineMixin
 from .trust import TRUST_LEVELS, TrustLevel
-from .validate import finite, unit, validate_choice as _validate_choice
+from .validate import encodable, finite, unit, validate_choice as _validate_choice
 from .wakeup import WakeupMixin
 
 # The definitions behind this module live in the files below. They are imported
 # here under their old names because this is where everyone looks for them.
-from .conflicts import (  # noqa: F401
-    ConflictsMixin, _CONFLICT_BATCH, _CONFLICT_POOL,
-)
+from .conflicts import ConflictsMixin, _CONFLICT_BATCH, _CONFLICT_POOL  # noqa: F401
 from .models import (  # noqa: F401
     CARD_EXPANSION, CONFLICT_POLICIES, CompressedGroup, Conflict, ConflictError, ConflictFn,
-    DIRECTIONS, EXPORT_FORMAT, EXPORT_VERSION, ExpandSpec, ExportSummary, FUSIONS, Graph,
-    HybridWeights, IMPORT_POLICIES, ImportConflictError, ImportSummary, LEXICAL_INDEXES,
+    DIRECTIONS, EXPORT_FORMAT, EXPORT_VERSION, ExpandSpec, ExportSummary, FUSIONS,
+    GRAPH_WEIGHTS, Graph, HybridWeights, IMPORT_POLICIES, ImportConflictError, ImportSummary,
+    LEXICAL_INDEXES,
     LINK_RELS, Link, MEMORY_TYPES, Memory, MemoryType, PackResult, PackedMemory, RECALL_MODES,
-    ReadOnlyError, RebuildSummary, RememberItem, Reranker, VectorIndexError, _BULK,
-    _READ_ONLY_MESSAGE, _REMEMBER_ITEM_FIELDS, _ReadOnlyCollection, _coerce_remember_item,
-    _is_standing, _is_valid_at, _validate_tags, _validate_validity, content_hash,
+    ReadOnlyError, RebuildSummary, RememberItem, Reranker, SCOPE_FIELDS, Scope, ScopeError,
+    VectorIndexError, _BULK, _READ_ONLY_MESSAGE, _REMEMBER_ITEM_FIELDS, _ReadOnlyCollection,
+    _coerce_remember_item, _is_standing, _is_valid_at, _validate_tags, _validate_validity, content_hash,
 )
 from .portable import (  # noqa: F401
     IMPORT_MAX_LINE_CHARS, PortableMixin, _IMPORT_FLOAT_FIELDS, _import_row_problem, _is_outage,
@@ -97,10 +104,10 @@ _log = logging.getLogger(__name__)
 _get_embed_fn = local_embedder
 
 
-class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMixin, LinksMixin, ConflictsMixin,
+class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMixin, LinksMixin, ConflictsMixin,
                   PortableMixin, BackupMixin, TimelineMixin, EmbedderGuardMixin, CurationMixin, SourcesMixin, DiaryMixin,
-                  WakeupMixin, AutolinkMixin, ContextMixin, CardsMixin, FactsMixin,
-                  FeedbackMixin, FreshnessMixin):
+                  WakeupMixin, AutolinkMixin, CorecallMixin, DistillMixin, PrivacyMixin, ErasureMixin, ContextMixin, CardsMixin, FactsMixin,
+                  FeedbackMixin, GapsMixin, ImplicitMixin, FreshnessMixin):
     """Long-term memory backed by ChromaDB with linking, conflict detection,
     and hybrid retrieval.
 
@@ -146,7 +153,17 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
         quota_protect_types: Collection[str] = ("procedural",),
         quota_decay: Mapping[str, float] | None = None,
         feedback_log_queries: bool = False,
+        corecall: bool = False,
+        gap_threshold: float | None = None,
+        implicit_feedback: bool = False,
+        scope: "Scope | Mapping[str, Any] | None" = None,
+        privacy: Literal["off", "tag", "redact"] = "off",
+        pii_kinds: Iterable[str] | None = None,
+        encryption_key: str | None = None,
     ) -> None:
+        # Whose memories this store sees and writes; see scoped(). Set before
+        # the collection is, which is read through it.
+        self._scope = Scope.of(scope)
         self._quota_setup(max_memories, quota_policy, quota_headroom, quota_protect_types,
                           quota_decay)
         _validate_choice(conflict_policy, CONFLICT_POLICIES, "conflict_policy")
@@ -213,7 +230,11 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
         self._reranker           = reranker
         self._importance_fn      = importance_fn
         self._entity_fn          = entity_fn
-        self._feedback_log_queries = bool(feedback_log_queries)
+        self._init_feedback(feedback_log_queries)
+        self._init_corecall(corecall)
+        self._init_gaps(gap_threshold)
+        self._init_implicit(implicit_feedback)
+        self._init_privacy(privacy, pii_kinds)
         self._registry: tuple[int, EntityRegistry] | None = None
 
         # Process-local runtime metrics (not persisted; reset on restart).
@@ -224,6 +245,9 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
             "export": 0, "import": 0,
         }
         self._metric_recall_latency = {"count": 0, "total_s": 0.0, "max_s": 0.0}
+        # The same per stage of a recall (query, score, rerank, …), for the
+        # stages a recall went through.
+        self._metric_stage_latency: dict[str, dict[str, float]] = {}
         # Bounded ring of recent recall latencies (seconds) for percentiles.
         self._metric_latency_samples: deque[float] = deque(maxlen=1024)
         # (timestamp, result) of the last ready readiness() probe — see the
@@ -232,6 +256,9 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
         # target for parallel health probes) can't tear the read-modify-write.
         self._readiness_cache: tuple[float, dict[str, Any]] | None = None
         self._readiness_lock = threading.Lock()
+        # (thread, result box, start) of the embedder probe a readiness()
+        # deadline is waiting on; at most one runs at a time.
+        self._probe_inflight: tuple[threading.Thread, dict[str, Any], float] | None = None
 
         # Deferred access tracking (touch_flush_interval > 0). A recall's
         # access bump is a vector-store write, and every write pays a durable
@@ -249,11 +276,8 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
 
         self._actor           = actor
         self._journal_enabled = journal_enabled
-        jp = Path(journal_path) if journal_path else Path(path).parent / "journal.log"
-        self.journal = Journal(
-            jp, rotate_mb=journal_rotate_mb, keep_days=journal_keep_days,
-            scope=journal_scope(path, collection),
-        )
+        self.journal = self._open_journal(journal_path, journal_rotate_mb,
+                                          journal_keep_days, encryption_key, read_only)
         if journal_enabled:
             self._watch_index()
         # Set by any write that touches a pinned memory; a server clears it
@@ -310,8 +334,8 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
         """
         self.read_only = True
         self._pending_touch.clear()
-        if not isinstance(self.collection, _ReadOnlyCollection):
-            self.collection = _ReadOnlyCollection(self.collection)
+        if not isinstance(self._collection, _ReadOnlyCollection):
+            self._collection = _ReadOnlyCollection(self._collection)
 
     def _refuse_if_read_only(self) -> None:
         """For work that writes a sidecar before it touches the collection."""
@@ -343,7 +367,7 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
             return
         self.journal.append(JournalEntry(
             ts=time.time(), op=op, actor=self._actor, id=mid,
-            before=before, after=after, meta=meta or {},
+            before=before, after=after, meta=self._scope_meta(meta),
         ))
 
     def _journal_many(
@@ -363,7 +387,7 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
                 ts = max(time.time(), math.nextafter(ts, math.inf))
                 lines.append(JournalEntry(
                     ts=ts, op=op, actor=self._actor, id=mid, before=detail.get("before"),
-                    after=detail.get("after"), meta=dict(detail.get("meta") or {})))
+                    after=detail.get("after"), meta=self._scope_meta(detail.get("meta"))))
             if self._journal_enabled:
                 self.journal.append_many(lines)
 
@@ -394,6 +418,8 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
             # edit() already refuses empty text; a blank memory is unfindable
             # noise that still costs an embedding and a slot in every scan.
             raise ValueError("text must be a non-empty string")
+        encodable(text, "text")
+        encodable(source or "", "source")
         _validate_choice(type, MEMORY_TYPES, "type")
         _validate_choice(trust, TRUST_LEVELS, "trust")
         if polarity not in (-1, 0, 1):
@@ -418,7 +444,7 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
                 importance = self._importance_fn(text, type, list(tags))
             else:
                 importance = 0.5
-        clean = text.strip()
+        clean, tags = self._private(text.strip(), tags)
         return Memory(
             id=str(uuid.uuid4()),
             text=clean,
@@ -441,6 +467,7 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
             content_hash=content_hash(clean),
             entities=(self._entities_of(clean) if entities is None
                       else check_entities(entities)),
+            **self._scope.as_dict(),
         )
 
     def entity_registry(self) -> EntityRegistry:
@@ -532,7 +559,7 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
         if on_conflict is not None:
             _validate_choice(on_conflict, CONFLICT_POLICIES, "on_conflict")
         if idempotent:
-            existing = self._find_by_content_hash(content_hash(text.strip()))
+            existing = self._find_by_content_hash(content_hash(self._as_stored(text.strip())))
             if existing is not None:
                 self._touch(existing)
                 return existing
@@ -588,12 +615,13 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
         self._rows_add(mems, embeddings=vectors)
         self._metric_calls["remember"] += len(mems)
         self._journal_many(("remember", m.id, {"after": m.to_dict()}) for m in mems)
+        self._gaps_answered(mems, vectors)
 
     def remember_many(
         self,
         items: "Iterable[str | RememberItem | Mapping[str, Any]]",
         *,
-        batch_size: int = 128,
+        batch_size: int = 256,
         on_conflict: Literal["ignore", "warn", "supersede"] | None = None,
         contradiction_fn: ConflictFn | None = None,
         idempotent: bool = False,
@@ -872,12 +900,13 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
             _validate_tags(new_tags)
             mem.tags = new_tags
         if source is not self._UNSET:
-            mem.source = source
+            mem.source = encodable(source, "source") if source else source
         text_changed = False
         if text is not None:
-            new_text = text.strip()
+            new_text = encodable(text, "text").strip()
             if not new_text:
                 raise ValueError("text must be non-empty")
+            new_text, mem.tags = self._private(new_text, mem.tags)
             text_changed = new_text != mem.text
             mem.text = new_text
             # Keep the dedup hash in step, or an edited memory would still
@@ -906,9 +935,12 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
             self._pending_touch.clear()
         result = self.collection.get(include=[])
         ids = result["ids"]
-        if not self.read_only:
+        if not self.read_only and not self._scope:
             # The ledger would otherwise report every source as already filed.
+            # It is the whole collection's, so a scope leaves it alone.
             delete_ledger(self.path, self.collection_name)
+        elif not self.read_only:
+            shutil.rmtree(self._ledger_dir(), ignore_errors=True)
         if not ids:
             return 0
         self._rows_clear(ids)
@@ -1036,13 +1068,20 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
     def count(self) -> int:
         return self.collection.count()
 
-    def _record_recall_latency(self, dt: float) -> None:
+    def _record_recall_latency(self, dt: float,
+                               stages: Mapping[str, float] | None = None) -> None:
         m = self._metric_recall_latency
         m["count"] += 1
         m["total_s"] += dt
         if dt > m["max_s"]:
             m["max_s"] = dt
         self._metric_latency_samples.append(dt)
+        for stage, spent in (stages or {}).items():
+            s = self._metric_stage_latency.setdefault(
+                stage, {"count": 0, "total_s": 0.0, "max_s": 0.0})
+            s["count"] += 1
+            s["total_s"] += spent
+            s["max_s"] = max(s["max_s"], spent)
 
     def metrics(self) -> dict[str, Any]:
         """Process-local runtime metrics since this store was created.
@@ -1068,9 +1107,19 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
             "calls": dict(self._metric_calls),
             "recall_latency_ms": {
                 "count": n,
+                "sum": round(lat["total_s"] * 1000.0, 3),
                 "avg": round(lat["total_s"] / n * 1000.0, 3) if n else 0.0,
                 "max": round(lat["max_s"] * 1000.0, 3),
                 "p50": _pct(50), "p95": _pct(95), "p99": _pct(99),
+            },
+            # Where recalls spent their time. A stage is counted for the
+            # recalls that went through it, so the counts differ.
+            "recall_stage_ms": {
+                stage: {"count": s["count"],
+                        "sum": round(s["total_s"] * 1000.0, 3),
+                        "avg": round(s["total_s"] / s["count"] * 1000.0, 3),
+                        "max": round(s["max_s"] * 1000.0, 3)}
+                for stage, s in sorted(self._metric_stage_latency.items())
             },
         }
 
@@ -1094,7 +1143,7 @@ class MemoryStore(GatewayMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMix
         clean = text.strip()
         if not clean:
             return None
-        return self._find_by_content_hash(content_hash(clean))
+        return self._find_by_content_hash(content_hash(self._as_stored(clean)))
 
     def _find_by_content_hash(self, digest: str) -> Memory | None:
         """The live memory carrying *digest*, or None.

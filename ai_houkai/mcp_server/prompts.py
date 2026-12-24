@@ -10,7 +10,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from mcp.server.fastmcp.prompts.base import Prompt, PromptArgument
+from mcp.server.mcpserver.prompts.base import Prompt, PromptArgument
+from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS
 
 from ai_houkai.data import load
 
@@ -21,7 +23,9 @@ def _renderer(spec: Mapping[str, Any]) -> Callable[..., str]:
     def render(**given: Any) -> str:
         unknown = set(given) - {a["name"] for a in spec["arguments"]}
         if unknown:
-            raise ValueError(f"unknown arguments: {sorted(unknown)}")
+            # Anything but a protocol error reaches the client as "error
+            # rendering prompt", without saying what was wrong.
+            raise MCPError(INVALID_PARAMS, f"unknown arguments: {sorted(unknown)}")
         # An optional argument brings the words around it along.
         parts = {a["name"]: "" if not given.get(a["name"])
                  else a.get("text", "{%s}" % a["name"]).format_map(

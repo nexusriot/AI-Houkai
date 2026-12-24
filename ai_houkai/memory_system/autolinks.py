@@ -199,18 +199,25 @@ class AutolinkMixin:
                 and any(lnk.to == e.get("dst") and lnk.rel == "related"
                         for lnk in mems[e["src"]].links)]
 
-    def prune_autolinks(self, *, apply: bool = False) -> dict[str, Any]:
+    def prune_autolinks(self, *, apply: bool = False,
+                        corecall: bool = False) -> dict[str, Any]:
         """Find applied links whose shared names are gone from either end.
 
         Returns the stale links; with *apply* they are removed. A link made by
-        hand is never touched.
+        hand is never touched. Links made from co-recall (corecall.py) rest on
+        no names and are left alone, unless *corecall*: then they are what is
+        listed, all of them, and nothing else.
         """
         mems, keys = self._autolink_nodes()
         edges = self._live_autolinks(mems)
-        stale = [e for e in edges if not keys[e["src"]].keys()
-                 & keys.get(e["dst"], {}).keys() & set(e.get("shared", []))]
+        if corecall:
+            stale = [e for e in edges if e.get("origin") == "corecall"]
+        else:
+            stale = [e for e in edges if e.get("origin") != "corecall"
+                     and not keys[e["src"]].keys()
+                     & keys.get(e["dst"], {}).keys() & set(e.get("shared", []))]
         if apply:
-            with self.as_actor(AUTOLINK_ACTOR):
+            with self.as_actor("corecall" if corecall else AUTOLINK_ACTOR):
                 self._remove_links([(e["src"], e["dst"]) for e in stale], "related")
             write_json(autolinks_path(self.path, self.collection_name),
                        {"v": 1, "edges": [e for e in edges if e not in stale]})

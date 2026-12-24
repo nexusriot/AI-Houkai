@@ -20,6 +20,8 @@ For the minimal setup see the [README](../README.md); for internals see
 - [Decay](#decay)
 - [Reflection](#reflection)
 - [Scheduled maintenance](#scheduled-maintenance)
+- [From other programs](#from-other-programs)
+- [Privacy and compliance](#privacy-and-compliance)
 - [Backup and restore](#backup-and-restore)
 - [Library usage](#library-usage)
 - [CLI reference — `houkai`](#cli-reference--houkai)
@@ -82,6 +84,9 @@ pip install "ai-houkai[claude]"   # + Anthropic SDK (reflection summarizer)
 pip install "ai-houkai[openai]"   # + OpenAI SDK (reflection summarizer)
 pip install "ai-houkai[cli]"      # + houkai terminal CLI (typer + rich)
 pip install "ai-houkai[tui]"      # + houkai tui memory browser (textual)
+pip install "ai-houkai[crypto]"   # + optional encryption of the journal and exports
+pip install "ai-houkai[langchain]"   # + LangChain retriever and chat history
+pip install "ai-houkai[llamaindex]"  # + LlamaIndex retriever and memory block
 pip install "ai-houkai[all]"      # local model + all providers + CLI + TUI
 pip install "ai-houkai[dev]"      # everything above + pytest
 pip install "ai-houkai[test]"     # pytest + CLI, no torch — the fast suite
@@ -119,7 +124,8 @@ Credentials come from the environment (`AI_HOUKAI_EMBED_API_KEY`, falling back
 to `OPENAI_API_KEY` / `DIGITALOCEAN_API_KEY`), never from the spec string, so a
 spec is safe to put in a config file or a process listing.
 `AI_HOUKAI_EMBED_BASE_URL` overrides the endpoint — that is how you point at
-vLLM, llama.cpp's OpenAI-compat server, or any other compatible service.
+vLLM, llama.cpp's OpenAI-compat server, or any other compatible service, with
+or without a trailing `/v1`.
 
 > **Changing the embedding model changes the vector space.** Vectors written by
 > one model are meaningless to another. The store records which model wrote its
@@ -143,6 +149,12 @@ default_importance  = 0.5        # or "auto" — heuristic scoring per memory
 editor              = "nvim"
 auto_entities       = false      # record the names each new memory mentions
 feedback_log_queries = false     # true: keep the question with each feedback
+corecall            = false      # true: count which memories are recalled together
+gap_resolve         = false      # experimental. true: close a known gap when its answer is stored (or the similarity: 0.65)
+implicit_feedback   = false      # experimental. true: weak feedback from what an agent opens, links or asks again
+privacy             = "off"      # "tag": mark memories holding personal data; "redact": store placeholders
+# pii_kinds         = ["email", "phone", "card", "iban", "ssn", "secret"]   # add "ip" if wanted
+# key_file          = "~/.ai_houkai/key"   # encrypt the journal and exports with the key in this file
 
 [quota]                          # see "A cap on the number of memories" below
 max_memories  = 0                # 0 = no cap
@@ -191,16 +203,26 @@ short text about you that opens every wake-up block.
 | `AI_HOUKAI_AUTO_ENTITIES` | CLI, MCP, HTTP | `1` → record the names each new memory mentions |
 | `AI_HOUKAI_MAX_MEMORIES` | CLI, MCP, HTTP | cap on the collection; `0` or unset = none |
 | `AI_HOUKAI_QUOTA_POLICY` | CLI, MCP, HTTP | at the cap: `reject` (default), `decay` or `lru` |
+| `AI_HOUKAI_PRIVACY` | CLI, MCP, HTTP, hooks | `off` (default), `tag` or `redact`: what to do about personal data in what is stored |
+| `AI_HOUKAI_PII_KINDS` | CLI, MCP, HTTP | comma-separated kinds to look for instead of the defaults |
+| `AI_HOUKAI_KEY` / `AI_HOUKAI_KEY_FILE` | CLI, MCP, HTTP | the encryption key, or a file whose first line is the key; needs the `crypto` extra |
+| `AI_HOUKAI_NOTIFY_INTERVAL` | MCP | seconds between looks at the change feed while a client is subscribed to a resource (default `1`); `0` switches the notifications off |
+| `AI_HOUKAI_CORECALL` | CLI, MCP, HTTP | `1` → count which memories recalls return together, for `houkai links suggest --corecall` |
+| `AI_HOUKAI_GAP_RESOLVE` | CLI, MCP, HTTP | experimental. `1` → close a known gap when a memory that close to its question is stored; a number sets the similarity (default `0.65`) |
+| `AI_HOUKAI_IMPLICIT_FEEDBACK` | MCP, HTTP | experimental. `1` → draw weak feedback from what an agent does with recalled memories |
 | `AI_HOUKAI_FEEDBACK_LOG_QUERIES` | CLI, MCP, HTTP | `1` → keep the question with each feedback, for `houkai eval harvest` |
 | `AI_HOUKAI_ALLOW_EMBEDDER_MISMATCH` | store | `1` → use vectors recorded under another model name |
 | `AI_HOUKAI_SANITIZE_QUERY` | MCP, HTTP | `0` → search for an over-long query as given instead of the question in it |
 | `AI_HOUKAI_READ_ONLY` | MCP, HTTP | `1` → offer only operations that change nothing |
 | `AI_HOUKAI_MCP_PROFILE` | MCP | `full` (default), `standard` or `core` |
 | `AI_HOUKAI_LLM` | CLI | model for topics, cards and fact normalisation, e.g. `ollama:llama3.1` |
+| `AI_HOUKAI_DEBUG` | CLI | `1` → show the traceback of a failure instead of one line |
 | `AI_HOUKAI_SPOOL` | hooks, servers, CLI | directory of the hook queue (`~/.ai_houkai/spool`) |
 | `AI_HOUKAI_SUMMARIZER` | MCP, maintenance | reflection summarizer spec, e.g. `ollama:llama3.1` |
 | `AI_HOUKAI_HTTP_HOST` / `AI_HOUKAI_HTTP_PORT` | `ai-houkai-serve` | bind address (`127.0.0.1`) / port |
 | `AI_HOUKAI_HTTP_TOKEN` | HTTP server | bearer token; required for `/export` / `/import` |
+| `AI_HOUKAI_READY_TIMEOUT` | HTTP server | seconds `/ready` waits for the embedder before answering 503 (`5`) |
+| `AI_HOUKAI_OWNER_ID` / `AI_HOUKAI_AGENT_ID` / `AI_HOUKAI_SESSION_ID` | CLI, MCP, HTTP | the scope the process works in: it stamps what it writes and sees only what matches (see *Scopes*) |
 | `NO_COLOR` | CLI | `1` disables colour in rich output |
 
 ## MCP clients
@@ -212,7 +234,7 @@ ai-houkai-mcp
 # or: python -m ai_houkai.mcp_server.server
 ```
 
-Exposed tools (58):
+Exposed tools (64):
 
 - **Core** — `remember` · `remember_many` · `get` · `edit` · `recall` · `recall_pack` · `auto_context` · `forget` · `purge_expired` · `list_recent` · `stats` · `metrics`
 - **Linking & graph** — `link` · `unlink` · `neighbors` · `subgraph` · `find_path`
@@ -220,13 +242,15 @@ Exposed tools (58):
 - **Tags** — `list_tags` · `rename_tag` · `merge_tags` · `delete_tag`
 - **Trash** — `trash` · `trash_list` · `trash_restore` · `trash_purge`
 - **History** — `history` · `state_at` · `get_at`
-- **Maintenance & audit** — `maintenance_tick` · `journal_tail` · `changes` · `undo` · `nuke` · `export` · `import` · `backup`
+- **Maintenance & audit** — `maintenance_tick` · `journal_tail` · `changes` · `undo` · `nuke` · `export` · `import` · `backup` · `compact_journal`
+- **Privacy** — `pii_scan` · `erase_scope`
 - **Sources** — `ingest` · `list_sources` · `forget_source`
 - **Sessions** — `checkpoint` · `diary_write` · `diary_read` · `wakeup` · `spool_status`
 - **Automatic links** — `suggest_links` · `apply_links`
 - **Facts** — `fact_assert` · `fact_retract` · `fact_query` · `fact_timeline`
 - **Diagnostics** — `ready` · `eval_recall`
 - **Feedback** — `feedback`
+- **Known gaps** — `gap_open` · `gap_list` · `gap_resolve`
 
 Clients that support them are also offered:
 
@@ -463,6 +487,8 @@ AI_HOUKAI_HTTP_PORT=8077 ai-houkai-serve
 ```bash
 curl -s localhost:8077/health
 curl -s localhost:8077/metrics
+curl -s 'localhost:8077/metrics?format=prometheus'   # text format, for a scraper
+curl -s localhost:8077/recall?query=auth -H 'X-Houkai-Owner: alice'   # one owner's memories
 curl -s 'localhost:8077/recall?query=auth&k=3&since=7d&source=git&explain=true'
 curl -s localhost:8077/memories -d '{"text":"session token","type":"semantic","ttl_seconds":3600}'
 curl -s localhost:8077/recall_pack -d '{"query":"deploy","token_budget":500}'
@@ -476,8 +502,29 @@ curl -s -X POST localhost:8077/undo -d '{}'       # reverse the last mutation
 
 **Auth:** pass `--token <secret>` (or set `AI_HOUKAI_HTTP_TOKEN`) and every
 request must carry `Authorization: Bearer <secret>`; `/health` and `/ready`
-stay open for liveness/readiness probes. The server binds `127.0.0.1` by default — set `--host 0.0.0.0`
+stay open for liveness/readiness probes. `/ready` answers 503 when the embedder
+has not replied within `AI_HOUKAI_READY_TIMEOUT` seconds (default 5). The server binds `127.0.0.1` by default — set `--host 0.0.0.0`
 (or `AI_HOUKAI_HTTP_HOST`) only behind a trusted network or reverse proxy.
+
+**Scopes:** one collection can hold the memories of many users and agents. A
+request with `X-Houkai-Owner`, `X-Houkai-Agent` or `X-Houkai-Session` works
+inside that scope: what it stores is stamped, and it reads, edits and deletes
+only rows carrying every value it named. Rows stored without a scope are seen
+only by requests without one. A server started with `AI_HOUKAI_OWNER_ID` (or
+the agent and session variables) is confined to that scope, and a header may
+narrow it but not change it (400). The MCP server takes its scope from the
+same variables and has no per-call form. On the CLI: `houkai --owner alice
+--agent planner recall "…"`. In a scope, a quota cap counts that scope's rows,
+the same source name is a separate source, and whole-store operations (backup,
+import, rebuilding vectors) are refused. **A scope separates; it does not
+authenticate**: whoever holds the token can name any owner, so let the service
+in front of the server set these headers. Values are plain strings of up to 256
+characters.
+
+**Prometheus:** point a scrape job at `/metrics?format=prometheus` (send the
+bearer token if one is set). It reports calls per operation, recall latency
+quantiles over the last 1024 recalls, time per recall stage, and quota figures
+when a cap is set; durations are in seconds. Nothing has to be installed.
 
 **Browser protection:** requests that carry an `Origin` header (i.e. come
 from a web page) are refused with 403, so a site you visit cannot drive a
@@ -859,6 +906,93 @@ systemctl --user enable --now ai-houkai-maintenance
 journalctl --user -u ai-houkai-maintenance -f
 ```
 
+## From other programs
+
+**Over HTTP**, with nothing but the standard library on the calling side:
+
+```python
+from ai_houkai.client import HoukaiClient, HoukaiError
+
+houkai = HoukaiClient("http://127.0.0.1:8077", token="…")       # owner_id= / agent_id= bind a scope
+mem = houkai.remember("The staging cluster runs in Frankfurt", tags=["infra"])
+for hit in houkai.recall("where is staging", k=3)["results"]:
+    print(hit["score"], hit["text"])
+page = houkai.changes(0)                  # then houkai.changes(page["next"], wait=30)
+```
+
+There is one method per route, named as the CLI command or MCP tool that does
+the same; any other keyword is passed on to the server. An error status raises
+`HoukaiError` (`.status`, `.message`, `.code`). Importing the client loads
+neither ChromaDB nor a model.
+
+**LangChain** (`pip install "ai-houkai[langchain]"`):
+
+```python
+from ai_houkai.integrations.langchain import HoukaiChatMessageHistory, HoukaiRetriever
+
+retriever = HoukaiRetriever(backend=store, k=4, search_kwargs={"mode": "hybrid"})
+history = HoukaiChatMessageHistory(store, session_id="thread-17")
+```
+
+**LlamaIndex** (`pip install "ai-houkai[llamaindex]"`):
+
+```python
+from llama_index.core.memory import Memory
+from ai_houkai.integrations.llamaindex import HoukaiMemoryBlock, HoukaiRetriever
+
+nodes = HoukaiRetriever(store, k=4).retrieve("where does staging run?")
+memory = Memory.from_defaults(session_id="t", memory_blocks=[HoukaiMemoryBlock(backend=store)])
+```
+
+`backend` is a `MemoryStore` or a `HoukaiClient`, so an adapter works in the
+process that holds the store or against a server.
+
+**MCP resource updates.** A client that subscribes to a resource
+(`houkai://pinned`, `houkai://memory/{id}`, …) is told when it changed, whoever
+changed it. The server needs `mcp` 2.x, which the package requires; clients of
+the 2025 and the 2026 protocol are both served.
+
+## Privacy and compliance
+
+Best-effort tools, not a compliance guarantee. [DESIGN.md](DESIGN.md) §38 says
+what each one does not reach.
+
+```bash
+# Personal data: emails, phone and card numbers, IBANs, US SSNs, credentials.
+houkai privacy check "mail jane@example.org, card 4111 1111 1111 1111"   # what would be stored
+houkai privacy scan                      # which memories hold some (ids and kinds, no values)
+# privacy = "tag" marks such memories with pii:<kind>; "redact" stores placeholders instead:
+AI_HOUKAI_PRIVACY=redact houkai remember "mail jane@example.org"   # → mail [REDACTED:email]
+
+# Erase everything written for one owner, agent or session (a scope; see the HTTP section):
+houkai privacy erase --owner alice             # counts only
+houkai privacy erase --owner alice --apply     # asks, erases, writes erasure-<time>-<id>.json
+# Exit status 1 when a file under the store directory still holds one of the texts.
+
+# Fold journal history older than 30 days into one entry per memory:
+houkai journal compact
+houkai journal compact --keep-days 7
+houkai journal compact --before 2026-01-01
+
+# Encrypt the journal and exported archives (pip install "ai-houkai[crypto]"):
+houkai privacy keygen > ~/.ai_houkai/key && chmod 600 ~/.ai_houkai/key
+export AI_HOUKAI_KEY_FILE=~/.ai_houkai/key     # or key_file = "…" in the config file
+houkai journal encrypt                         # seal the lines written before the key
+houkai export dump.ahkai                       # sealed; --plain to write it readable
+houkai import dump.ahkai --key-file other.key  # an archive sealed with another key
+houkai journal decrypt                         # back to a plain journal
+```
+
+- Redaction applies to what is written from then on. It reads a memory's text,
+  a fact's object and the question kept with feedback; not tags, sources or
+  names.
+- An erasure cannot be undone and does not reach backups or archives made
+  earlier. It must run unscoped, and on the servers it needs `confirm="ERASE"`.
+- Encryption covers the journal and exports only. The vector store holds every
+  text unencrypted: encrypt the disk for that. A lost key cannot be recovered.
+- With a key set, a store whose journal is encrypted cannot be opened without
+  it, or with another: the command stops with an error and writes nothing.
+
 ## Backup and restore
 
 ```bash
@@ -1072,6 +1206,7 @@ houkai pack "how do we deploy and test" --budget 800
 houkai pack "deploy" --budget 500 > context.md      # clean block, no summary
 houkai pack "deploy" --format json                  # block + per-item scores/tokens
 houkai pack "deploy" --context 1                    # with the chunks around each hit
+houkai pack "deploy" --surface-conflicts            # say so when packed memories contradict
 houkai pack "deploy" --fence                        # marked as data, for a prompt
 
 # Multi-angle packing: fan recall out over the task plus extracted key
@@ -1204,6 +1339,17 @@ houkai recall "outage" --entity Packeta
 houkai links suggest --out links.json
 houkai links apply links.json
 houkai links prune-auto --apply     # drop applied links whose names are gone
+
+# Or from use: memories that recalls keep returning together. Needs counting
+# switched on first (corecall = true, or AI_HOUKAI_CORECALL=1). Experimental.
+houkai links suggest --corecall --min-count 3 --out links.json
+houkai links apply links.json
+houkai links prune-auto --corecall --apply   # take every such link away again
+
+# Facts from a conversation: a model extracts, the store decides what to do
+houkai distill propose talk.jsonl --llm ollama:llama3.1   # + add  ~ update  & merge  = noop
+houkai distill apply distill.plan.json                    # safe to repeat
+houkai distill propose talk.jsonl --judge --apply         # the model routes too; write at once
 
 # Links are also indexed by where they point. An old store gets the index on the
 # maintenance tick; build or check it yourself with:
@@ -1349,6 +1495,33 @@ Nothing changes in ranking or decay unless you set a `utility_weight`, and see
 question is kept only with `feedback_log_queries = true`; `houkai eval harvest`
 makes a gold set out of those.
 
+### Known gaps
+
+```bash
+houkai gap open "Where does the staging cluster run?" --tag infra
+houkai gap list                        # what is still open, and how often it was asked
+houkai gap resolve 5f0c2a1e 72be7903   # that memory answers it
+houkai gap check "Staging runs in Frankfurt"   # which open gaps would this close?
+houkai restore 5f0c2a1e                # reopen
+```
+
+A gap is a question the store has no answer to, kept so that the next search
+finds "not known" instead of nothing. Agents have `gap_open`, `gap_list` and
+`gap_resolve`. A gap reopens by itself if its answer is forgotten.
+
+**Experimental, off by default:**
+
+- `gap_resolve = true` closes a gap by itself when a memory close enough to
+  its question is stored. A memory about the subject that is not the answer
+  can close it wrongly, so measure first: `houkai eval gaps` plays the gaps you
+  closed by hand through it and counts right, wrong and missed at 0.5, 0.6 and
+  0.7 (`-t` for others).
+- `implicit_feedback = true` makes an MCP or HTTP server count it as weak
+  feedback when an agent opens or links a memory it has just recalled, or asks
+  again in other words. `houkai eval signals` shows how often that agrees with
+  the feedback given outright. It changes ranking only where a `utility_weight`
+  is set.
+
 ### Audit journal
 
 Every mutation (`remember`, `forget`, `edit`, `supersede`, `restore`,
@@ -1400,7 +1573,11 @@ Point-in-time queries have CLI commands too:
 houkai history 72be7903            # full journaled timeline of one memory
 houkai state-at 7d                 # every live memory as it stood a week ago
 houkai get-at 72be7903 2026-07-01  # one memory, as of a date
-houkai metrics                     # op counters + recall-latency percentiles
+houkai metrics                     # op counters + recall-latency percentiles, per stage
+houkai metrics --prometheus        # the same, as Prometheus text
+houkai remember "Office is in Lisbon" --valid-from 2026-01-01 --valid-until 2026-09-01
+houkai edit 72be7903 --valid-until 2026-06-30   # close the window, no editor
+houkai recall "where is the office" --as-of 2026-03-01   # what was true then
 ```
 
 ### Collections
@@ -1496,7 +1673,11 @@ EOF
 houkai eval gold.jsonl
 houkai eval gold.jsonl --mode hybrid --fusion rrf --graph 0.15 --per-case
 houkai eval gold.jsonl --json          # for CI / A/B scripting
+houkai eval gold.jsonl --by-tag        # the metrics per tag: which kind of question is weak
 houkai eval harvest --since 30d --out mine.jsonl   # a gold set from your feedback
+houkai eval harvest --gaps --out mine.jsonl        # ...and from the gaps you closed by hand
+houkai eval signals                    # experimental: feedback drawn from use, against what was said
+houkai eval gaps                       # experimental: automatic gap closing, against what was closed by hand
 ```
 
 The `--json` output records the config under test alongside the scores, so
@@ -1531,23 +1712,32 @@ houkai eval gold.jsonl --check-baseline baseline.json --tolerance 0.02
 
 ### What the optional signals are worth
 
-Measured with the default model on the small gold set in `tests/fixtures/eval`
-(nDCG@5, test split):
+Measured with the default model on the gold set in `tests/fixtures/eval`
+(nDCG@5, test split, 236 cases; DESIGN.md §28 has the table by kind of
+question):
 
-- **Entity weight**: slightly worse. 0.931 at 0, 0.927 at 0.05, 0.924 from 0.10.
+- **Entity weight**: no gain. 0.733 at 0, 0.732 at 0.05, 0.10 and 0.15.
   No value is recommended.
-- **Source cards**: results identical to plain hybrid.
-- **Graph weight over automatic links**: slightly worse. 0.917 at 0,
-  0.916 at 0.10, 0.913 at 0.25, and the ten applied links changed nothing (cards
-  not excluded in this run, hence the lower start).
-
+- **Source cards**: 0.735, within noise of plain hybrid.
+- **Graph weight**: 0.758 at 0.15, and the multi-hop questions go from 0.166
+  to 0.271 with no kind of question worse. Recommended where the links are
+  curated: `--graph 0.15`, or `GRAPH_WEIGHTS` in the library. Off by default.
+- **Links from co-recall**: no gain; with the graph weight, slightly worse
+  (0.758 to 0.749). Experimental.
 - **Utility weight** (feedback): no recommendation. With feedback that agrees with
-  the gold answers, 0.05 raises nDCG from 0.931 to 0.936; with feedback that
-  contradicts them, it lowers it to 0.929. The feedback was simulated, so this
+  the gold answers, 0.05 raises nDCG from 0.733 to 0.737; with feedback that
+  contradicts them, it lowers it to 0.717. The feedback was simulated, so this
   shows the size of the effect and not what your own feedback would do.
   Experimental.
 
-All four are off by default. Measure on your own gold set before enabling one.
+One setting did move the number: **link expansion**. Questions whose answer is
+one link away from the memory they match are found 29% of the time by default
+and 84% with `ExpandSpec(rels=("related", "derived_from", "refines",
+"example_of"), rerank=True)`, which takes the whole set from 0.733 to 0.806.
+Every link in that corpus is a good one, so treat this as a reason to try it on
+your own gold set (`houkai eval --expand-rerank` covers the default relations).
+
+All of these are off by default. Measure on your own gold set before enabling one.
 
 ## Full-corpus lexical recall
 

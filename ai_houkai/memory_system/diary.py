@@ -7,12 +7,12 @@ so it is searchable, it decays, and reflection condenses a run of them.
 from __future__ import annotations
 
 import hashlib
-import math
 import re
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
+from .textmath import _similar_to
 from .trust import TrustLevel
 
 if TYPE_CHECKING:
@@ -168,6 +168,8 @@ class DiaryMixin:
         embedded = {m.content_hash: m.text for m in [*scan, *([note] if note else [])]}
         vectors = dict(zip(embedded, self._document_vectors(list(embedded.values()))
                            if embedded else ()))
+        row_of = {digest: row for row, digest in enumerate(vectors)}
+        similar_to = _similar_to(list(vectors.values()))
         near = {m.content_hash: rows for m, rows in self._nearest_rows(
             scan, {m.id: vectors[m.content_hash] for m in scan})}
 
@@ -178,9 +180,11 @@ class DiaryMixin:
             if twin is None:
                 # Items of this call are not in the store yet, so they are
                 # compared here, as if each had been written before the next.
-                vector = vectors[mem.content_hash]
-                rows = near[mem.content_hash] + [
-                    (m, _cosine(vector, vectors[m.content_hash])) for m in added]
+                rows = near[mem.content_hash]
+                if added:
+                    found_in = similar_to(row_of[mem.content_hash])
+                    rows = rows + [(m, sim) for m in added
+                                   if (sim := found_in[row_of[m.content_hash]]) >= threshold]
                 rows.sort(key=lambda r: -r[1])
                 try:
                     found = self._conflicts_among(mem, rows, threshold, self._contradiction_fn)
@@ -205,8 +209,3 @@ class DiaryMixin:
         if added:
             self._add_built(added, [vectors[m.content_hash] for m in added])
         self._touch_many(list(touched.values()))
-
-
-def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
-    size = math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
-    return sum(x * y for x, y in zip(a, b)) / size if size else 0.0

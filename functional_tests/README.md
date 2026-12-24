@@ -25,6 +25,32 @@ surface** as a black box:
   appear and a run that must not take a model load), and `list --limit 0`
   listing nothing.
 
+[`test_wheel.py`](test_wheel.py) is the release gate for the packaging itself.
+CI builds the wheel, installs it alone into a fresh environment (declared
+dependencies, no extra), and runs that file there:
+
+- **`ai-houkai-serve`** is started as the console script the wheel installed
+  and driven through [`HoukaiClient`](../ai_houkai/client.py): a working day of
+  remember, recall, edit, link, facts, diary, wake-up, changes, undo, export,
+  nuke and import; a check that the installed server knows every route the
+  client has; the token; scopes.
+- **`ai-houkai-mcp`** is started over stdio and driven through the MCP SDK's
+  client: the whole surface, a round trip, a resource subscription that hears
+  of a change, a client of the older protocol, and both servers on one store.
+- With `AI_HOUKAI_EXPECT_WHEEL=1` it also checks that the package was imported
+  from `site-packages` and not from the checkout, that no optional dependency
+  is present, and that the data files came along.
+
+It downloads no model: the servers are pointed at a small embedding service the
+test starts, which speaks the OpenAI embeddings API and hashes words into a
+vector.
+
+```bash
+python -m build --wheel
+python -m venv /tmp/fresh && /tmp/fresh/bin/pip install dist/*.whl pytest
+cd /tmp && PATH=/tmp/fresh/bin:$PATH AI_HOUKAI_EXPECT_WHEEL=1 pytest <repo>/functional_tests/test_wheel.py
+```
+
 They also lock in specific regressions:
 
 | Test | Guards against |

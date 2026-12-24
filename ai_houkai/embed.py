@@ -255,6 +255,8 @@ class OpenAICompatibleEmbedder:
     input array, and a bulk ``remember_many`` can otherwise exceed it.
     """
 
+    concurrent = True       # several threads may embed at once
+
     def __init__(
         self,
         api_key: str = "",
@@ -280,7 +282,8 @@ class OpenAICompatibleEmbedder:
         if not texts:
             return []
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        url = f"{self.base_url}/v1/embeddings"
+        # Most services give their address with the /v1 already in it.
+        url = f"{self.base_url.removesuffix('/v1')}/v1/embeddings"
         out: list[list[float]] = []
         for start in range(0, len(texts), self.batch_size):
             chunk = texts[start:start + self.batch_size]
@@ -305,6 +308,8 @@ class OllamaEmbedder:
     Ollama also exposes an OpenAI-compatible ``/v1/embeddings``; this class
     targets the native route, which needs no API key and accepts a batch.
     """
+
+    concurrent = True       # several threads may embed at once
 
     def __init__(
         self,

@@ -12,6 +12,8 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
+from ai_houkai.privacy import PRIVACY_ENV, PRIVACY_MODES
+
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # 3.10 predates the stdlib parser; tomli is its published backport.
@@ -73,6 +75,14 @@ def load_target(file_cfg: dict[str, Any] | None = None) -> tuple[str, str]:
         or str(home_dir() / ".chroma")
     name = os.environ.get("AI_HOUKAI_COLLECTION") or cfg.get("collection") or "ai_houkai"
     return os.path.expanduser(path), name
+
+
+def load_privacy_mode(file_cfg: dict[str, Any] | None = None) -> str:
+    """The store's privacy tier, as far as a hook needs it: whether what it
+    queues is to be redacted first. An unusable value counts as ``redact``."""
+    cfg = _file_config() if file_cfg is None else file_cfg
+    mode = str(os.environ.get(PRIVACY_ENV) or cfg.get("privacy") or "off").strip().lower()
+    return mode if mode in PRIVACY_MODES else "redact"
 
 
 def load_all() -> tuple[HooksConfig, str, str]:

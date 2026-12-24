@@ -9,6 +9,7 @@ import pytest
 
 from ai_houkai.memory_system import CompressedGroup, Memory, MemoryStore, PackResult
 from ai_houkai.memory_system.fence import FENCE_NOTICE
+from ai_houkai.testing import make_store
 from ai_houkai.memory_system.store import (
     _estimate_tokens,
     _jaccard_sim,
@@ -643,3 +644,127 @@ class TestFence:
     def test_auto_context_fences_too(self, fake_store):
         fake_store.remember(self.LINES[0])
         assert self._tag(fake_store.auto_context_pack("deploy staging", fence=True).text)
+
+
+class TestSurfaceConflicts:
+    """recall_pack(surface_conflicts=True): say so when packed memories disagree."""
+
+    @pytest.fixture()
+    def store(self, tmp_path):
+        # Every pair counts as close enough, so the wording alone decides.
+        s = make_store(tmp_path / "chroma", conflict_threshold=-1.0)
+        yield s
+        s.client.close()
+
+    def _seed(self, store):
+        old = store.remember("We deploy on Fridays.", tags=["deploy"])
+        store.remember("The office is in Lisbon.", tags=["office"])
+        new = store.remember("We do not deploy on Fridays.", tags=["deploy"])
+        return old, new
+
+    def test_off_by_default_and_then_nothing_is_reported(self, store):
+        self._seed(store)
+        pack = store.recall_pack("deploy", touch=False)
+        assert pack.conflicts is None and pack.conflict_info() == {}
+        assert "(conflict)" not in pack.text
+
+    def test_a_contradiction_is_said_in_the_block(self, store):
+        old, new = self._seed(store)
+        plain = store.recall_pack("deploy", touch=False)
+        pack = store.recall_pack("deploy", touch=False, surface_conflicts=True)
+        assert pack.ids() == plain.ids(), "the same memories in the same order"
+        assert [p.tokens for p in pack.items] == [p.tokens for p in plain.items]
+        (conflict,) = pack.conflicts
+        assert {conflict.a.id, conflict.b.id} == {old.id, new.id}
+        assert conflict.kind == "contradiction" and conflict.reason == "negation_diff"
+        note = pack.text.splitlines()[-1]
+        assert note.startswith('- (conflict) "') and "contradict each other" in note
+        assert "We deploy on Fridays." in note and "We do not deploy on Fridays." in note
+        assert pack.text.startswith(plain.text), "the note is added after the memories"
+        assert pack.conflicts_noted == 1
+
+    def test_the_note_is_paid_for_from_the_budget(self, store):
+        self._seed(store)
+        plain = store.recall_pack("deploy", touch=False)
+        pack = store.recall_pack("deploy", touch=False, surface_conflicts=True)
+        note = pack.text.splitlines()[-1]
+        assert pack.used_tokens == plain.used_tokens + _estimate_tokens(note)
+        assert pack.used_tokens <= pack.budget
+
+    def test_a_note_that_does_not_fit_is_left_out_and_nothing_is_dropped_for_it(self, store):
+        self._seed(store)
+        plain = store.recall_pack("deploy", touch=False)
+        tight = store.recall_pack("deploy", touch=False, surface_conflicts=True,
+                                  token_budget=plain.used_tokens + 3)
+        assert tight.ids() == plain.ids() and tight.text == plain.text
+        assert len(tight.conflicts) == 1 and tight.conflicts_noted == 0
+        assert tight.used_tokens == plain.used_tokens <= tight.budget
+
+    def test_the_budget_holds_with_an_exact_counter(self, store):
+        self._seed(store)
+        for budget in range(1, 80, 3):
+            pack = store.recall_pack("deploy", touch=False, surface_conflicts=True,
+                                     token_budget=budget, token_counter=len)
+            body = pack.text.split("\n", 1)[1] if "\n" in pack.text else ""
+            assert pack.used_tokens <= budget
+            assert sum(len(line) for line in body.splitlines()) == pack.used_tokens
+
+    def test_which_one_is_newer(self, store):
+        old, new = self._seed(store)
+        pack = store.recall_pack("deploy", touch=False, surface_conflicts=True)
+        (conflict,) = pack.conflicts
+        expected = "second" if conflict.b.id == new.id else "first"
+        assert f"the {expected} is newer" in pack.text
+        # Valid time, when a memory has one, is the time that counts.
+        store.edit(old.id, valid_from=time.time() + 60, valid_until=time.time() + 3600)
+        later = store.recall_pack("deploy", touch=False, surface_conflicts=True,
+                                  as_of=time.time() + 120)
+        (conflict,) = later.conflicts
+        expected = "second" if conflict.b.id == old.id else "first"
+        assert f"the {expected} is newer" in later.text
+
+    def test_agreeing_memories_get_no_note(self, store):
+        store.remember("The office is in Lisbon.")
+        store.remember("The office has forty desks.")
+        pack = store.recall_pack("office", touch=False, surface_conflicts=True)
+        assert pack.conflicts == [] and pack.conflicts_noted == 0
+        assert pack.text == store.recall_pack("office", touch=False).text
+        assert pack.conflict_info() == {"conflicts": [], "conflicts_noted": 0}
+
+    def test_memories_that_are_not_alike_do_not_conflict(self, tmp_path):
+        s = make_store(tmp_path / "far")    # the usual threshold
+        s.remember("We deploy on Fridays.")
+        s.remember("The cat does not like rain.")
+        assert s.recall_pack("x", touch=False, surface_conflicts=True).conflicts == []
+        s.client.close()
+
+    def test_other_types_and_other_tags_do_not_conflict(self, store):
+        store.remember("We deploy on Fridays.", tags=["a"])
+        store.remember("We do not deploy on Fridays.", tags=["b"])
+        store.remember("We never deploy on Fridays.", type="procedural")
+        assert store.recall_pack("deploy", touch=False, surface_conflicts=True).conflicts == []
+
+    def test_a_long_memory_is_quoted_short(self, store):
+        store.remember("We deploy on Fridays " + "and so on " * 60)
+        store.remember("We do not deploy on Fridays.")
+        pack = store.recall_pack("deploy", touch=False, surface_conflicts=True)
+        note = pack.text.splitlines()[-1]
+        assert "…" in note and len(note) < 260
+
+    def test_the_note_is_inside_the_fence(self, store):
+        self._seed(store)
+        pack = store.recall_pack("deploy", touch=False, surface_conflicts=True, fence=True)
+        lines = pack.text.splitlines()
+        assert "(conflict)" in lines[-2] and lines[-1].startswith("</")
+
+    def test_one_packed_memory_has_nothing_to_conflict_with(self, store):
+        store.remember("We deploy on Fridays.")
+        assert store.recall_pack("deploy", touch=False, surface_conflicts=True).conflicts == []
+
+    def test_every_pair_is_reported_once(self, store):
+        store.remember("We deploy on Fridays.")
+        store.remember("We do not deploy on Fridays.")
+        store.remember("We never deploy on Fridays, ever.")
+        pack = store.recall_pack("deploy", touch=False, surface_conflicts=True)
+        pairs = [frozenset((c.a.id, c.b.id)) for c in pack.conflicts]
+        assert len(pairs) == len(set(pairs)) == 2

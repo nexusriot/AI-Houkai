@@ -3,7 +3,7 @@
 from __future__ import annotations
 import subprocess
 import tempfile
-from typing import List
+from typing import List, Optional
 
 import typer
 
@@ -13,8 +13,17 @@ from ai_houkai.cli import output as out
 def edit(
     ctx: typer.Context,
     id: str = typer.Argument(..., help="Memory id or 8-char prefix"),
+    valid_from: Optional[str] = typer.Option(
+        None, "--valid-from",
+        help="Set when this became true (ISO date, epoch, or '7d' ago; 0 = always). "
+             "With this or --valid-until, nothing else is edited."),
+    valid_until: Optional[str] = typer.Option(
+        None, "--valid-until", help="Set when this stopped being true (0 = never)."),
 ) -> None:
-    """Open a memory in $EDITOR. Re-embeds if text changes."""
+    """Open a memory in $EDITOR. Re-embeds if text changes.
+
+    With --valid-from / --valid-until, set those and leave the editor closed.
+    """
     store = ctx.obj["store"]
     cfg = ctx.obj["config"]
 
@@ -28,6 +37,13 @@ def edit(
     if mem is None:
         typer.echo(f"Error: memory {id!r} not found", err=True)
         raise typer.Exit(1)
+
+    if valid_from is not None or valid_until is not None:
+        with out.friendly_errors():
+            store.edit(full_id, valid_from=out.moment(valid_from, "--valid-from"),
+                       valid_until=out.moment(valid_until, "--valid-until"))
+        typer.echo(full_id)
+        return
 
     yaml_block = (
         f"# Edit memory — save and close to apply. Lines starting with # are ignored.\n"

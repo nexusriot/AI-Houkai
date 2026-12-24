@@ -13,6 +13,18 @@ def validate_choice(value: object, allowed: tuple[str, ...], param: str) -> None
         )
 
 
+def encodable(value: str, param: str) -> str:
+    """*value*, unless it holds half of a surrogate pair: what is left of an
+    emoji that a client cut in two. Neither the database nor an embedder takes
+    that, and each said so in its own words."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{param} has a broken character at position {exc.start} "
+                         f"(half of a surrogate pair)") from None
+    return value
+
+
 def finite(value: float, param: str) -> float:
     """*value* as a float. NaN passes every range check, being neither below
     nor above anything, and JSON as Python reads it can carry one."""

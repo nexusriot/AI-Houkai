@@ -16,11 +16,14 @@ import os
 import re
 import time
 import zlib
-from contextlib import ExitStack
+from collections import deque
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, Mapping, Sequence
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Sequence
 
+from ai_houkai.crypto import BoundCipher, EncryptionKeyError
 from ai_houkai.sidecar import DAMAGED, exclusive_lock, read_json, write_json
 
 log = logging.getLogger(__name__)
@@ -52,13 +55,19 @@ class JournalEntry:
     seq:    int = field(default=0, compare=False)
     crc:    str = field(default="", compare=False)
 
-    def to_line(self) -> str:
+    def to_line(self, cipher: BoundCipher | None = None) -> str:
+        """The entry as one line. With *cipher*, everything but its number, the
+        collection it belongs to and the checksum is sealed."""
         rec: dict[str, Any] = {"seq": self.seq} if self.seq else {}
-        rec |= {
+        said = {
             "ts": self.ts, "op": self.op, "actor": self.actor, "id": self.id,
             "before": self.before, "after": self.after, "meta": self.meta,
-            "scope": self.scope,
         }
+        if cipher is None:
+            rec |= {**said, "scope": self.scope}
+        else:
+            sealed = json.dumps(said, separators=(",", ":")).encode("utf-8")
+            rec |= {"scope": self.scope, "enc": cipher.seal(sealed, b"j%d" % self.seq)}
         line = json.dumps(rec, separators=(",", ":"))
         if self.seq:
             line = f'{line[:-1]},"crc":"{zlib.crc32(line.encode()):08x}"}}'
@@ -147,6 +156,24 @@ def journal_scope(store_path: str | Path, collection: str) -> str:
     return hashlib.sha256(ident.encode("utf-8")).hexdigest()
 
 
+def has_sealed_lines(path: Path) -> bool:
+    """Whether the journal at *path* holds encrypted lines: the start and the
+    end of the active file, and the start of the newest archive, are looked at."""
+    mark = b'"enc":"'
+    with suppress(*DAMAGED):
+        if path.exists():
+            with open(path, "rb") as f:
+                head = f.read(1 << 16)
+                f.seek(max(0, path.stat().st_size - (1 << 16)))
+                if mark in head or mark in f.read():
+                    return True
+        newest = max(path.parent.glob(f"{path.stem}-*.log.gz"), default=None)
+        if newest is not None:
+            with gzip.open(newest, "rb") as f:
+                return mark in f.read(1 << 16)
+    return False
+
+
 def rescope(line: bytes, scopes: Mapping[str, str]) -> bytes:
     """One journal line with its scope replaced, for a store that moved.
 
@@ -164,12 +191,42 @@ def rescope(line: bytes, scopes: Mapping[str, str]) -> bytes:
     return line
 
 
-def _parse(line: bytes) -> JournalEntry | None:
+_ENC = b'"enc":"'
+
+
+def _parse(line: bytes, cipher: BoundCipher | None = None) -> JournalEntry | None:
     try:
         # errors="replace": one damaged byte must not make the rest unreadable.
-        return JournalEntry.from_dict(json.loads(line.decode("utf-8", "replace")))
+        rec = json.loads(line.decode("utf-8", "replace"))
+        if "enc" in rec and "op" not in rec:
+            if cipher is None:
+                raise EncryptionKeyError(
+                    "the journal is encrypted and was opened without its key")
+            said = cipher.open(str(rec["enc"]), b"j%d" % int(rec.get("seq") or 0))
+            if said is None:
+                return None
+            rec = {**json.loads(said), **{k: rec[k] for k in ("seq", "scope", "crc")
+                                           if k in rec}}
+        return JournalEntry.from_dict(rec)
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+@dataclass
+class CompactSummary:
+    """What :meth:`Journal.compact` did."""
+
+    folded: int = 0          # entries read and replaced
+    snapshots: int = 0       # entries written in their place
+    unreadable: int = 0      # damaged lines among them, dropped
+    files_removed: int = 0
+    bytes_before: int = 0
+    bytes_after: int = 0
+    before: float = 0.0      # what was asked for
+    kept_from: float = 0.0   # history is whole from here on; 0 when nothing was folded
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.__dict__)
 
 
 class Journal:
@@ -190,8 +247,11 @@ class Journal:
         rotate_mb: int = 64,
         keep_days: int = 90,
         scope: str = "",
+        cipher: BoundCipher | None = None,
     ) -> None:
         self.path = Path(path)
+        # Seals what is written and opens what is read; None writes plain lines.
+        self.cipher = cipher
         self.rotate_mb = rotate_mb
         self.keep_days = keep_days
         # Unscoped readers are the explicit recovery path for legacy logs.
@@ -200,6 +260,7 @@ class Journal:
         self._writes_since_check = 0
         self._lock_path = self.path.with_suffix(".lock")
         self._seq_path = self.path.with_suffix(".seq")
+        self._compact_path = self.path.with_suffix(".compact")
         # (inode, size, last seq) of the active file as this object last saw
         # it. While they match, nobody else has appended.
         self._cached: tuple[int, int, int] | None = None
@@ -207,6 +268,9 @@ class Journal:
         self.watch: Any = None
         # The first seq of a file never changes once it has one.
         self._first_seqs: dict[tuple[str, bytes], int] = {}
+
+    def _entry(self, line: bytes) -> JournalEntry | None:
+        return _parse(line) if self.cipher is None else _parse(line, self.cipher)
 
     def append(self, entry: JournalEntry) -> None:
         """Append one entry. Failures are logged, not raised."""
@@ -244,7 +308,7 @@ class Journal:
                 log.warning("journal rotate failed: %s", e)
 
     def _write(self, entries: Sequence[JournalEntry]) -> None:
-        data = "".join(e.to_line() for e in entries).encode("utf-8")
+        data = "".join(e.to_line(self.cipher) for e in entries).encode("utf-8")
         with open(self.path, "a+b") as f:
             size = f.seek(0, os.SEEK_END)
             if size:
@@ -374,6 +438,8 @@ class Journal:
 
     def _archives(self) -> list[Path]:
         """The rotated files, oldest first."""
+        if self._compact_path.exists():
+            self._finish_compaction()
         # Plain `-*.log` files are rotations orphaned by a crash before
         # compression finished — their entries are still valid history. When
         # both `x.log` and `x.log.gz` exist (older code could crash between
@@ -464,7 +530,7 @@ class Journal:
             for line in self._lines(path, offset):
                 if _seq_of(line) <= last:
                     continue
-                entry = _parse(line)
+                entry = self._entry(line)
                 if entry is None:
                     continue
                 last = entry.seq
@@ -484,7 +550,7 @@ class Journal:
         for path, offset in files:
             for line in self._lines(path, offset):
                 if not _seq_of(line):
-                    entry = _parse(line)
+                    entry = self._entry(line)
                     if entry is not None and (not self.scope or entry.scope == self.scope):
                         yield entry
 
@@ -511,7 +577,7 @@ class Journal:
             found = JournalFileReport(path.name)
             report.files.append(found)
             for line in self._lines(path):
-                entry, seq = _parse(line), _seq_of(line)
+                entry, seq = self._entry(line), _seq_of(line)
                 if entry is None:
                     found.unreadable += 1
                     # A damaged line that still shows its number is not a gap.
@@ -532,6 +598,184 @@ class Journal:
         report.head = last
         return report
 
+    def _forget_caches(self) -> None:
+        self._cached = None
+        self._first_seqs.clear()
+
+    @staticmethod
+    def _stage(path: Path, lines: Iterable[bytes]) -> Path:
+        """*lines* in a temporary file beside *path*, packed as *path* is and
+        as old as it is (retention goes by age). Returns the file."""
+        tmp = path.with_name(path.name + ".tmp")
+        with (gzip.open(tmp, "wb") if path.suffix == ".gz" else open(tmp, "wb")) as out:
+            for line in lines:
+                out.write(line + b"\n")
+        with open(tmp, "rb") as written:
+            os.fsync(written.fileno())
+        stat = path.stat()
+        os.utime(tmp, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        return tmp
+
+    def rewrite(self, change: Callable[[bytes], bytes | None]) -> int:
+        """Pass every line on disk through *change* and keep what it returns:
+        the line as it was, another in its place, or ``None`` to drop it.
+        Returns how many lines came back different. A file nothing changed in
+        is not touched. Appends wait while this runs."""
+        changed = 0
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with exclusive_lock(self._lock_path):
+            for path in self._files():
+                lines, differs = [], 0
+                for line in self._lines(path):
+                    new = change(line)
+                    differs += new != line
+                    if new is not None:
+                        lines.append(new)
+                if differs:
+                    os.replace(self._stage(path, lines), path)
+                    changed += differs
+            self._forget_caches()
+        return changed
+
+    def tombstones(self, gone: Callable[[JournalEntry | None, bytes], bool], *,
+                   actor: str = "erasure") -> int:
+        """Replace every entry *gone* accepts with one that keeps its number,
+        time and collection and says nothing else, so the numbering stays
+        whole. *gone* is also asked about lines that cannot be read, with
+        ``None``; those are dropped."""
+        def change(line: bytes) -> bytes | None:
+            entry = self._entry(line)
+            if not gone(entry, line):
+                return line
+            if entry is None:
+                return None
+            if entry.op == "erased":
+                return line
+            blank = JournalEntry(ts=entry.ts, op="erased", actor=actor, id="", before=None,
+                                 after=None, meta={}, scope=entry.scope, seq=entry.seq)
+            return blank.to_line(self.cipher).encode("utf-8").rstrip(b"\n")
+        return self.rewrite(change)
+
+    def recode(self, cipher: BoundCipher | None) -> int:
+        """Write every line again as *cipher* would: sealed, or plain for
+        ``None``. Lines already so are left; this journal then uses *cipher*."""
+        reading = self.cipher
+
+        def change(line: bytes) -> bytes | None:
+            if (_ENC in line) == (cipher is not None) and (cipher is None or reading is cipher):
+                return line
+            entry = _parse(line, reading)
+            if entry is None:
+                return line
+            return entry.to_line(cipher).encode("utf-8").rstrip(b"\n")
+        changed = self.rewrite(change)
+        self.cipher = cipher
+        return changed
+
+    def _finish_compaction(self) -> None:
+        """Carry out what a compaction that was interrupted had decided. Every
+        step may already have been taken, by it or by another reader."""
+        plan = read_json(self._compact_path)
+        if plan is not None:
+            folder = self.path.parent
+            names = [str(n) for n in plan.get("remove") or [] if isinstance(n, str)]
+            target, tmp = plan.get("target"), plan.get("tmp")
+            if isinstance(target, str) and isinstance(tmp, str) and "/" not in target + tmp:
+                try:
+                    os.replace(folder / tmp, folder / target)
+                except OSError:
+                    pass   # done already
+            for name in names:
+                if "/" not in name and name.startswith(self.path.stem + "-"):
+                    try:
+                        (folder / name).unlink()
+                    except OSError:
+                        pass
+        try:
+            self._compact_path.unlink()
+        except OSError:
+            pass
+        self._forget_caches()
+
+    def compact(self, before: float, fold: Callable[[dict[str, dict], JournalEntry], None],
+                ) -> CompactSummary:
+        """Replace everything written before *before* with one ``snapshot``
+        entry per memory that existed then, as *fold* leaves it.
+
+        What came later is kept line for line. The snapshots take the last
+        numbers of what they replace, so the numbering has no hole; a reader
+        that was in the middle of the folded part is told to start over (their
+        kind is ``reset``). Only whole compressed archives are folded: a file
+        another process is still compressing, and anything after it, is left
+        for next time.
+        """
+        summary = CompactSummary(before=before)
+        # Entries are in the order written: an active file that starts at or
+        # after the line has nothing to fold and stays as it is.
+        first = next(filter(None, map(self._entry, self._lines(self.path))), None)
+        if first is not None and first.ts < before:
+            self._rotate()
+        with exclusive_lock(self._lock_path):
+            archives = self._archives()
+            usable = next((i for i, p in enumerate(archives) if p.suffix != ".gz"),
+                          len(archives))
+            states: dict[str, dict[str, dict]] = {}
+            kept: list[bytes] = []
+            last_ts, last_file, fresh = 0.0, -1, 0
+            for i, path in enumerate(archives[:usable]):
+                lines = list(self._lines(path))
+                for at, line in enumerate(lines):
+                    entry = self._entry(line)
+                    if entry is not None and entry.ts >= before:
+                        kept = lines[at:]
+                        break
+                    last_file = i
+                    summary.folded += 1
+                    if entry is None:
+                        summary.unreadable += 1
+                        continue
+                    last_ts = max(last_ts, entry.ts)
+                    fresh += entry.op not in ("snapshot", "compact")
+                    fold(states.setdefault(entry.scope, {}), entry)
+                else:
+                    continue
+                break
+            if not fresh and not summary.unreadable:
+                # Nothing but what an earlier compaction left.
+                return CompactSummary(before=before)
+            folded_files = archives[:last_file + 1]
+            rows = [(scope, mid, row) for scope, state in states.items()
+                    for mid, row in state.items()]
+            # The numbers just below whatever comes next, as far as they go.
+            following = next(filter(None, map(_seq_of, kept)), 0)
+            if not following:
+                following = next(filter(None, (self._first_seq(p) for p in (
+                    *archives[last_file + 1:], self.path))), 0)
+            ceiling = (following or self._last_seq() + 1) - 1
+            first = max(ceiling - len(rows) + 1, 1)
+            unnumbered = max(len(rows) - (ceiling - first + 1), 0) if ceiling else len(rows)
+            snapshots = []
+            for n, (scope, mid, row) in enumerate(rows):
+                seq = 0 if n < unnumbered else first + (n - unnumbered)
+                snapshots.append(JournalEntry(
+                    ts=last_ts, op="snapshot", actor="compact", id=mid, before=None,
+                    after=row, meta={}, scope=scope, seq=seq,
+                ).to_line(self.cipher).encode("utf-8").rstrip(b"\n"))
+            summary.snapshots = len(snapshots)
+            summary.kept_from = last_ts
+            summary.files_removed = len(folded_files) - 1
+            summary.bytes_before = sum(p.stat().st_size for p in folded_files)
+            target = folded_files[-1]
+            tmp = self._stage(target, [*snapshots, *kept])
+            # The plan is on disk before anything is replaced or removed, so
+            # an interruption is finished by whoever reads the journal next.
+            write_json(self._compact_path, {
+                "v": 1, "target": target.name, "tmp": tmp.name,
+                "remove": [p.name for p in folded_files[:-1]]})
+            self._finish_compaction()
+            summary.bytes_after = target.stat().st_size
+        return summary
+
     def read(
         self,
         *,
@@ -551,7 +795,7 @@ class Journal:
         n_yielded = 0
         for path in self._files() if include_archives else [self.path]:
             for line in self._lines(path):
-                entry = _parse(line)
+                entry = self._entry(line)
                 if entry is None or self.scope and entry.scope != self.scope:
                     continue
                 if since is not None and entry.ts < since:
@@ -594,7 +838,7 @@ class Journal:
             return []
         with f:
             for _, line in self._lines_backward(f):
-                entry = _parse(line)
+                entry = self._entry(line)
                 if (entry is None
                         or (self.scope and entry.scope != self.scope)
                         or (since is not None and entry.ts < since)
@@ -632,3 +876,42 @@ class Journal:
                 if d == 0:
                     break
         return best
+
+
+class FilteredJournal:
+    """A journal showing only the entries *visible* accepts.
+
+    Reading is narrowed; appending and the journal's own bookkeeping (numbers,
+    rotation, what other processes wrote) go to the journal as they are.
+    """
+
+    def __init__(self, inner: Journal, visible: Callable[[JournalEntry], bool]) -> None:
+        self._inner = inner
+        self._visible = visible
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def read(self, *, limit: int | None = None, **filters: Any) -> Iterator[JournalEntry]:
+        found = (e for e in self._inner.read(**filters) if self._visible(e))
+        return islice(found, limit) if limit is not None else found
+
+    def read_from(self, seq: int, *, limit: int | None = None,
+                  include_archives: bool = True) -> Iterator[JournalEntry]:
+        found = (e for e in self._inner.read_from(seq, include_archives=include_archives)
+                 if self._visible(e))
+        return islice(found, limit) if limit is not None else found
+
+    def tail(self, n: int, **filters: Any) -> list[JournalEntry]:
+        if n <= 0:
+            return []
+        return list(deque(self.read(**filters), maxlen=n))
+
+    def find_by_seq(self, seq: int) -> JournalEntry | None:
+        entry = self._inner.find_by_seq(seq)
+        return entry if entry is not None and self._visible(entry) else None
+
+    def find_by_ts(self, ts: float, *, tol: float = 1e-3) -> JournalEntry | None:
+        near = [e for e in self.read(since=ts - tol, until=ts + tol, include_archives=True)
+                if abs(e.ts - ts) <= tol]
+        return min(near, key=lambda e: abs(e.ts - ts), default=None)

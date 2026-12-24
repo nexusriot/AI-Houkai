@@ -32,6 +32,7 @@ __all__ = [
     "recall_at_k", "precision_at_k", "reciprocal_rank", "average_precision",
     "dcg_at_k", "ndcg_at_k", "graded_ndcg_at_k", "EvalCase", "EvalResult",
     "evaluate", "check_baseline", "cases_from_feedback", "GATED_METRICS", "MAX_GRADE",
+    "metrics_by_tag",
 ]
 
 MAX_GRADE = 3
@@ -344,6 +345,42 @@ def evaluate(
     )
 
 
+def metrics_by_tag(cases: Sequence[EvalCase], result: EvalResult,
+                   tags: Iterable[str] | None = None) -> dict[str, dict[str, float | None]]:
+    """The metrics of *result* over the cases carrying each tag.
+
+    One overall figure hides which kind of question a ranking is bad at; a
+    gold set that tags its cases by kind (an exact identifier, an answer one
+    link away, the newest of several) shows it. *result* must come from
+    :func:`evaluate` over these same *cases*. *tags* limits and orders the
+    report; by default every tag in the set, sorted.
+    """
+    if len(cases) != len(result.per_case):
+        raise ValueError("the result is not of these cases")
+    wanted = sorted({t for c in cases for t in c.tags}) if tags is None else list(tags)
+    out: dict[str, dict[str, float | None]] = {}
+    for tag in wanted:
+        rows = [(c, m) for c, m in zip(cases, result.per_case) if tag in c.tags]
+        ranked = [(c, m) for c, m in rows if not c.expect_no_results]
+        empty = [m for c, m in rows if c.expect_no_results]
+        n = len(ranked) or 1
+
+        def mean(key: str) -> float | None:
+            return round(sum(m[key] for _, m in ranked) / n, 6) if ranked else None
+
+        out[tag] = {
+            "n": len(rows),
+            "hit_rate_at_k": (round(sum(bool(set(m["retrieved"][:m["k"]]) & set(c.relevant))
+                                        for c, m in ranked) / n, 6) if ranked else None),
+            "recall_at_k": mean("recall_at_k"),
+            "mrr": mean("rr"),
+            "ndcg_at_k": mean("ndcg_at_k"),
+            "no_result_accuracy": (round(sum(m["correct"] for m in empty) / len(empty), 6)
+                                   if empty else None),
+        }
+    return out
+
+
 def check_baseline(metrics: Mapping[str, float | None],
                    baseline: Mapping[str, float | None],
                    tolerance: float = 0.02) -> list[str]:
@@ -365,18 +402,87 @@ def check_baseline(metrics: Mapping[str, float | None],
     return failures
 
 
-def cases_from_feedback(entries: Iterable[Any], known: Container[str]) -> list[dict[str, Any]]:
+def _implicit(meta: Mapping[str, Any]) -> str:
+    """How a signal nobody gave outright was drawn ("opened", ...), or ""."""
+    via = str(meta.get("via") or "")
+    return via.partition(":")[2] if via.startswith("implicit:") else ""
+
+
+def _standing_feedback(entries: Iterable[Any]) -> list[Any]:
+    """The feedback entries that were not taken back."""
+    said: dict[tuple[str, float], Any] = {}
+    for e in entries:
+        meta = e.meta or {}
+        if e.op == "feedback":
+            said[e.id, e.ts] = e
+        elif e.op == "undo" and meta.get("of_op") == "feedback":
+            said.pop((e.id, meta.get("of")), None)
+    return list(said.values())
+
+
+def signal_agreement(entries: Iterable[Any]) -> dict[str, Any]:
+    """How often feedback drawn from use says what people said outright.
+
+    For every memory that has both, each kind of drawn signal is held against
+    the last thing said outright about that memory: ``opened`` and ``linked``
+    agree with ``helpful``, ``reasked`` with ``unhelpful`` or ``wrong``.
+    ``rate`` is ``None`` where there is nothing to compare.
+    """
+    outright: dict[str, str] = {}
+    drawn: dict[str, list[str]] = {}
+    for e in sorted(_standing_feedback(entries), key=lambda e: e.ts):
+        how = _implicit(e.meta or {})
+        if how:
+            drawn.setdefault(how, []).append(e.id)
+        else:
+            outright[e.id] = str((e.meta or {}).get("signal"))
+    report: dict[str, Any] = {"explicit": len(outright),
+                              "implicit": sum(len(ids) for ids in drawn.values()), "by": {}}
+    compared = agreed = 0
+    for how, ids in sorted(drawn.items()):
+        both = [outright[i] for i in ids if i in outright]
+        same = sum(1 for said in both if (said == "helpful") == (how != "reasked"))
+        compared, agreed = compared + len(both), agreed + same
+        report["by"][how] = {"signals": len(ids), "compared": len(both), "agree": same,
+                             "rate": round(same / len(both), 4) if both else None}
+    report.update(compared=compared, agree=agreed,
+                  rate=round(agreed / compared, 4) if compared else None)
+    return report
+
+
+def cases_from_gaps(entries: Iterable[Any], known: Container[str]) -> list[dict[str, Any]]:
+    """Gold-set lines from the gaps somebody closed by hand: the question, and
+    the memory chosen as its answer. A gap the store closed by itself is left
+    out (it is what such a set is there to check), and so is one reopened
+    since or whose answer is gone."""
+    questions: dict[str, str] = {}
+    answers: dict[str, str] = {}
+    for e in entries:
+        row = e.after or {}
+        if e.op == "remember" and row.get("source") == "gap":
+            questions[e.id] = str(row.get("text") or "")
+        elif e.op == "supersede" and e.id in questions and e.actor != "gaps":
+            answers[e.id] = str((e.meta or {}).get("new_id") or "")
+        elif e.op == "restore":
+            answers.pop(e.id, None)
+    return [{"query": questions[gap], "relevant_ids": [answer], "tags": ["gap"]}
+            for gap, answer in answers.items() if answer in known and questions[gap]]
+
+
+def cases_from_feedback(entries: Iterable[Any], known: Container[str], *,
+                        implicit: bool = False) -> list[dict[str, Any]]:
     """Gold-set lines from journaled feedback, one per question.
 
     Memories that helped are what the question should find; those that were
     wrong are graded 0. The last word on a memory counts, and what was taken
     back does not. Memories not in *known* (deleted since) are left out, and so
-    is a question nothing is known to answer.
+    is a question nothing is known to answer. Feedback the store drew from
+    use is left out unless *implicit*: a set made of it cannot check it.
     """
     said: dict[tuple[str, float], tuple[str, str]] = {}
     for e in entries:
         meta = e.meta or {}
-        if e.op == "feedback" and meta.get("query"):
+        if e.op == "feedback" and meta.get("query") and (implicit or not _implicit(meta)):
             said[e.id, e.ts] = (str(meta["query"]), str(meta.get("signal")))
         elif e.op == "undo" and meta.get("of_op") == "feedback":
             said.pop((e.id, meta.get("of")), None)

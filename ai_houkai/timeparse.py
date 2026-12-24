@@ -7,12 +7,23 @@ their inputs through :func:`parse_timestamp` to get a float the store accepts.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from datetime import datetime, timezone
 
 _REL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhdw])\s*$", re.IGNORECASE)
 _REL_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86_400, "w": 604_800}
+
+
+def _finite(value: float) -> float:
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number):
+        raise ValueError(f"invalid timestamp: {value!r} is not a moment in time")
+    return number
 
 
 def parse_timestamp(value: object, *, now: float | None = None) -> float | None:
@@ -36,7 +47,7 @@ def parse_timestamp(value: object, *, now: float | None = None) -> float | None:
     if isinstance(value, bool):  # bool is an int subclass — reject explicitly
         raise ValueError(f"invalid timestamp: {value!r}")
     if isinstance(value, (int, float)):
-        return float(value)
+        return _finite(value)
 
     text = str(value).strip()
     if not text:
@@ -47,12 +58,14 @@ def parse_timestamp(value: object, *, now: float | None = None) -> float | None:
         amount = float(rel.group(1))
         unit = rel.group(2).lower()
         base = time.time() if now is None else now
-        return base - amount * _REL_SECONDS[unit]
+        return _finite(base - amount * _REL_SECONDS[unit])
 
     try:
-        return float(text)
+        number = float(text)
     except ValueError:
         pass
+    else:
+        return _finite(number)
 
     iso = text[:-1] + "+00:00" if text.endswith("Z") else text
     try:

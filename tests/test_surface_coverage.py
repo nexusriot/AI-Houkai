@@ -479,3 +479,31 @@ class TestTimeTravelPrefixResolution:
         self._run(tmp_path, "remember", "anchor row")
         res = self._run(tmp_path, "history", "deadbeef")
         assert res.exit_code == 1
+
+
+class TestSurfaceConflictsOption:
+    """recall_pack(surface_conflicts=...) is offered on every surface, and a
+    response says nothing about conflicts unless asked."""
+
+    def test_mcp(self, mcp_store):
+        srv.remember("We deploy on Fridays.")
+        assert "conflicts" not in srv.recall_pack("deploy")
+        asked = srv.recall_pack("deploy", surface_conflicts=True)
+        assert asked["conflicts"] == [] and asked["conflicts_noted"] == 0
+
+    def test_http(self, http):
+        call, store = http
+        store.remember("We deploy on Fridays.")
+        assert "conflicts" not in call("POST", "/recall_pack", {"query": "deploy"})[1]
+        status, asked = call("POST", "/recall_pack",
+                             {"query": "deploy", "surface_conflicts": True})
+        assert status == 200 and asked["conflicts"] == [] and asked["conflicts_noted"] == 0
+
+    def test_cli(self, tmp_path):
+        def run(*args):
+            return CliRunner().invoke(app, ["--store", str(tmp_path / "chroma"), *args])
+        run("remember", "We deploy on Fridays.")
+        plain = json.loads(run("pack", "deploy", "--format", "json").stdout)
+        asked = json.loads(run("pack", "deploy", "--format", "json",
+                               "--surface-conflicts").stdout)
+        assert "conflicts" not in plain and asked["conflicts"] == []

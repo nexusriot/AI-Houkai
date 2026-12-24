@@ -9,7 +9,7 @@ import types
 import pytest
 
 from ai_houkai.memory_system import (
-    ExpandSpec, HybridWeights, Link, Memory, MemoryStore,
+    GRAPH_WEIGHTS, ExpandSpec, HybridWeights, Link, Memory, MemoryStore,
 )
 # The scoring code reads the clock through its own module namespace, so
 # freezing it means swapping the `time` binding the store actually uses.
@@ -278,3 +278,58 @@ class TestRerankHardening:
             False, expl, seen_ids={a.id, b.id})
         assert all(m.id != b.id for m, _ in extra)
         assert expl[b.id] == {"mode": "hybrid", "cosine": 0.42, "score": 0.42}
+
+
+class TestGraphSpreadShape:
+    """How far and how strongly the graph term spreads is part of the weights."""
+
+    def _chain(self):
+        # a — b — c — d, with all the relevance on a.
+        mems = [Memory(id=name, text=name, type="semantic") for name in "abcd"]
+        for left, right in zip(mems, mems[1:]):
+            left.links.append(Link(to=right.id, rel="related"))
+        return [(m, 1.0 if m.id == "a" else 0.0) for m in mems]
+
+    def test_one_step_reaches_only_the_neighbour(self, store: MemoryStore):
+        spread = store._graph_spread(self._chain(), damping=0.85, iters=1)
+        assert spread["b"] == 1.0 and spread["c"] == spread["d"] == 0.0
+
+    def test_more_steps_reach_further(self, store: MemoryStore):
+        spread = store._graph_spread(self._chain(), damping=0.85, iters=3)
+        assert max(spread["c"], spread["d"]) > 0.0
+
+    def test_damping_is_the_share_handed_on(self, store: MemoryStore):
+        pool = self._chain()
+        pool[1] = (pool[1][0], 0.5)
+        low = store._graph_spread(pool, damping=0.1, iters=1)
+        high = store._graph_spread(pool, damping=0.9, iters=1)
+        assert low["a"] > low["b"] and high["b"] > high["a"]
+
+    def test_the_weights_carry_the_shape(self, store: MemoryStore, monkeypatch):
+        seen = []
+        real = store._graph_spread
+
+        def spy(scored, **kwargs):
+            seen.append(kwargs)
+            return real(scored, **kwargs)
+        monkeypatch.setattr(store, "_graph_spread", spy)
+        a = store.remember("kubernetes networking overview")
+        b = store.remember("kubernetes ingress setup")
+        store.link(a.id, b.id)
+        store.recall("kubernetes", mode="hybrid", weights=HybridWeights(graph=0.2),
+                     touch=False)
+        store.recall("kubernetes", mode="hybrid", touch=False, fusion="rrf",
+                     weights=HybridWeights(graph=0.2, graph_damping=0.4, graph_iters=5))
+        assert seen == [{"damping": 0.85, "iters": 1}, {"damping": 0.4, "iters": 5}]
+
+    def test_the_recommended_profile(self):
+        assert GRAPH_WEIGHTS == HybridWeights(graph=0.15)
+        assert (GRAPH_WEIGHTS.graph_damping, GRAPH_WEIGHTS.graph_iters) == (0.85, 1)
+        assert HybridWeights().graph == 0.0, "the graph term stays off by default"
+
+    @pytest.mark.parametrize("kwargs", [
+        {"graph_damping": -0.1}, {"graph_damping": 1.5}, {"graph_iters": 0},
+        {"graph_iters": 51}, {"graph_iters": 2.0}, {"graph_iters": True}])
+    def test_an_unusable_shape_is_refused(self, kwargs):
+        with pytest.raises(ValueError, match="graph_"):
+            HybridWeights(**kwargs)

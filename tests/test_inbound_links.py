@@ -14,7 +14,7 @@ from ai_houkai.memory_system import MemoryStore
 from ai_houkai.memory_system import link_index
 from ai_houkai.memory_system.journal import JournalEntry
 from ai_houkai.memory_system.link_index import link_index_path
-from ai_houkai.memory_system.models import LINK_RELS, Link, parse_inbound
+from ai_houkai.memory_system.models import LINK_RELS, Link, ReadOnlyError, parse_inbound
 from ai_houkai.testing import FakeEmbedder
 
 
@@ -353,3 +353,103 @@ def test_cli(linked):
     assert built.exit_code == 0 and "Indexed 1 link(s)" in built.stdout
     linked._rows_patch({b: {"links_in": ""}})
     assert run("links", "reindex", "--check").exit_code == 1
+
+
+@pytest.fixture()
+def rebuilds(monkeypatch):
+    """How many times the index was built again from a scan."""
+    made = []
+    real = MemoryStore.links_reindex
+
+    def reindex(self, *, check=False):
+        if not check:
+            made.append(self.collection_name)
+        return real(self, check=check)
+    monkeypatch.setattr(MemoryStore, "links_reindex", reindex)
+    return made
+
+
+@pytest.mark.parametrize("on_conflict", ["skip", "overwrite", "rename", "error"])
+def test_an_import_into_an_empty_store_writes_the_index_with_the_rows(
+        linked, tmp_path, rebuilds, on_conflict):
+    _random_graph(linked, 5)
+    linked.export(str(tmp_path / "all.ahkai"))
+    target = _open(tmp_path, "target")
+    target.import_(str(tmp_path / "all.ahkai"), on_conflict=on_conflict)
+    assert rebuilds == []
+    _assert_right(target)
+    target.client.close()
+
+
+@pytest.mark.parametrize("kept, expected", [(40, 0), (2, 1)])
+def test_a_file_small_beside_the_store_does_not_rebuild_the_index(
+        linked, tmp_path, rebuilds, kept, expected):
+    """Links from rows already there to rows the file brings count as well."""
+    others = [m.id for m in linked.remember_many([f"stays {i}" for i in range(kept)])]
+    away = [m.id for m in linked.remember_many([f"goes {i}" for i in range(3)])]
+    linked.edit(away[0], tags=["go"])
+    linked.edit(away[1], tags=["go"])
+    linked.edit(away[2], tags=["go"])
+    linked.link(others[0], away[0], "refines")
+    linked.link(away[1], others[1], "example_of")
+    linked.link(away[1], away[2])
+    linked.export(str(tmp_path / "some.ahkai"), tags=["go"])
+    linked.forget_many(away)
+    linked.import_(str(tmp_path / "some.ahkai"))
+    assert len(rebuilds) == expected
+    _assert_right(linked)
+    assert _edges(linked.neighbors(away[0], direction="in")) == {(others[0], "refines")}
+
+
+def test_an_import_that_writes_nothing_leaves_the_index_alone(linked, tmp_path, rebuilds):
+    _random_graph(linked, 7)
+    linked.export(str(tmp_path / "all.ahkai"))
+    record = linked._links_record_path.read_bytes()
+    assert linked.import_(str(tmp_path / "all.ahkai"), on_conflict="skip").imported == 0
+    linked.import_(str(tmp_path / "all.ahkai"), on_conflict="overwrite", dry_run=True)
+    assert rebuilds == [] and linked._links_record_path.read_bytes() == record
+    _assert_right(linked)
+
+
+def test_an_import_cut_short_leaves_no_index_that_is_wrong(linked, tmp_path, monkeypatch):
+    _random_graph(linked, 9)
+    linked.export(str(tmp_path / "all.ahkai"))
+    target = _open(tmp_path, "target")
+
+    def stop(self, *args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(link_index.LinksOfImport, "finish", stop)
+    with pytest.raises(KeyboardInterrupt):
+        target.import_(str(tmp_path / "all.ahkai"))
+    assert target.count() and not target.links_status()["indexed"]
+    monkeypatch.undo()
+    target.links_reindex()
+    _assert_right(target)
+    target.client.close()
+
+
+def test_somebody_writing_during_an_import_is_not_overlooked(linked, tmp_path, monkeypatch):
+    _random_graph(linked, 11)
+    linked.export(str(tmp_path / "all.ahkai"))
+    target = _open(tmp_path, "target")
+    real = link_index.LinksOfImport.finish
+
+    def finish(self, written, added):
+        other = _open(tmp_path, "target")
+        new = other.remember("written meanwhile")
+        other._links_record_path.unlink(missing_ok=True)
+        other.link(new.id, written[0], "refines")
+        real(self, written, added)
+    monkeypatch.setattr(link_index.LinksOfImport, "finish", finish)
+    target.import_(str(tmp_path / "all.ahkai"))
+    _assert_right(target)
+    target.client.close()
+
+
+def test_a_read_only_store_takes_no_import_even_of_what_it_has(linked, tmp_path):
+    linked.remember("one")
+    linked.export(str(tmp_path / "all.ahkai"))
+    linked.enter_read_only()
+    with pytest.raises(ReadOnlyError):
+        linked.import_(str(tmp_path / "all.ahkai"), on_conflict="skip")
+    assert linked.import_(str(tmp_path / "all.ahkai"), dry_run=True).skipped == 1

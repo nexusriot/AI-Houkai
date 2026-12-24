@@ -40,8 +40,34 @@ AI_HOUKAI_UPDATE_BASELINE=1 pytest tests/test_eval_gate.py
 ```
 
 Tune on cases tagged `dev`. The `test` cases are the gate, so tuning on them
-would defeat it. Cases tagged `entity` name a person, company or product; the
-answer to a `span` case lies in several chunks of one document.
+would defeat it.
+
+## Kinds of question
+
+Every case carries exactly one of these tags besides its split, and
+`baseline.json` records the metrics per kind under `categories`
+(`houkai eval goldset.jsonl --by-tag` prints the same table for any store):
+
+| Tag | The question | What it probes |
+|---|---|---|
+| `paraphrase` | says it in other words than the answer | meaning |
+| `entity` | names a person, company or product | shared names |
+| `span` | is answered by several chunks of one document | chunking and cards |
+| `lexical` | is an exact identifier: `KES-4012`, `webhook.max_attempts`, `OPS-1217`, `kst-db-07` | spelling, where an embedding sees little |
+| `multihop` | matches one memory, and is answered by the memory it links to | following links |
+| `temporal` | has several dated answers, and wants the newest, the first or a named week | recency and dates |
+| `noanswer` | is about this business and answered nowhere | declining to answer |
+
+A case with none of these tags in `queries.txt` is a `paraphrase`, or a
+`noanswer` when its answer is `NONE`.
+
+The set is meant to be hard. With `all-MiniLM-L6-v2` plain semantic search
+finds an answer for about three quarters of the `test` cases, and the default
+ranking leaves two kinds mostly unsolved: `multihop` (link expansion is off by
+default) and the near-domain half of `noanswer` (a fixed cosine floor cannot
+tell "about us, but unknown" from "about us"). That is the room a ranking
+change has to show itself in. The gate holds each kind to its own baseline,
+with a wider tolerance than the whole set, since a kind has fewer cases.
 
 `hybrid+entity` and `hybrid+cards` are guarded like the rest, but neither beats
 `hybrid` here: they are kept so a change to them is noticed, not because they

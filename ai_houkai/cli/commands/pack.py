@@ -33,6 +33,7 @@ def _print_pack(result: PackResult, fmt: str) -> None:
                 ],
                 **({"fenced": True, "overhead_tokens": result.overhead_tokens}
                    if result.fenced else {}),
+                **result.conflict_info(),
             },
             indent=2,
         ))
@@ -60,6 +61,9 @@ def pack(
     source: Optional[str] = typer.Option(None, "--source", help="Filter by exact provenance string"),
     since: Optional[str] = typer.Option(None, "--since", help="Only memories created at/after (ISO date, epoch, or '7d')"),
     until: Optional[str] = typer.Option(None, "--until", help="Only memories created at/before (ISO date, epoch, or '7d')"),
+    as_of: Optional[str] = typer.Option(
+        None, "--as-of",
+        help="Only memories that were true at this moment, by their validity window"),
     mode: str = typer.Option("hybrid", "--mode", help="semantic|hybrid"),
     max_items: int = typer.Option(50, "--max-items", help="Ranked candidates to consider"),
     include_superseded: bool = typer.Option(False, "--include-superseded"),
@@ -80,6 +84,9 @@ def pack(
         None, "--entity", help="Only memories that mention this name"),
     context: int = typer.Option(
         0, "--context", min=0, help="Neighbouring chunks to show around an ingested hit"),
+    surface_conflicts: bool = typer.Option(
+        False, "--surface-conflicts",
+        help="Say so in the block when two packed memories contradict each other"),
     fmt: str = typer.Option("text", "--format", "-f", help="text|json"),
 ) -> None:
     """Assemble the most relevant memories into a token-budgeted context block.
@@ -114,6 +121,8 @@ def pack(
             fence=fence,
             entity=entity,
             context=context,
+            as_of=out.moment(as_of, "--as-of"),
+            surface_conflicts=surface_conflicts,
         )
 
     _print_pack(result, fmt)

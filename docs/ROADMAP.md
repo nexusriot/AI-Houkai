@@ -112,93 +112,234 @@ decays (links carry no weight), a regex fact checker, and an agent-to-agent even
 
 ---
 
-## Tier 1 — highest leverage
+## Where the backlog stands
 
-### 1. Multi-tenant scope metadata (`owner_id` / `agent_id` / `session_id`) · value 5 · fit 5 · M
-Today isolation exists only by using N separate collections. Add three optional
-string metadata fields (default `""` = global), thread them through
-`remember`/`edit`/`ingest` and the `recall*` filters, and push them into the
-`_build_where` machinery exactly as `type`/`source` already are. One shared HNSW
-index then serves many users/agents (Mem0-style scoping) — and it unlocks
-per-scope quotas, stats, GDPR erasure, and agent hand-off.
-- **Watch-out:** Chroma equality won't match legacy rows lacking the key —
-  backfill once or filter client-side, keeping "missing key = unscoped"
-  semantics.
+Three observations from the 0.45 code decide the order of the tiers below.
+
+- **The gold set could not justify ranking work.** It had 86 queries, and plain
+  semantic search reached a 0.98 hit rate on it; the entity, cards, graph and
+  feedback weights all showed no gain. Tier 1 replaced it with a harder one, so
+  Tier 2 has something to be measured on.
+- **Isolation existed only per collection.** Nothing scoped a memory to an
+  owner, an agent or a session. Tier 1 added that; per-scope erasure and
+  hand-off build on it.
+- **`mcp` was capped at `<2`.** mcp 2.0.0 removed `mcp.server.fastmcp`, so an
+  unbounded requirement made every fresh install resolve to a version the code
+  could not import. Tier 4 ported the server; the requirement is now
+  `mcp>=2.4,<3`.
+
+## Gates for every tier
+
+A tier is done when its own gate passes and all of these still hold:
+
+1. The fast suite (`pytest -q -m "not needs_model"`) is green on Python 3.10,
+   3.11 and 3.12, and the real-embedder job is green.
+2. `tests/test_eval_gate.py` shows no metric below `baseline.json` with the new
+   feature switched off.
+3. The parity, API-surface and docs tests pass. A new capability is offered on
+   MCP, HTTP and the CLI, or the manifest names it as left out.
+4. The `store_0_25_0` and `journal_0_40_1` fixtures load unchanged.
+5. Anything that changes ranking or writes is off by default.
+6. `python scripts/bench.py --compare docs/resources/bench_baseline.json` shows
+   no slowdown beyond noise on the same machine.
 
 ---
 
-## Tier 2 — retrieval quality (Mem0 / Zep / HippoRAG-inspired)
+## Tier 0 — land and stabilise · S
 
-| Feature | V/Fit/Eff | Sketch |
+| Feature | Acceptance | State |
 |---|---|---|
-| **Conversation fact-distillation ingest** | 4/4/M | `distill_turns()` extracts atomic facts from raw dialogue, then routes each via ADD/UPDATE/MERGE/NOOP with a dry-run plan. ~70% new extraction; MERGE reuses `remember(on_conflict="supersede")`. |
-| **CLI flags for the validity window** | 2/5/S | `valid_from`/`valid_until` and `recall(as_of=T)` shipped in the library, MCP and HTTP (DESIGN §27); `houkai remember`/`edit`/`recall` have no `--valid-from`/`--valid-until`/`--as-of` yet. |
-| **Full graph-proximity tuning** (follow-up to the shipped fusion) | 3/4/M | Empirically tune damping / iteration count / default `graph` weight — the gold set for it is committed (§28). On it, a graph weight has not helped so far; a larger set with more links is needed. Document a recommended profile. |
+| **Input hardening** | `tests/test_rough_input.py` passes: broken text, non-finite numbers, unusable paths, mistyped settings and absent services each give a clear error and never a traceback or a corrupt row. | In the working tree |
+| **`/ready` probe deadline** | With an embedder that hangs, `/ready` answers 503 within `AI_HOUKAI_READY_TIMEOUT` seconds (default 5). Only one probe is in flight at a time, and a failure is cached for about a second. | In the working tree |
+| **`houkai list --format json` on an empty store** | Prints `[]` to stdout, so the output always parses. | Already shipped; `tests/test_cli.py` holds it |
+| **Reproducible dev environment** | One documented command gives an environment in which the fast suite runs ([DESIGN.md](DESIGN.md) §11, *Running the suites*). | In the working tree |
+
+**Gate:** CI is green on `main` with a clean working tree. The checks that need
+a person or another platform (see *Shipped* above: Cursor signed in, OpenCode 1,
+macOS and Windows) are either done or written down as unsupported.
 
 ---
 
-## Tier 3 — observability & ops
+## Tier 1 — scoping and a trustworthy yardstick · M
 
-| Feature | V/Fit/Eff | Sketch |
+In the working tree, not yet committed.
+
+| Feature | Acceptance | State |
 |---|---|---|
-| **Prometheus metrics** | 3/5/S | p50/p95/p99 and the full mutator counters already ship; what remains is per-*stage* latency and a dependency-free `GET /metrics?format=prometheus`. |
+| **Scope metadata** (`owner_id` / `agent_id` / `session_id`) | With no scope given, results are what they were: the same ids and scores. A scoped read never returns another scope's rows through any read path. A legacy row without the keys is unscoped. Quota and stats can be asked per scope. | Done as an ambient scope enforced where rows are read ([DESIGN.md](DESIGN.md) §15), on the library, CLI, HTTP (headers) and MCP (process environment). `tests/test_scope.py` |
+| **A harder gold set** | At least 300 queries, each tagged with a category: lexical identifiers, multi-hop through links, temporal, no-answer. Semantic hit rate at or below about 0.85. `houkai eval` reports the metrics per category. | 317 queries, 7 categories, semantic hit rate 0.76 with `all-MiniLM-L6-v2`; `houkai eval --by-tag`; the gate checks each category (§28) |
+| **CLI flags for the validity window** | `houkai remember`/`edit` take `--valid-from`/`--valid-until` and `houkai recall` takes `--as-of`, with the same results as the library, MCP and HTTP (§27). | Done, and `houkai pack --as-of` |
+| **Prometheus metrics** | `GET /metrics?format=prometheus` passes a format check with no new dependency, and latency is reported per recall stage (§22). | Done, and `houkai metrics --prometheus` |
+
+**Gate:** one test walks every read path looking for a cross-scope leak. The new
+baseline is committed with per-category metrics.
+
+Left for later tiers, and named so they are not mistaken for done:
+
+- MCP tools take no per-call scope, and `AsyncMemoryStore` has no `scoped()`.
+- The entity registry, automatic-link and topic plans and the feedback tallies
+  are per collection, not per scope. Per-scope erasure is Tier 3.
+- What the new gold set shows to be weak is Tier 2's work: multi-hop answers
+  (29% found by default, 84% with link expansion) and declining near-domain
+  questions that have no answer (36% correct).
 
 ---
 
-## Tier 4 — safety & privacy
+## Tier 2 — retrieval and write quality · M–L
 
-| Feature | V/Fit/Eff | Sketch |
+In the working tree, not yet committed.
+
+| Feature | Acceptance | State |
 |---|---|---|
-| **PII scanner + privacy tier** | 4/4/M | Stdlib regex + Luhn; `off`/`tag`/`redact`. In redact mode, scrub *before* `collection.add` so vectors/journal/exports carry only placeholders. Best-effort, not a compliance guarantee. |
-| **At-rest encryption** | 3/4/M | Optional encryption for the plaintext journal and `.ahkai` export archives. |
-| **GDPR cascade forget-me** | 4/3/L | Per-scope right-to-erasure with journal redaction + an erasure receipt (depends on Tier 1 scoping). |
-| **Journal compaction** | 2/4/S | A `journal compact` command. Numbering and checksums shipped (§18). |
+| **Conversation fact-distillation ingest** | `distill_turns()` extracts atomic facts from dialogue and routes each as ADD, UPDATE, MERGE or NOOP. It plans first and applies on request. With a fake LLM the plan is deterministic, a second run writes nothing, and UPDATE goes through `supersede`. | Done ([DESIGN.md](DESIGN.md) §29): library and `houkai distill propose/apply`. `tests/test_distill.py` |
+| **Contradiction-surfacing context packing** | Opt-in `surface_conflicts` on `recall_pack` annotates conflicts among packed items. It never drops or reorders one, and the annotation is counted in the token budget. | Done (§13), on the library, MCP, HTTP and `houkai pack` |
+| **Graph-proximity tuning** | Damping, iteration count and the default `graph` weight are tuned on the Tier 1 multi-hop category, and a recommended profile is documented. | Done (§14): the spread is now one step at damping 0.85; `GRAPH_WEIGHTS` (`graph=0.15`) is the recommended profile and a gated configuration. The default weight stays 0 |
+| **Hebbian co-recall links** | A `related` graph built from which memories are recalled together. Derived links and keywords live in their own namespace and never touch curated `tags`; `links prune-auto` removes them. | Done as experimental (§31): opt-in counting, `links suggest --corecall`, `links prune-auto --corecall`. No keywords are derived |
+
+**Gate:** a ranking default changes only with at least +2 points nDCG on the
+category it targets and no category down by more than 1 point. Anything short of
+that ships as experimental with no recommended weight, as feedback did (§37).
+
+How each item stands against that gate, on the test split:
+
+- **Graph profile**: multi-hop nDCG 0.166 → 0.271, no category down. It passes,
+  and is recommended. The default `graph` weight is still 0: gate 5 above keeps
+  ranking changes opt-in, and the term is only as good as a store's links.
+- **Co-recall links**: no gain alone, and 0.758 → 0.749 under the graph
+  profile. Experimental, no recommendation.
+- **Distillation and conflict notes** change no ranking.
+
+Left out, and named so:
+
+- Distillation is on the library and the CLI only. The MCP and HTTP servers
+  hold no model, as with topics and fact normalisation.
+- `auto_context` does not offer `surface_conflicts`.
+- The rule-based router sees a contradiction only through negation or
+  polarity; anything subtler needs `judge`.
+- Multi-hop is still mostly unsolved by default (hit rate 0.29, 0.44 with the
+  graph profile, 0.84 with link expansion): expansion defaults are the open
+  question for a later tier, and so is declining near-domain questions.
 
 ---
 
-## Tier 5 — developer experience & ecosystem
+## Tier 3 — privacy and compliance · M–L
 
-| Feature | V/Fit/Eff | Sketch |
+Depends on Tier 1 scoping. In the working tree, not yet committed.
+
+| Feature | Acceptance | State |
 |---|---|---|
-| **Typed remote SDK client** | 3/5/L | A thin stdlib `HoukaiClient` mirroring the REST surface. |
-| **LangChain / LlamaIndex adapters** | 4/4/M | Memory/retriever adapters — the primitives already match. |
-| **Contradiction-surfacing context packing** | 4/5/M | Opt-in `surface_conflicts` on `recall_pack` that *annotates* (does not resolve) conflicts among packed items — reuses two shipped-but-disconnected features. |
+| **PII scanner + privacy tier** | Stdlib regex + Luhn; `off`/`tag`/`redact`. In redact mode the raw value appears nowhere on disk: vectors, journal, exports, backups and the spool carry only placeholders. | Done ([DESIGN.md](DESIGN.md) §38): `privacy` setting, `pii_scan`, `houkai privacy check/scan`. `tests/test_privacy.py` |
+| **Per-scope erasure** | After a forget-me for one scope, a byte search of the store directory finds none of its content, and an erasure receipt is written. | Done (§38): `erase_scope` on the library, CLI, MCP and HTTP. `tests/test_erasure.py` |
+| **Journal compaction** | After `houkai journal compact`, `journal verify` passes and `state_at` still answers for the history that was kept. | Done (§38), on all four surfaces. `tests/test_journal_compact.py` |
+| **At-rest encryption** | Optional, for the journal and `.ahkai` archives. A wrong key fails with a clear error and writes nothing. | Done (§38): `crypto` extra, AES-256-GCM. `tests/test_encryption.py` |
+
+**Gate:** a test plants a canary value and searches the whole store directory
+for it. The documentation calls all of this best-effort, not a compliance
+guarantee.
+
+The gate is two tests, each with a control that shows the search does find the
+value when the feature is off:
+
+- `TestCanary` in `tests/test_privacy.py` writes six kinds of value through
+  every way in, then exports, backs up, rotates and compacts, and searches the
+  directory, packed files included.
+- `TestGate` in `tests/test_erasure.py` fills one scope, erases it and searches
+  again, with a plain and with an encrypted journal.
+
+Left out, and named so:
+
+- **Redaction is not retroactive.** Memories stored before the tier was on are
+  found by `privacy scan` and are not rewritten.
+- **Only text is scanned**: not tags, sources, entity names or scope values.
+  Names and postal addresses match no pattern.
+- **Erasure does not reach** earlier backups and archives, the spool, or the
+  vectors of erased rows in the index file (until `rebuild_vectors`). It is an
+  operator's command: a store bound to a scope cannot erase, not even itself.
+- **Encryption covers the journal and exports only.** The vector store, the
+  trash, the records beside the store and the archives inside a backup are
+  plain. There is no key rotation other than decrypt and encrypt again, and
+  `encrypt_journal` is on the library and the CLI only.
+- **Erasure reaches into Chroma's database** by table name, since Chroma has no
+  call for it. An unexpected layout is reported in the receipt, not guessed at.
 
 ---
 
-## Novel / higher-risk bets
+## Tier 4 — ecosystem · L
 
-- **Memory-utility learning** — explicit feedback shipped (§37), but its ranking
-  weight is not recommended yet: it needs a gold set made from real feedback
-  (`houkai eval harvest`). Learning from what an agent does with a result, without
-  being told, remains open.
-- **Known-gap memories** — first-class tracked unknowns with auto-resolution.
-- **Hebbian co-recall links** — build an associative `related` graph from actual
-  retrieval co-occurrence (a natural feeder for the shipped graph-proximity
-  signal). Namespace derived keywords so they don't pollute curated `tags`.
+In the working tree, not yet committed.
+
+| Feature | Acceptance | State |
+|---|---|---|
+| **Port to `mcp` 2.x** | Every tool, resource and prompt passes `tests/test_mcp_wire.py` on 2.x, and the `<2` cap is lifted in the same change. | Done ([DESIGN.md](DESIGN.md) §39): `mcp>=2.4,<3`. The wire test now goes through an SDK client, in both protocol revisions |
+| **Typed remote client** | A thin stdlib `HoukaiClient` that covers every route in the parity manifest. | Done (§39): `ai_houkai/client.py`, held against `parity.json` by `tests/test_client.py` |
+| **LangChain / LlamaIndex adapters** | Memory and retriever adapters behind optional extras; the core dependencies do not change. | Done (§39): `langchain` and `llamaindex` extras; `tests/test_integrations_*.py`, run by their own CI job |
+| **MCP change notifications** | A subscribed client is told when a resource changes, fed from the change feed (§18). | Done (§39): `mcp_server/notify.py`, for `subscriptions/listen` and for `resources/subscribe`. `tests/test_mcp_notify.py` |
+
+**Gate:** CI installs the built wheel into a fresh environment and starts the
+server. The functional test in `functional_tests/` passes through the client.
+
+The gate is the `wheel` job in `ci.yml` and `functional_tests/test_wheel.py`:
+the wheel is installed with its declared dependencies only, `ai-houkai-serve`
+and `ai-houkai-mcp` are started as the console scripts it installs, and
+everything is done through `HoukaiClient` and the MCP SDK's client. No model is
+downloaded: the servers are pointed at a small embedding service the test
+starts.
+
+Left out, and named so:
+
+- **mcp 1.x is no longer supported.** The two majors differ in class and in
+  result shape; one code base for both was not worth its tests.
+- **After a reset, only the four fixed resources are announced**, not every
+  subscribed `memory`, `diary` or `facts` address. No `list_changed` is sent:
+  the lists do not change while a server runs.
+- **The client returns the server's JSON**, not `Memory` objects, and has no
+  async form and no retry. `GET /changes?wait=` is its way to follow a store.
+- **The adapters keep text only**: no tool calls, no attachments. LangChain's
+  removed `BaseMemory` classes and LangGraph's store interface are not
+  implemented; the chat history and the retriever are.
 
 ---
 
-## Latent issues worth a quick correctness pass
+## Tier 5 — bets
 
-Both previously listed here (the `metrics()` doc/impl mismatch and the
-incomplete op counters) were already fixed in the shipped code — percentiles
-and every mutator counter are live, so only the Prometheus exposition format
-and per-*stage* latency remain open (see [DESIGN.md](DESIGN.md) §22).
+In the working tree, not yet committed. Both are built, off by default, and
+**experimental: the gate below is not met.**
 
-- **`/ready` has no probe deadline** — the 5 s is a cache TTL, not a timeout,
-  and the route is auth-exempt and never caches a failure.
-- **`mcp` is capped at `<2`** — mcp 2.0.0 removed `mcp.server.fastmcp` (the
-  FastMCP server was renamed to `mcp.server.mcpserver`), so an unbounded
-  requirement made every fresh install resolve to a version the code cannot
-  import. The cap restores reproducible installs; porting
-  `mcp_server` to the 2.x API is real work across 58 tools, the resources and the
-  prompts, and should lift the cap in the same change.
-- **`houkai list --format json` on an empty store** prints a human message to
-  stderr and nothing to stdout, so the output is not parseable JSON. Any script
-  piping it has to tolerate the empty case (see `list_ids` in
-  `functional_tests/test_e2e.py`).
-- **Corpus-lexical recall is a linear scan** — ~4.5 ms at 25k rows, growing with
-  the collection. Fine at agent scale, and off by default; if a deployment needs
-  a flat lookup curve, the index belongs in the consuming service's database
-  rather than back in the library (§25).
+| Bet | State |
+|---|---|
+| **Known-gap memories** — first-class tracked unknowns that resolve themselves when the answer is stored. | Built ([DESIGN.md](DESIGN.md) §40). Gaps as memories, with `gap_open` / `gap_list` / `gap_resolve` on MCP, HTTP and the CLI. Resolving by itself is behind `gap_resolve` |
+| **Memory-utility learning** — explicit feedback shipped (§37). Learning from what an agent does with a result, without being told. | Built (§40), behind `implicit_feedback`: opening, linking and asking again become weak feedback, on the MCP and HTTP servers |
+
+**Gate:** each needs a gold set made from real use (`houkai eval harvest`) and
+stays experimental until it shows a gain there.
+
+Where the gate stands:
+
+- **The gold set can now be made for both**: `harvest --gaps` adds the gaps
+  closed by hand, and feedback drawn from use is kept out of the set that is
+  to check it.
+- **The measures exist**: `houkai eval gaps` (automatic closing replayed over
+  the gaps closed by hand: right, wrong, missed) and `houkai eval signals`
+  (how often a drawn signal agrees with what was said outright).
+- **No gain has been shown**, because there is no real use to measure on yet.
+  The only numbers are from twelve made-up questions (§40), which set the
+  default similarity of 0.65 and prove nothing about a store in use. Both stay
+  experimental until someone runs the two commands on one.
+
+Left out, and named so:
+
+- **The CLI draws nothing from use** (a process per command), and
+  `recall_pack` / `auto_context` are not counted as a recall an agent read.
+- **A gap is not opened by itself** when a recall comes back empty.
+- **Echo as a signal** (a new memory that builds on a recalled one) and
+  supersede or forget as negative signals: each is plausible and none has
+  data behind it.
+
+---
+
+## Known limits, not scheduled
+
+- **Corpus-lexical recall is a linear scan** — about 4.5 ms at 25k rows, growing
+  with the collection. Fine at agent scale, and off by default; if a deployment
+  needs a flat lookup curve, the index belongs in the consuming service's
+  database rather than back in the library (§25).

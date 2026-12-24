@@ -150,6 +150,9 @@ class Books(facts.FactsMixin):
 
     _quota_waived = _write_lock = facts_nullcontext
 
+    def _as_stored(self, text):
+        return text
+
     def _add_built(self, mems):
         self.rows += mems
 

@@ -56,10 +56,10 @@ class TestMcp:
     @pytest.mark.parametrize("name", sorted(set(registry()) - READ))
     def test_a_direct_call_is_refused(self, read_only, name):
         got = _await(srv.mcp.call_tool(name, {}))
-        assert got.isError is True
-        assert got.structuredContent["code"] == "read_only"
-        assert "--read-only" in got.structuredContent["hint"]
-        assert json.loads(got.content[0].text) == got.structuredContent
+        assert got.is_error is True
+        assert got.structured_content["code"] == "read_only"
+        assert "--read-only" in got.structured_content["hint"]
+        assert json.loads(got.content[0].text) == got.structured_content
 
     def test_recalls_write_nothing(self, read_only):
         srv.recall(query="fact number 1")  # opens the store

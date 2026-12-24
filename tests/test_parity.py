@@ -94,12 +94,12 @@ class TestCapabilityRegistry:
     def test_annotations_follow_the_registry(self):
         tools = asyncio.new_event_loop().run_until_complete(mcp_srv.mcp.list_tools())
         hints = {t.name: t.annotations for t in tools}
-        assert hints["recall"].readOnlyHint is True
-        assert hints["remember"].readOnlyHint is False
-        assert hints["remember"].destructiveHint is False
-        assert hints["nuke"].destructiveHint is True
-        assert hints["edit"].idempotentHint is True
-        assert all(h.openWorldHint is False for h in hints.values())
+        assert hints["recall"].read_only_hint is True
+        assert hints["remember"].read_only_hint is False
+        assert hints["remember"].destructive_hint is False
+        assert hints["nuke"].destructive_hint is True
+        assert hints["edit"].idempotent_hint is True
+        assert all(h.open_world_hint is False for h in hints.values())
 
 
 class TestMcpToolParity:
@@ -121,7 +121,7 @@ class TestMcpSurfaceParity:
     def test_resources_and_prompts_match_the_manifest(self, manifest):
         async def offered():
             return ([str(r.uri) for r in await mcp_srv.mcp.list_resources()],
-                    [t.uriTemplate for t in await mcp_srv.mcp.list_resource_templates()],
+                    [t.uri_template for t in await mcp_srv.mcp.list_resource_templates()],
                     [p.name for p in await mcp_srv.mcp.list_prompts()])
         got = asyncio.new_event_loop().run_until_complete(offered())
         assert [sorted(names) for names in got] == [

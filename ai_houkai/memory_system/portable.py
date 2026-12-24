@@ -6,29 +6,61 @@ import gzip
 import json
 import math
 import os
+import tempfile
 import time
 import uuid
 import warnings
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Literal, Mapping
+from typing import Any, Iterable, Iterator, Literal, Mapping, Sequence
 
+from ai_houkai.crypto import Cipher, EncryptionError, EncryptionKeyError, is_encrypted_archive
 from ai_houkai.embed import EmbeddingError, EmbeddingRefused
 from ai_houkai.sidecar import DAMAGED
 
 from .entities import check_entities
 from .facts import fact_problem
 from .gateway import whole
+from .link_index import LinksOfImport
 from .models import (
     _BULK,
     EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, IMPORT_POLICIES, ImportConflictError,
-    ImportSummary, Memory, MemoryType, ReadOnlyError, RebuildSummary, VectorIndexError,
+    ImportSummary, InLink, Memory, MemoryType, ReadOnlyError, RebuildSummary, VectorIndexError,
 )
 from .validate import validate_choice as _validate_choice
 
 # The longest JSONL row import_() will read (a memory's text, tags and vector
 # serialised); anything longer is not an export row.
 IMPORT_MAX_LINE_CHARS = 64 * 1024 * 1024
+# An archive this size or smaller is sealed and opened in memory.
+_IN_MEMORY = 64 * 1024 * 1024
+
+
+@contextmanager
+def _archive_text(path: Path, cipher: "Cipher | None") -> Iterator[Any]:
+    """The text of an archive, opened with *cipher* first if it is sealed.
+
+    A sealed one is opened whole before a line of it is handed on, so a wrong
+    key or a damaged file is known before anything is read from it.
+    """
+    if not is_encrypted_archive(path):
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            yield f
+        return
+    if cipher is None:
+        raise ImportError(f"{path}: this archive is encrypted — open the store with its "
+                          f"key (AI_HOUKAI_KEY or AI_HOUKAI_KEY_FILE), or pass key=")
+    with tempfile.SpooledTemporaryFile(max_size=_IN_MEMORY) as plain:
+        try:
+            with open(path, "rb") as sealed:
+                cipher.decrypt_file(sealed, plain, name=str(path))
+        except EncryptionError as e:
+            raise ImportError(str(e)) from e
+        plain.seek(0)
+        with gzip.open(plain, "rt", encoding="utf-8") as f:
+            yield f
+
+
 _IMPORT_FLOAT_FIELDS = ("importance", "created_at", "last_accessed",
                         "superseded_at", "expires_at", "valid_from", "valid_until",
                         "fb_pos", "fb_neg", "fb_at")
@@ -124,29 +156,39 @@ class PortableMixin:
         types: Iterable[MemoryType] | None = None,
         tags:  Iterable[str]        | None = None,
         since: float | None         = None,
+        encrypt: bool | None        = None,
     ) -> "ExportSummary":
         """Stream the collection to a gzipped JSONL `.ahkai` file.
 
         See docs/DESIGN.md §19 for the format. Memories are written in
         ``created_at`` ascending order so two exports of the same store
         produce byte-identical files modulo the header timestamp.
+
+        A store opened with an encryption key seals the file with it;
+        ``encrypt=False`` writes it plain all the same, and ``encrypt=True``
+        without a key is refused.
         """
+        cipher = self._cipher if encrypt is not False else None
+        if encrypt and cipher is None:
+            raise EncryptionKeyError(
+                "export(encrypt=True) needs a store opened with an encryption key")
         self.flush_touches()  # the file carries stored metadata, bumps included
         self._metric_calls["export"] += 1
         summary = self._write_archive(
             Path(path), include_vectors=include_vectors,
             include_superseded=include_superseded,
             types_set=set(types) if types else None, tags_set=set(tags) if tags else None,
-            since=since)
+            since=since, cipher=cipher)
         self._journal("export", "", meta={
             "path": str(summary.path), "count": summary.count, "bytes": summary.bytes,
+            **({"encrypted": True} if summary.encrypted else {}),
         })
         return summary
 
     def _write_archive(
         self, out_path: Path, *, include_vectors: bool, include_superseded: bool,
         types_set: "set[str] | None" = None, tags_set: "set[str] | None" = None,
-        since: float | None = None,
+        since: float | None = None, cipher: "Cipher | None" = None,
     ) -> "ExportSummary":
         """What :meth:`export` does to the file, without a journal entry."""
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -161,7 +203,8 @@ class PortableMixin:
         else:
             self._refresh_index()
             try:
-                res = self.collection.get(include=include)
+                with self._index_in_use():
+                    res = self.collection.get(include=include)
             except Exception as exc:  # noqa: BLE001 — degrade, don't lose the backup
                 # Asking for embeddings makes Chroma open its HNSW vector
                 # segment, which fails outright when the segment files are
@@ -216,24 +259,32 @@ class PortableMixin:
             },
         }
 
+        # To be sealed, the archive is first written where no disk sees it plain.
         with _written_whole(out_path) as target, \
-                gzip.open(target, "wt", encoding="utf-8") as f:
-            f.write(json.dumps(header, separators=(",", ":")) + "\n")
-            for k in kept:
-                m = memories[k]
-                row: dict[str, Any] = {
-                    "id":   m.id,
-                    "text": m.text,
-                    "meta": m.to_dict(),
-                }
-                if include_vectors and k < len(embs) and embs[k] is not None:
-                    row["vector"] = embs[k]
-                f.write(json.dumps(row, separators=(",", ":")) + "\n")
+                (open(target, "wb") if cipher is None
+                 else tempfile.SpooledTemporaryFile(max_size=_IN_MEMORY)) as raw:
+            with gzip.open(raw, "wt", encoding="utf-8") as f:
+                f.write(json.dumps(header, separators=(",", ":")) + "\n")
+                for k in kept:
+                    m = memories[k]
+                    row: dict[str, Any] = {
+                        "id":   m.id,
+                        "text": m.text,
+                        "meta": m.to_dict(),
+                    }
+                    if include_vectors and k < len(embs) and embs[k] is not None:
+                        row["vector"] = embs[k]
+                    f.write(json.dumps(row, separators=(",", ":")) + "\n")
+            if cipher is not None:
+                raw.seek(0)
+                with open(target, "wb") as sealed:
+                    cipher.encrypt_file(raw, sealed)
 
         size = out_path.stat().st_size
         return ExportSummary(
             path=out_path, count=len(kept), bytes=size,
             elapsed=time.time() - t0, vectors_included=include_vectors,
+            encrypted=cipher is not None,
         )
 
     def _read_despite(self, failure: Exception) -> tuple[dict[str, Any], bool]:
@@ -254,7 +305,8 @@ class PortableMixin:
             UserWarning, stacklevel=4)
         vectors: dict[str, Any] = {}
         for start in range(0, len(have), _BULK):
-            part = self.collection.get(ids=have[start:start + _BULK], include=["embeddings"])
+            with self._index_in_use():
+                part = self.collection.get(ids=have[start:start + _BULK], include=["embeddings"])
             vectors.update(zip(part["ids"], part["embeddings"]))
         res["embeddings"] = [vectors.get(i) for i in res["ids"]]
         return res, True
@@ -264,6 +316,7 @@ class PortableMixin:
         """Embed the memories that are missing from the vector index, and only
         those; returns how many. When nothing is left of the index, use
         :meth:`rebuild_vectors`."""
+        self._whole_store_only("repair_vectors")
         self._refuse_if_read_only()
         missing = self.unindexed()
         if not missing:
@@ -282,7 +335,7 @@ class PortableMixin:
     def rebuild_vectors(
         self,
         *,
-        batch_size: int = 128,
+        batch_size: int = 256,
         backup_path: str | Path | None = None,
     ) -> "RebuildSummary":
         """Re-embed every memory, rebuilding the collection's vector index.
@@ -302,6 +355,7 @@ class PortableMixin:
         on the returned summary, so the text is never left with nowhere to be
         recovered from.
         """
+        self._whole_store_only("rebuild_vectors")
         if self.read_only:
             raise ReadOnlyError("a read-only store cannot be rebuilt")
         self.flush_touches()  # rows are re-added from stored metadata
@@ -374,8 +428,13 @@ class PortableMixin:
         regenerate_vectors: bool = False,
         dry_run: bool = False,
         evict: bool = False,
+        key: str | None = None,
     ) -> "ImportSummary":
         """Load memories from an ``.ahkai`` file (gzipped JSONL).
+
+        A sealed archive is opened with the store's key, or with *key* when it
+        was sealed with another. Without the right one this raises
+        ``ImportError`` before anything is read or written.
 
         On embedding-model mismatch, raises ``ImportError`` unless
         *regenerate_vectors=True* (re-embeds text on the way in).
@@ -384,16 +443,19 @@ class PortableMixin:
         with :class:`QuotaExceededError`, whatever its policy: *evict* lets
         them replace others.
         """
+        self._whole_store_only("import")
         _validate_choice(on_conflict, IMPORT_POLICIES, "on_conflict")
         in_path = Path(path)
         if not in_path.exists():
             raise FileNotFoundError(in_path)
 
+        if not dry_run:
+            self._refuse_if_read_only()
         self._metric_calls["import"] += 1
         summary = ImportSummary()
         collisions: list[tuple[str, str]] = []
 
-        with gzip.open(in_path, "rt", encoding="utf-8") as f:
+        with _archive_text(in_path, Cipher(key) if key else self._cipher) as f:
             # An .ahkai file is caller-supplied data, so every way it can be
             # wrong has to read as one kind of error. Decompression failures
             # are OSError (BadGzipFile) / EOFError (truncated mid-stream) and
@@ -443,7 +505,8 @@ class PortableMixin:
                     f"store: {store_model!r}) — pass "
                     f"regenerate_vectors=True to re-embed on import"
                 )
-            use_vectors = not model_mismatch and file_has_vectors
+            use_vectors = (file_has_vectors and not model_mismatch
+                           and not regenerate_vectors)
 
             # Parse every row up front so an on_conflict="error" run can
             # detect ALL collisions before the first write — an aborted
@@ -476,6 +539,7 @@ class PortableMixin:
                     if not isinstance(row, dict):
                         summary.errors.append((f"line:{lineno}", "row is not an object"))
                         continue
+                    self._private_row(row)
                     rows.append(row)
             except DAMAGED as e:
                 # A stream that stops mid-member: the header read fine, so the
@@ -516,18 +580,14 @@ class PortableMixin:
         if not dry_run:
             self._ensure_embedder_identity()
         self._import_quota(rows, on_conflict=on_conflict, evict=evict, dry_run=dry_run)
-        # Rows that come and go by the thousand, some under ids that others
-        # already point at: index them in one pass at the end. Dropped first,
-        # so that an import cut short leaves the collection unindexed.
-        indexed = not dry_run and (self._links_indexed() or not self.collection.count())
-        if indexed:
-            self._links_start_checked = True
-            self._links_record_path.unlink(missing_ok=True)
+        links = LinksOfImport(self, () if dry_run else rows,
+                              replacing=on_conflict == "overwrite")
         with self.as_actor("import"), self._quota_waived():
             self._import_rows(
                 rows, on_conflict=on_conflict, use_vectors=use_vectors,
                 vector_dim=vector_dim, dry_run=dry_run, summary=summary,
                 collisions=collisions, renames=renames, written_ids=written_ids,
+                links=links,
             )
             # A renamed row changes its id, but the rest of the file still
             # references the old one — which now resolves to the pre-existing
@@ -537,8 +597,7 @@ class PortableMixin:
             if renames and not dry_run:
                 self._remap_imported_refs(written_ids, renames)
 
-        if indexed:
-            self.links_reindex()
+        links.finish(written_ids, summary.imported)
 
         if on_conflict == "error" and collisions:  # pragma: no cover — pre-scan
             head = collisions[:10]                 # above should catch these
@@ -576,6 +635,7 @@ class PortableMixin:
         collisions: list[tuple[str, str]],
         renames: dict[str, str],
         written_ids: list[str],
+        links: LinksOfImport,
     ) -> None:
         """Import *rows* in chunks: one existence read per chunk and one write
         per (add/upsert, with/without vectors) group, instead of a ``get`` and
@@ -607,7 +667,9 @@ class PortableMixin:
 
             def flush() -> None:
                 if pending:
-                    written_ids.extend(self._write_imported(pending, summary))
+                    if not written_ids:
+                        links.before_write()
+                    written_ids.extend(self._write_imported(pending, summary, links.inbound))
                     pending.clear()
                     pending_ids.clear()
 
@@ -680,6 +742,7 @@ class PortableMixin:
         self,
         pending: list[tuple[str, Memory, list[float] | None, str]],
         summary: "ImportSummary",
+        inbound: Mapping[str, Sequence[InLink]] | None = None,
     ) -> list[str]:
         """Write decided rows: adds before upserts (an overwrite of an id added
         earlier must land second), one call per (kind, has-vector) group; a
@@ -696,7 +759,7 @@ class PortableMixin:
                     continue
 
                 def call(batch: list) -> None:
-                    self._rows_add([m for _, m, _, _ in batch], replace=kind == "upsert",
+                    self._rows_add([m for _, m, _, _ in batch], replace=kind == "upsert", inbound=inbound,
                                    embeddings=[v for _, _, v, _ in batch] if has_vec else None)
 
                 try:

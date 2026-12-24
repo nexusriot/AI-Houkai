@@ -21,6 +21,7 @@ from ai_houkai.cli import output as out
 from ai_houkai.embed import as_chroma_embedding_function
 from ai_houkai.memory_system.identity import copy_record, load_record
 from ai_houkai.memory_system.autolinks import autolinks_path
+from ai_houkai.memory_system.corecall import corecall_path
 from ai_houkai.memory_system.entities import EntityRegistry
 from ai_houkai.memory_system.sources import copy_ledger, delete_ledger
 from ai_houkai.sidecar import inventory
@@ -186,7 +187,7 @@ def copy_cmd(
     # wrote them has to travel with them.
     copy_record(path, src, dst)
     copy_ledger(path, src, dst, str(dst_col.id))
-    for locate in (autolinks_path, EntityRegistry.path_for):
+    for locate in (autolinks_path, corecall_path, EntityRegistry.path_for):
         if locate(path, src).exists() and not locate(path, dst).exists():
             shutil.copyfile(locate(path, src), locate(path, dst))
     typer.echo(f"Copied {copied} memories {src!r} → {dst!r}.")

@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 
 from ai_houkai.embed import local_embedder
-from ai_houkai.eval import EvalCase, evaluate
+from ai_houkai.eval import EvalCase, evaluate, metrics_by_tag
 from ai_houkai.memory_system import EXPORT_FORMAT, EXPORT_VERSION
 from ai_houkai.memory_system.cards import CARD_TAG, build_card_text, card_source
 from ai_houkai.memory_system.entities import extract_entities
@@ -36,6 +36,15 @@ BUILT_AT = 1766400000.0
 DAY = 86400.0
 NAMESPACE = uuid.UUID("5b0f6f0e-9c39-4c43-8f0c-0d1f3f1f8b11")
 NO_RESULT_COSINE = 0.35
+# What kind of question a case is; each case is of exactly one kind.
+#   paraphrase  the answer says it in other words
+#   entity      asks about a named person, company or product
+#   span        the answer is spread over neighbouring chunks of a document
+#   lexical     an exact identifier: an error code, a setting, a ticket, a host
+#   multihop    the answer is one link away from the memory the question matches
+#   temporal    one of several reports or decisions on a subject, picked by time
+#   noanswer    nothing in the corpus answers it
+CATEGORIES = ("paraphrase", "entity", "span", "lexical", "multihop", "temporal", "noanswer")
 _STOP = set("a an and are as at be before by can do does for from had has have how in into "
             "is it its not of on or our should that the their them they this to us was we "
             "were what when where which who why will with without you your".split())
@@ -151,6 +160,11 @@ def build_cases() -> list[dict]:
         else:
             case["relevant_ids"] = [memory_id(k) for k in answer.split(",")]
         case["tags"] = tags.split(",")
+        kinds = [t for t in case["tags"] if t in CATEGORIES]
+        if not kinds:
+            case["tags"].append("noanswer" if answer == "NONE" else "paraphrase")
+        elif len(kinds) > 1:
+            raise SystemExit(f"{query!r} is of more than one kind: {kinds}")
         cases.append(case)
     return cases
 
@@ -195,7 +209,8 @@ def main() -> None:
     (HERE / "goldset.jsonl").write_text(
         "".join(_dump(c) + "\n" for c in cases), encoding="utf-8")
 
-    meta = {"built_at": BUILT_AT, "embedder": identity, "dim": dim, "configs": {}}
+    meta = {"built_at": BUILT_AT, "embedder": identity, "dim": dim, "configs": {},
+            "categories": {}}
     baseline = HERE / "baseline.json"
     baseline.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     gate = [EvalCase.from_dict(c) for c in cases if "test" in c["tags"]]
@@ -204,8 +219,13 @@ def main() -> None:
         for name, kwargs in EVAL_CONFIGS.items():
             result = evaluate(store, gate, **kwargs)
             meta["configs"][name] = result.metrics()
-            print(f"{name}: {result.summary()} "
+            meta["categories"][name] = metrics_by_tag(gate, result, CATEGORIES)
+            print(f"{name}: {result.summary()} hit={result.hit_rate_at_k:.3f} "
                   f"no-result={result.no_result_accuracy}")
+            for kind, m in meta["categories"][name].items():
+                print(f"    {kind:<11} n={m['n']:<3} " + " ".join(
+                    f"{key.split('_')[0]}={m[key]:.3f}" for key in
+                    ("hit_rate_at_k", "ndcg_at_k", "no_result_accuracy") if m[key] is not None))
         store.client.close()
     baseline.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 

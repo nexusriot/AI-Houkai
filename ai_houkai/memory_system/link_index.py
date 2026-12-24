@@ -145,7 +145,7 @@ class LinkIndexMixin:
         if self._links_start_checked:
             return
         self._links_start_checked = True
-        if not self._links_indexed() and not self.collection.count():
+        if not self._links_indexed() and not self._whole.count():
             self._links_mark_built(0)
 
     def _links_before(self, mems: Sequence[Memory]) -> dict[str, frozenset[tuple[str, str]]]:
@@ -197,7 +197,7 @@ class LinkIndexMixin:
         dsts = list(delta)
         for start in range(0, len(dsts), _BULK):
             # A destination that is gone has nowhere to list its links.
-            res = self.collection.get(ids=dsts[start:start + _BULK], include=["metadatas"])
+            res = self._whole.get(ids=dsts[start:start + _BULK], include=["metadatas"])
             for mid, meta in zip(res["ids"], res["metadatas"]):
                 if meta.get("links_in_overflow"):
                     continue
@@ -212,7 +212,7 @@ class LinkIndexMixin:
         """Who points at each memory, ``{dst: [(src, rel), …]}``, read from the
         links themselves: one pass over the rows that have any."""
         # A row without the key matches too, as it should.
-        res = self.collection.get(where={"links": {"$ne": "[]"}}, include=["metadatas"])
+        res = self._whole.get(where={"links": {"$ne": "[]"}}, include=["metadatas"])
         index: dict[str, list[tuple[str, str]]] = {}
         for mid, meta in zip(res["ids"], res["metadatas"]):
             for lnk in Memory.from_record(mid, "", meta).links:
@@ -223,14 +223,13 @@ class LinkIndexMixin:
         """Incoming links for one walk: from the rows, or from a single scan."""
         return _Incoming(self)
 
-    def _links_restore(self, mems: Sequence[Memory]) -> None:
-        """Rows with an id that existed before were added again: links that were
-        left pointing at them count once more."""
+    def _links_restore(self, ids: Iterable[str]) -> None:
+        """Rows were added under *ids* that others may point at already."""
         if not self._links_indexed():
             return
         incoming = self._incoming_scan()
         self._edges_changed(
-            [(src, m.id, rel) for m in mems for src, rel in incoming.get(m.id, ())], ())
+            [(src, mid, rel) for mid in ids for src, rel in incoming.get(mid, ())], ())
 
     def links_reindex(self, *, check: bool = False) -> LinkIndexReport:
         """Build the incoming-link index, or with *check* only compare it.
@@ -239,6 +238,7 @@ class LinkIndexMixin:
         reads every row. Safe to repeat; a build that is cut short leaves the
         collection unindexed, which is slower and not wrong.
         """
+        self._whole_store_only("links_reindex")
         started = time.time()
         if check:
             report = self._links_compare(repair=False)
@@ -255,7 +255,7 @@ class LinkIndexMixin:
 
     def _links_compare(self, *, repair: bool) -> LinkIndexReport:
         report = LinkIndexReport()
-        res = self.collection.get(include=["metadatas"])
+        res = self._whole.get(include=["metadatas"])
         wanted: dict[str, list[InLink]] = {}
         for mid, meta in zip(res["ids"], res["metadatas"]):
             for lnk in Memory.from_record(mid, "", meta).links:
@@ -287,13 +287,75 @@ class LinkIndexMixin:
         except OSError:
             key = None
         if key is None or self._links_counted is None or self._links_counted[0] != key:
-            rows = self.collection.get(where={"links_in_count": {"$gt": 0}},
+            rows = self._whole.get(where={"links_in_count": {"$gt": 0}},
                                        include=["metadatas"])["metadatas"]
             self._links_counted = (key, {
                 "indexed": True,
                 "edges": sum(int(m["links_in_count"]) for m in rows),
                 "overflowed": sum(bool(m.get("links_in_overflow")) for m in rows)})
         return dict(self._links_counted[1])
+
+
+class LinksOfImport:
+    """Keeps the index right through an import, by the cheapest way there is.
+
+    * Into an empty collection, the incoming links are worked out from the file
+      and written with the rows.
+    * A file that is small beside the collection goes through the gateway like
+      any other write.
+    * Otherwise the index is dropped with the first row written, so that an
+      import cut short leaves none, and built again at the end.
+    """
+
+    def __init__(self, store: Any, rows: Sequence[Mapping[str, Any]], *,
+                 replacing: bool) -> None:
+        self._store = store
+        there, indexed = store._whole.count(), store._links_indexed()
+        self._followed = indexed and not replacing and len(rows) * 4 <= there
+        self._rebuilt = not self._followed and (indexed or not there)
+        self.inbound = None if there else _inbound_of(rows)
+        self._rows = len(rows)
+        self._head = store.journal.head() if store._journal_enabled else None
+
+    def before_write(self) -> None:
+        if self._rebuilt:
+            self._store._links_start_checked = True
+            self._store._links_record_path.unlink(missing_ok=True)
+
+    def finish(self, written: Sequence[str], added: int) -> None:
+        """*written* are the ids stored, *added* how many of them came in
+        under their own id."""
+        store = self._store
+        if not written:
+            return
+        if self._followed:
+            store._links_restore(written)
+        elif self._rebuilt:
+            if self.inbound is not None and added == self._rows and self._head is not None:
+                # The file is all there is, unless somebody else wrote meanwhile.
+                with write_lock(store._write_lock_path, shared=False):
+                    if store.journal.head() == self._head + len(written):
+                        store._links_mark_built(sum(
+                            len(self.inbound.get(mid, ())) for mid in written))
+                        return
+            store.links_reindex()
+
+
+def _inbound_of(rows: Iterable[Mapping[str, Any]]) -> dict[str, list[InLink]] | None:
+    """The incoming links by id among the *rows* of an archive, or None if
+    they cannot be read."""
+    inbound: dict[str, list[InLink]] = {}
+    try:
+        for row in rows:
+            meta = row.get("meta") or {}
+            if meta.get("links"):
+                mem = Memory.from_dict({"id": row.get("id") or meta["id"], "text": "",
+                                        "links": meta["links"]})
+                for to, rel in mem.link_pairs():
+                    inbound.setdefault(to, []).append(InLink(mem.id, rel))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return inbound
 
 
 class _Incoming:

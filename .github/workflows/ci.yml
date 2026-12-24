@@ -121,6 +121,67 @@ jobs:
       - name: Test
         run: pytest -q functional_tests
 
+  wheel:
+    # What a user gets from `pip install ai-houkai`: the built wheel, alone in
+    # a fresh environment with its declared dependencies and no extra. The
+    # servers are started as the console scripts the wheel installs and driven
+    # through HoukaiClient and the MCP SDK's client. Needs no model: the test
+    # starts a small embedding service and points the servers at it.
+    name: Wheel (fresh install, through the clients)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Build the wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel
+
+      - name: Install it into a fresh environment
+        run: |
+          python -m venv "$RUNNER_TEMP/fresh"
+          "$RUNNER_TEMP/fresh/bin/pip" install dist/*.whl pytest
+
+      - name: Start the servers and test through the clients
+        # Run from outside the checkout, so that `ai_houkai` can only be the
+        # installed package; the test checks that it is.
+        working-directory: ${{ runner.temp }}
+        env:
+          AI_HOUKAI_EXPECT_WHEEL: "1"
+        run: |
+          export PATH="$RUNNER_TEMP/fresh/bin:$PATH"
+          pytest -q -p no:cacheprovider "$GITHUB_WORKSPACE/functional_tests/test_wheel.py"
+
+  adapters:
+    # The LangChain and LlamaIndex adapters are behind extras the other jobs
+    # do not install, where their tests are skipped. Here they run.
+    name: Framework adapters
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install with both extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[test,langchain,llamaindex]"
+
+      - name: Test
+        run: pytest -q -rs tests/test_integrations_langchain.py tests/test_integrations_llamaindex.py
+
   parity:
     name: Surface manifest
     runs-on: ubuntu-latest

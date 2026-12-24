@@ -215,4 +215,6 @@ class QuotaMixin:
         return {"max": self._quota_max, "used": used,
                 "pct": round(100 * used / self._quota_max, 1), "policy": self._quota_policy,
                 "evicted_total": self.quota_evicted,
-                "rejected_total": self._metric_calls.get("quota_rejected", 0)}
+                "rejected_total": self._metric_calls.get("quota_rejected", 0),
+                # Within a scope the cap is counted over that scope's rows.
+                **({"scope": self._scope.as_dict()} if self._scope else {})}

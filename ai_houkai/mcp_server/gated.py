@@ -1,4 +1,4 @@
-"""A FastMCP server that offers only what the active mode allows."""
+"""An MCP server that offers only what the active mode allows."""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ import re
 import threading
 from typing import Any, Callable
 
-from mcp.server.fastmcp import FastMCP
-from mcp.shared.exceptions import McpError
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ResourceError, ResourceNotFoundError, ToolError
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
     INVALID_PARAMS,
     INVALID_REQUEST,
     CallToolResult,
-    ErrorData,
     TextContent,
     Tool,
     ToolAnnotations,
@@ -30,9 +30,17 @@ from ai_houkai.capabilities import (
 )
 from ai_houkai.memory_system.quota import QuotaExceededError
 
+from .notify import Notifier
 
-# The code the protocol gives a resource that does not exist.
-RESOURCE_NOT_FOUND = -32002
+
+# The code the protocol gives a resource that does not exist: "invalid params"
+# since the 2026 revision, which retired -32002.
+RESOURCE_NOT_FOUND = INVALID_PARAMS
+
+
+# What a caller can cause and should be told about: a value the store refuses,
+# an archive or a key it cannot use, a mode that does not allow the call.
+EXPECTED = (ValueError, ImportError, RuntimeError)
 
 
 class ResourceNotFound(LookupError):
@@ -54,8 +62,8 @@ def annotations_for(cap: Capability) -> ToolAnnotations:
     destructive = True if cap.destructive else (
         False if cap.additive or read else None)
     return ToolAnnotations(
-        readOnlyHint=read, destructiveHint=destructive,
-        idempotentHint=read or cap.idempotent, openWorldHint=False)
+        read_only_hint=read, destructive_hint=destructive,
+        idempotent_hint=read or cap.idempotent, open_world_hint=False)
 
 
 # A docstring entry on one or more parameters: "name:", "a / b:", "a, b and c:".
@@ -85,17 +93,17 @@ def _without(description: str, hidden: set[str]) -> str:
 
 def core_view(tool: Tool, cap: Capability) -> Tool:
     """*tool* as the core profile shows it: everyday parameters only."""
-    properties = tool.inputSchema.get("properties", {})
+    properties = tool.input_schema.get("properties", {})
     if not cap.core_params:
         return tool
     hidden = set(properties) - set(cap.core_params)
-    schema = {**tool.inputSchema,
+    schema = {**tool.input_schema,
               "properties": {k: v for k, v in properties.items() if k not in hidden}}
     return tool.model_copy(update={
-        "inputSchema": schema, "description": _without(tool.description or "", hidden)})
+        "input_schema": schema, "description": _without(tool.description or "", hidden)})
 
 
-class GatedMCP(FastMCP):
+class GatedMCP(MCPServer):
     """Derives annotations, visibility and refusals from the registry.
 
     Mode and profile are read per request, like every other server setting:
@@ -103,12 +111,19 @@ class GatedMCP(FastMCP):
 
     A client's tool call holds ``store_lock`` while it runs, which is what lets
     a background thread use the same store, and is followed by ``after_call``.
+    The SDK runs each call in a worker thread, so the lock is also what keeps
+    two calls from one client apart. ``notifier`` tells subscribed clients
+    when a resource changed.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.store_lock = threading.RLock()
         self.after_call: Callable[[], None] | None = None
+        self.notifier = Notifier(self.store_lock)
+        kwargs.setdefault("subscriptions", self.notifier.bus)
+        kwargs.setdefault("lifespan", self.notifier.serve)
         super().__init__(*args, **kwargs)
+        self.notifier.install(self._lowlevel_server)
 
     def resource(self, uri: str, **kwargs: Any) -> Callable:
         register = super().resource
@@ -131,6 +146,10 @@ class GatedMCP(FastMCP):
                     result = fn(*args, **kwargs)
                 except QuotaExceededError as exc:
                     return {"stored": False, **exc.to_dict()}
+                except EXPECTED as exc:
+                    # Said to the model as it is. Anything else is a fault of
+                    # this server, which the SDK logs and does not pass on.
+                    raise ToolError(str(exc) or type(exc).__name__) from exc
                 if self.after_call is not None:
                     self.after_call()
                 return result
@@ -152,7 +171,7 @@ class GatedMCP(FastMCP):
     def _refusal(name: str) -> dict[str, str] | None:
         cap = registry().get(name)
         if cap is None:
-            return None  # an unknown tool is reported as such by FastMCP
+            return None  # an unknown tool is reported as such by the SDK
         return refusal(cap, read_only=read_only_from_env(),
                        profile=profile_from_env())
 
@@ -163,13 +182,14 @@ class GatedMCP(FastMCP):
         return [core_view(t, registry()[t.name]) if t.name in registry() else t
                 for t in tools]
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+    async def call_tool(self, name: str, arguments: dict[str, Any],
+                        context: Any = None) -> Any:
         refused = self._refusal(name)
         if refused is not None:
             return CallToolResult(
                 content=[TextContent(type="text", text=json.dumps(refused))],
-                structuredContent=refused, isError=True)
-        return await super().call_tool(name, arguments)
+                structured_content=refused, is_error=True)
+        return await super().call_tool(name, arguments, context)
 
     @staticmethod
     def _surface_refusal(name: str) -> dict[str, str] | None:
@@ -178,7 +198,7 @@ class GatedMCP(FastMCP):
     def _check_surface(self, name: str) -> None:
         refused = self._surface_refusal(name)
         if refused is not None:
-            raise McpError(ErrorData(code=INVALID_REQUEST, message=refused["error"], data=refused))
+            raise MCPError(INVALID_REQUEST, refused["error"], refused)
 
     async def list_resources(self) -> list:
         return [r for r in await super().list_resources()
@@ -186,31 +206,31 @@ class GatedMCP(FastMCP):
 
     async def list_resource_templates(self) -> list:
         return [t for t in await super().list_resource_templates()
-                if self._surface_refusal(t.uriTemplate) is None]
+                if self._surface_refusal(t.uri_template) is None]
 
-    async def read_resource(self, uri: Any) -> Any:
+    async def read_resource(self, uri: Any, context: Any = None) -> Any:
         address = str(uri)
         declared = address
         if address not in {str(r.uri) for r in await super().list_resources()}:
             declared = next((t.uri_template for t in self._resource_manager.list_templates()
-                             if t.matches(address)), "")
+                             if t.matches(address) is not None), "")
             if not declared:
-                raise McpError(ErrorData(code=RESOURCE_NOT_FOUND,
-                                         message=f"no such resource: {address}"))
+                raise MCPError(RESOURCE_NOT_FOUND, f"no such resource: {address}")
         self._check_surface(declared)
         try:
-            return await super().read_resource(uri)
-        except Exception as exc:
+            return await super().read_resource(uri, context)
+        except ResourceError as exc:
             origin = _origin(exc)
-            if isinstance(origin, ResourceNotFound):
-                raise McpError(ErrorData(code=RESOURCE_NOT_FOUND, message=str(origin))) from exc
+            if isinstance(origin, (ResourceNotFound, ResourceNotFoundError)):
+                raise MCPError(RESOURCE_NOT_FOUND, str(origin)) from exc
             if isinstance(origin, ValueError):
-                raise McpError(ErrorData(code=INVALID_PARAMS, message=str(origin))) from exc
+                raise MCPError(INVALID_PARAMS, str(origin)) from exc
             raise
 
     async def list_prompts(self) -> list:
         return [p for p in await super().list_prompts() if self._surface_refusal(p.name) is None]
 
-    async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+    async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None,
+                         context: Any = None) -> Any:
         self._check_surface(name)
-        return await super().get_prompt(name, arguments)
+        return await super().get_prompt(name, arguments, context)

@@ -7,6 +7,7 @@ reports whether the embedder and the vector index can be used at all.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from contextlib import contextmanager
 from typing import Any, Iterator
@@ -59,7 +60,8 @@ class EmbedderGuardMixin:
         """Width of one stored vector: 0 for an empty collection, ``None``
         when there are rows but their vectors cannot be read."""
         try:
-            got = self.collection.get(limit=1, include=["embeddings"])
+            with self._index_in_use():
+                got = self._whole.get(limit=1, include=["embeddings"])
         except Exception:  # noqa: BLE001 — a damaged index, reported elsewhere
             return None
         if not got.get("ids"):
@@ -267,7 +269,32 @@ class EmbedderGuardMixin:
             "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
         }
 
-    def readiness(self, *, cache_ttl: float = 0.0) -> dict[str, Any]:
+    def _probe_within(self, deadline: float) -> dict[str, Any]:
+        """:meth:`probe_embedding`, given up on after *deadline* seconds.
+
+        An embedder that never answers cannot be interrupted, so the probe runs
+        on a thread of its own and at most one is ever in flight: while it is,
+        later callers wait only for what is left of its deadline, which is
+        nothing once that has passed.
+        """
+        with self._readiness_lock:
+            inflight = self._probe_inflight
+            if inflight is None or not inflight[0].is_alive():
+                box: dict[str, Any] = {}
+                thread = threading.Thread(
+                    target=lambda: box.update(result=self.probe_embedding()),
+                    name="ai-houkai-probe", daemon=True)
+                inflight = self._probe_inflight = (thread, box, time.monotonic())
+                thread.start()
+        thread, box, started = inflight
+        thread.join(max(0.0, deadline - (time.monotonic() - started)))
+        if "result" in box:
+            return box["result"]
+        return {"ok": False,
+                "error": f"TimeoutError: no answer from the embedder within {deadline:g}s"}
+
+    def readiness(self, *, cache_ttl: float = 0.0, deadline: float | None = None,
+                  failure_ttl: float = 0.0) -> dict[str, Any]:
         """Readiness probe: is the store reachable and the embedder working?
 
         Returns ``{"ready": bool, "checks": {...}}`` where each check carries its
@@ -278,22 +305,29 @@ class EmbedderGuardMixin:
         ``cache_ttl`` (seconds) memoises a **ready** result so a frequently
         polled readiness endpoint does not issue one embedding call per request
         (which, for a billed/rate-limited remote embedder, is a cost/DoS
-        hazard). Not-ready results are never cached, so recovery is detected on
-        the very next probe.
+        hazard). ``failure_ttl`` does the same for a not-ready result; at its
+        default of 0 those are never cached, so recovery is detected on the
+        very next probe.
+
+        ``deadline`` (seconds) bounds the wait for the embedder: one that has
+        not answered by then is reported as not ok instead of holding the
+        caller. ``None`` waits for as long as the embedder takes.
         """
-        if cache_ttl > 0:
+        if cache_ttl > 0 or failure_ttl > 0:
             with self._readiness_lock:
                 cached = self._readiness_cache
             if cached is not None:
                 ts, result = cached
-                if result.get("ready") and (time.time() - ts) < cache_ttl:
+                ttl = cache_ttl if result.get("ready") else failure_ttl
+                if (time.time() - ts) < ttl:
                     return result
         checks: dict[str, Any] = {}
         try:
             checks["store"] = {"ok": True, "count": self.count()}
         except Exception as exc:  # noqa: BLE001
             checks["store"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        checks["embedder"] = self.probe_embedding()
+        checks["embedder"] = (self.probe_embedding() if deadline is None
+                              else self._probe_within(deadline))
         if checks["embedder"].get("ok"):
             self._probed_dim = int(checks["embedder"].get("dim") or 0)
         try:
@@ -303,7 +337,7 @@ class EmbedderGuardMixin:
                 "ok": False, "error": f"{type(exc).__name__}: {exc}"}
         ready = all(bool(c.get("ok")) for c in checks.values())
         result = {"ready": ready, "checks": checks}
-        if cache_ttl > 0 and ready:
+        if (cache_ttl > 0 and ready) or (failure_ttl > 0 and not ready):
             with self._readiness_lock:
                 self._readiness_cache = (time.time(), result)
         return result
@@ -324,18 +358,20 @@ class EmbedderGuardMixin:
         """Ids of memories whose vector is missing: no recall can find them,
         while they count and list as before.
 
-        Chroma keeps its vector index per process, so several processes writing
-        to one large store at a time can leave rows out of it.
+        Earlier versions could leave rows out when several processes used one
+        store at a time; so can a process killed while it saves the index.
         :meth:`repair_vectors` puts them back. Reads every vector once.
         """
+        self._whole_store_only("unindexed")
         self._refresh_index()
         found: list[str] = []
-        ids = self.collection.get(include=[])["ids"]
+        ids = self._whole.get(include=[])["ids"]
         parts = [ids[i:i + _BULK] for i in range(0, len(ids), _BULK)]
         while parts:
             part = parts.pop()
             try:
-                res = self.collection.get(ids=part, include=["embeddings"])
+                with self._index_in_use():
+                    res = self._whole.get(ids=part, include=["embeddings"])
                 vectors = res["embeddings"]
                 if vectors is not None and len(vectors) == len(res["ids"]):
                     continue
@@ -368,7 +404,8 @@ class EmbedderGuardMixin:
         vector at all).
         """
         try:
-            probe = self.collection.get(limit=1, include=["embeddings"])
+            with self._index_in_use():
+                probe = self._whole.get(limit=1, include=["embeddings"])
         except Exception:  # noqa: BLE001 — an unreadable vector segment is the answer
             return True
         if not probe.get("ids"):

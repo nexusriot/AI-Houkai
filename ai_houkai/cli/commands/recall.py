@@ -18,6 +18,10 @@ def recall(
     source: Optional[str] = typer.Option(None, "--source", help="Filter by exact provenance string"),
     since: Optional[str] = typer.Option(None, "--since", help="Only memories created at/after (ISO date, epoch, or '7d')"),
     until: Optional[str] = typer.Option(None, "--until", help="Only memories created at/before (ISO date, epoch, or '7d')"),
+    as_of: Optional[str] = typer.Option(
+        None, "--as-of",
+        help="Only memories that were true at this moment, by their validity "
+             "window (ISO date, epoch, or '7d' ago)"),
     mode: str = typer.Option("semantic", "--mode", help="semantic|hybrid"),
     min_trust: Optional[str] = typer.Option(
         None, "--min-trust",
@@ -55,6 +59,7 @@ def recall(
             include_expired=include_expired,
             sanitize_query=sanitize_query,
             entity=entity,
+            as_of=out.moment(as_of, "--as-of"),
         )
     if not results:
         typer.echo("No memories found.", err=True)

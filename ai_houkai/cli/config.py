@@ -13,7 +13,9 @@ if sys.version_info >= (3, 11):
 else:  # 3.10 predates the stdlib parser; tomli is its published backport.
     import tomli as tomllib
 
+from ai_houkai.crypto import read_key
 from ai_houkai.maintenance.durations import parse_duration
+from ai_houkai.privacy import PRIVACY_ENV, check_kinds, check_mode
 
 _DEFAULT_PATH = os.path.expanduser("~/.ai_houkai/.chroma")
 _DEFAULT_COLLECTION = "ai_houkai"
@@ -175,6 +177,84 @@ def load_feedback() -> dict[str, bool]:
             raw = tomllib.load(f)
     # Only a real true counts: agreeing by typo is not agreeing.
     return {"feedback_log_queries": raw.get("feedback_log_queries") is True}
+
+
+def load_corecall() -> dict[str, bool]:
+    """Whether recalls count which memories appear together, as an argument
+    for ``MemoryStore``. Off unless asked for: it writes on a read."""
+    env = os.environ.get("AI_HOUKAI_CORECALL")
+    if env:
+        return {"corecall": env.lower() in ("1", "true", "yes", "on")}
+    raw: dict = {}
+    if _CONFIG_FILE.exists():
+        with open(_CONFIG_FILE, "rb") as f:
+            raw = tomllib.load(f)
+    return {"corecall": raw.get("corecall") is True}
+
+
+# What `gap_resolve = true` means; the store's own default (gaps.GAP_THRESHOLD),
+# repeated here so that reading the configuration loads no store.
+GAP_RESOLVE_DEFAULT = 0.65
+
+
+def load_experimental() -> dict[str, Any]:
+    """The two experimental switches, as arguments for ``MemoryStore``: whether
+    a gap is closed by itself when its answer is stored, and whether the store
+    learns from what an agent does with a result. Both off unless asked for.
+
+    ``gap_resolve`` is ``true`` (close at the default similarity) or the
+    similarity itself; ``AI_HOUKAI_GAP_RESOLVE`` and
+    ``AI_HOUKAI_IMPLICIT_FEEDBACK`` override the config file."""
+    raw: dict = {}
+    if _CONFIG_FILE.exists():
+        with open(_CONFIG_FILE, "rb") as f:
+            raw = tomllib.load(f)
+    truthy = ("1", "true", "yes", "on")
+    gap: Any = raw.get("gap_resolve")
+    env = os.environ.get("AI_HOUKAI_GAP_RESOLVE")
+    if env:
+        try:
+            gap = env.lower() in truthy or float(env)
+        except ValueError:
+            gap = False     # "off", "no": not a way to agree
+    if gap is True:
+        threshold: float | None = GAP_RESOLVE_DEFAULT
+    elif isinstance(gap, (int, float)) and not isinstance(gap, bool) and gap > 0:
+        threshold = float(gap)
+    else:
+        threshold = None
+    env = os.environ.get("AI_HOUKAI_IMPLICIT_FEEDBACK")
+    implicit = env.lower() in truthy if env else raw.get("implicit_feedback") is True
+    return {"gap_threshold": threshold, "implicit_feedback": implicit}
+
+
+def load_privacy() -> dict[str, Any]:
+    """The privacy tier and the encryption key, as arguments for
+    ``MemoryStore``. ``AI_HOUKAI_PRIVACY`` and ``AI_HOUKAI_PII_KINDS`` (comma
+    separated) override ``privacy`` and ``pii_kinds`` in the config file. The
+    key is never read from the config file itself: ``AI_HOUKAI_KEY``,
+    ``AI_HOUKAI_KEY_FILE``, or ``key_file`` naming a file that holds it."""
+    raw: dict = {}
+    if _CONFIG_FILE.exists():
+        with open(_CONFIG_FILE, "rb") as f:
+            raw = tomllib.load(f)
+    mode = os.environ.get(PRIVACY_ENV) or raw.get("privacy") or "off"
+    if not isinstance(mode, str):
+        raise ValueError(f"privacy must be one of: off, tag, redact — got {mode!r}")
+    kinds: Any = os.environ.get("AI_HOUKAI_PII_KINDS")
+    if kinds:
+        kinds = [k.strip() for k in kinds.split(",") if k.strip()]
+    else:
+        kinds = raw.get("pii_kinds")
+        if kinds is not None and not (isinstance(kinds, list)
+                                      and all(isinstance(k, str) for k in kinds)):
+            raise ValueError("pii_kinds must be a list of kinds")
+    key_file = raw.get("key_file")
+    if key_file is not None and not isinstance(key_file, str):
+        raise ValueError("key_file must be a path")
+    return {"privacy": check_mode(mode.strip().lower()),
+            "pii_kinds": None if kinds is None else list(check_kinds(kinds)),
+            "encryption_key": read_key(key_file=key_file)}
 
 
 def load_maintenance() -> MaintenanceConfig:

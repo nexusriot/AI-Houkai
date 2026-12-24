@@ -1,8 +1,9 @@
-"""Every MCP tool called through the protocol layer.
+"""Every MCP tool, resource and prompt, used by a client over the protocol.
 
 The other tests call the tool functions, which says nothing about whether what
 they return can be sent: `wakeup` returned a method, and failed for every
-client while its tests passed.
+client while its tests passed. Here an SDK client talks to the server in
+JSON-RPC, as the 2025 protocol frames it and as the 2026 one does.
 """
 
 from __future__ import annotations
@@ -14,9 +15,16 @@ from pathlib import Path
 
 import pytest
 
-import ai_houkai.mcp_server.server as srv
+from mcp.client import Client
+from mcp.shared.exceptions import MCPError
 
-TOOLS = json.loads(Path(__file__).parents[1].joinpath("parity.json").read_text())["mcp_tools"]
+import ai_houkai.mcp_server.server as srv
+from ai_houkai.data import load
+
+PARITY = json.loads(Path(__file__).parents[1].joinpath("parity.json").read_text())
+TOOLS = PARITY["mcp_tools"]
+# "legacy" is the 2025 handshake and framing; "auto" settles on the newest.
+MODES = ("legacy", "auto")
 
 
 @pytest.fixture()
@@ -26,13 +34,19 @@ def call(tmp_path, monkeypatch):
     monkeypatch.setattr(srv, "_store", None)
     called: set[str] = set()
 
+    async def over_the_wire(tool: str, arguments: dict):
+        async with Client(srv.mcp, mode="legacy") as client:
+            return await client.call_tool(tool, arguments)
+
     def run(tool: str, **arguments):
         called.add(tool)
-        result = asyncio.run(srv.mcp.call_tool(tool, arguments))
-        if isinstance(result, tuple):       # (content, structured)
-            json.dumps(result[1])
-            return result[1].get("result", result[1])
-        text = [json.loads(c.text) for c in result]
+        result = asyncio.run(over_the_wire(tool, arguments))
+        assert not result.is_error, result.content
+        structured = result.structured_content
+        if structured is not None:
+            json.dumps(structured)
+            return structured.get("result", structured)
+        text = [json.loads(c.text) for c in result.content]
         return text[0] if len(text) == 1 else text
     run.called = called
     yield run
@@ -56,6 +70,9 @@ def test_every_tool_answers_over_the_wire(call, tmp_path):
                  "maintenance_tick", "purge_expired"):
         call(tool)
     call("feedback", ids=[a], signal="helpful")
+    gap = call("gap_open", question="Who owns the billing service?")["id"]
+    assert call("gap_list")["open"] == 1
+    assert call("gap_resolve", gap_id=gap, answer_id=a)["answered_by"] == a
     call("link", src_id=a, dst_id=b)
     assert call("neighbors", memory_id=b, direction="in")
     call("subgraph", memory_ids=[a])
@@ -96,5 +113,98 @@ def test_every_tool_answers_over_the_wire(call, tmp_path):
     call("import", path=archive)
     call("backup", path=str(tmp_path) + "/")
     call("forget", memory_id=a)
+    call("pii_scan")
+    call("compact_journal", keep_days=30)
+    call("erase_scope", owner_id="nobody")
     call("nuke", confirm="DELETE ALL")
     assert sorted(set(TOOLS) - call.called) == []
+
+
+@pytest.fixture()
+def seeded(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_HOUKAI_PATH", str(tmp_path / "chroma"))
+    monkeypatch.setenv("AI_HOUKAI_COLLECTION", "wire")
+    monkeypatch.setattr(srv, "_store", None)
+    store = srv.get_store()
+    mem = store.remember("The staging cluster runs in Frankfurt", pinned=True)
+    store.diary_write("scribe", "Moved the staging cluster today")
+    store.fact_assert("staging", "located_in", "Frankfurt")
+    yield mem.id
+    store.client.close()
+    srv._store = None
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_the_surface_a_client_is_shown(seeded, mode):
+    async def go():
+        async with Client(srv.mcp, mode=mode) as client:
+            assert (client.protocol_version >= "2026") == (mode == "auto")
+            assert client.server_capabilities.resources.subscribe is True
+            assert client.server_info.name == "AI-Houkai" and client.server_info.version
+            return (sorted(t.name for t in (await client.list_tools()).tools),
+                    sorted(str(r.uri) for r in (await client.list_resources()).resources),
+                    sorted(t.uri_template for t in
+                           (await client.list_resource_templates()).resource_templates),
+                    sorted(p.name for p in (await client.list_prompts()).prompts))
+    tools, resources, templates, prompts = asyncio.run(go())
+    assert tools == sorted(TOOLS)
+    assert resources == sorted(PARITY["mcp_resources"])
+    assert templates == sorted(PARITY["mcp_resource_templates"])
+    assert prompts == sorted(PARITY["mcp_prompts"])
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_every_resource_is_read_over_the_wire(seeded, mode):
+    addresses = [*PARITY["mcp_resources"], f"houkai://memory/{seeded}",
+                 "houkai://diary/scribe", "houkai://facts/staging"]
+    assert len(addresses) == len(PARITY["mcp_resources"]) + len(PARITY["mcp_resource_templates"])
+
+    async def go():
+        async with Client(srv.mcp, mode=mode) as client:
+            read = {}
+            for address in addresses:
+                [content] = (await client.read_resource(address)).contents
+                assert content.mime_type in ("text/markdown", "application/json")
+                read[address] = content.text
+            with pytest.raises(MCPError) as missing:
+                await client.read_resource("houkai://memory/nobody")
+            return read, missing.value
+    read, missing = asyncio.run(go())
+    assert all(text.strip() for text in read.values())
+    assert "Frankfurt" in read["houkai://pinned"] and "Frankfurt" in read["houkai://facts/staging"]
+    assert json.loads(read[f"houkai://memory/{seeded}"])["id"] == seeded
+    assert "nobody" in missing.message
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_every_prompt_is_rendered_over_the_wire(seeded, mode):
+    specs = load("mcp_prompts")
+    assert sorted(specs) == sorted(PARITY["mcp_prompts"])
+
+    async def go():
+        async with Client(srv.mcp, mode=mode) as client:
+            texts = {}
+            for name, spec in specs.items():
+                arguments = {a["name"]: "the staging move" for a in spec["arguments"]}
+                [message] = (await client.get_prompt(name, arguments)).messages
+                assert message.role == "user"
+                texts[name] = message.content.text
+            with pytest.raises(MCPError):
+                await client.get_prompt("recall-first", {"task": "x", "tsk": "y"})
+            return texts
+    texts = asyncio.run(go())
+    assert all("the staging move" in text for name, text in texts.items()
+               if specs[name]["arguments"])
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_refused_value_is_said_to_the_model(seeded, mode):
+    async def go():
+        async with Client(srv.mcp, mode=mode) as client:
+            bad = await client.call_tool("recall", {"query": "staging", "mode": "telepathy"})
+            good = await client.call_tool("recall", {"query": "staging", "k": 5})
+            return bad, good
+    bad, good = asyncio.run(go())
+    assert bad.is_error and "mode must be one of: semantic, hybrid" in bad.content[0].text
+    assert not good.is_error
+    assert seeded in [hit["id"] for hit in good.structured_content["result"]]

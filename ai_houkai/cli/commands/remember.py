@@ -38,6 +38,12 @@ def remember(
         None, "--ttl", help="Time-to-live in seconds; the memory expires after this."),
     expires_at: Optional[float] = typer.Option(
         None, "--expires-at", help="Absolute expiry as a Unix timestamp."),
+    valid_from: Optional[str] = typer.Option(
+        None, "--valid-from",
+        help="When this became true in the world (ISO date, epoch, or '7d' ago)."),
+    valid_until: Optional[str] = typer.Option(
+        None, "--valid-until",
+        help="When this stopped being true; see `recall --as-of`."),
     stdin: bool = typer.Option(False, "--stdin", help="Force reading text from stdin"),
     auto_importance: bool = typer.Option(
         False, "--auto-importance",
@@ -58,6 +64,7 @@ def remember(
         body = text
 
     mem_type = type or cfg.default_type
+    valid = (out.moment(valid_from, "--valid-from"), out.moment(valid_until, "--valid-until"))
     if importance is not None:
         imp = importance
     elif auto_importance or cfg.default_importance == "auto":
@@ -80,6 +87,8 @@ def remember(
                 pinned=pinned,
                 trust=trust,
                 idempotent=idempotent,
+                valid_from=valid[0],
+                valid_until=valid[1],
             )
     except ConflictError as e:
         # --on-conflict raise doing its job: the memory was NOT stored.

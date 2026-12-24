@@ -16,6 +16,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from ai_houkai import prometheus
 from ai_houkai.cli import output as out
 from ai_houkai.timeparse import parse_timestamp
 
@@ -196,6 +197,8 @@ def get_at(
 def metrics(
     ctx: typer.Context,
     json: bool = typer.Option(False, "--json", help="Emit raw JSON"),
+    prom: bool = typer.Option(False, "--prometheus",
+                              help="Emit the Prometheus text format"),
 ) -> None:
     """Show runtime op counters and recall latency for this process.
 
@@ -203,7 +206,11 @@ def metrics(
     zero, so this is mostly useful against a long-lived `houkai serve` via
     `GET /metrics`. Shown here for parity and for scripted one-shot checks.
     """
-    data = ctx.obj["store"].metrics()
+    store = ctx.obj["store"]
+    data = store.metrics()
+    if prom:
+        typer.echo(prometheus.render(data, quota=store.quota_status()), nl=False)
+        return
     if json:
         typer.echo(jsonlib.dumps(data, indent=2))
         return
@@ -219,6 +226,9 @@ def metrics(
     for key in ("count", "avg", "max", "p50", "p95", "p99"):
         if key in lat:
             table.add_row(f"recall_latency_ms.{key}", f"{lat[key]}")
+    for stage, spent in data.get("recall_stage_ms", {}).items():
+        table.add_row(f"recall_stage_ms.{stage}.avg", f"{spent['avg']}")
+        table.add_row(f"recall_stage_ms.{stage}.max", f"{spent['max']}")
     Console().print(table)
 
 

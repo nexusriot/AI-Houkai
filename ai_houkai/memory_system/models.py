@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -16,7 +17,7 @@ from typing import Any, Callable, Literal
 
 from .entities import SEPARATOR
 from .trust import TrustLevel
-from .validate import finite
+from .validate import encodable, finite
 
 MemoryType = Literal["episodic", "semantic", "procedural", "feedback"]
 
@@ -114,6 +115,7 @@ def _validate_tags(tags: list[str]) -> None:
       merely *contains* a space is ordinary and stays legal.
     """
     for t in tags:
+        encodable(t, "tag")
         if "," in t:
             raise ValueError(
                 f"tags must not contain commas — got {t!r} "
@@ -176,6 +178,14 @@ class HybridWeights:
     # ``polarity_weight``; 0.0 (default) disables the graph channel entirely so
     # scoring is byte-identical to before. See :meth:`MemoryStore._graph_spread`.
     graph:          float = 0.0
+    # How the graph term spreads: the share of a memory's relevance passed on
+    # to what it is linked with at each step, and how many steps are taken.
+    # Without effect while ``graph`` is 0. One long step, as measured on the
+    # multi-hop questions of the eval fixture: further steps hand the
+    # relevance on to memories two links away and blur whom it came from.
+    # (Through 0.45 these were fixed at 0.5 and 3.)
+    graph_damping:  float = 0.85
+    graph_iters:    int = 1
     # Overlap between the names in the query and those recorded on a memory.
     # 0.0 (default) disables the channel.
     entity:         float = 0.0
@@ -196,6 +206,11 @@ class HybridWeights:
         total = self.cosine + self.lexical + self.recency + self.importance
         if total <= 0:
             raise ValueError("HybridWeights: at least one weight must be > 0")
+        if not 0.0 <= self.graph_damping <= 1.0:
+            raise ValueError("HybridWeights: graph_damping must be between 0 and 1")
+        if isinstance(self.graph_iters, bool) or not isinstance(self.graph_iters, int) \
+                or not 1 <= self.graph_iters <= 50:
+            raise ValueError("HybridWeights: graph_iters must be a whole number from 1 to 50")
 
 
 @dataclass(frozen=True)
@@ -221,6 +236,11 @@ class ExpandSpec:
     # nominates, and what it points at has to be relevant itself.
     score_by: Literal["hop", "query"] = "hop"
 
+
+# The graph term at the weight measured to help where answers sit one link from
+# the memory a question matches (DESIGN.md §28). Not the default: it rests on
+# the links being good ones.
+GRAPH_WEIGHTS = HybridWeights(graph=0.15)
 
 # How source cards are used: they nominate their chunks, which are then ranked
 # on their own words. No gain was measured on the eval fixture, so nothing
@@ -317,12 +337,25 @@ class PackResult:
     fenced:            bool = False  # the block is wrapped in a content tag
     overhead_tokens:   int = 0       # header, notice and tags: not in used_tokens
     queries:           list[str] = field(default_factory=list)  # auto_context_pack only
+    # With surface_conflicts: the packed memories that contradict each other,
+    # and how many of those pairs the block says so about (the rest did not
+    # fit). None when it was not asked for.
+    conflicts:         "list[Conflict] | None" = None
+    conflicts_noted:   int = 0
 
     def __len__(self) -> int:
         return len(self.items)
 
     def ids(self) -> list[str]:
         return [p.memory.id for p in self.items]
+
+    def conflict_info(self) -> dict[str, Any]:
+        """What a response says about conflicts; nothing when not asked for."""
+        if self.conflicts is None:
+            return {}
+        return {"conflicts": [{"a": c.a.id, "b": c.b.id, "reason": c.reason,
+                               "similarity": c.similarity} for c in self.conflicts],
+                "conflicts_noted": self.conflicts_noted}
 
 
 @dataclass
@@ -357,6 +390,132 @@ class _ReadOnlyCollection:
         if name in self._WRITES:
             raise ReadOnlyError(_READ_ONLY_MESSAGE)
         return getattr(self._inner, name)
+
+
+SCOPE_FIELDS: tuple[str, ...] = ("owner_id", "agent_id", "session_id")
+
+
+class ScopeError(ValueError):
+    """A scope that cannot be used, or one that would leave the scope in force."""
+
+
+@dataclass(frozen=True)
+class Scope:
+    """Whose memories an operation may see and write: a user, an agent of
+    theirs, one session. ``""`` leaves that level open.
+
+    A read within a scope returns only rows that carry every value given, and
+    a write stamps them on the new row. A row without the fields, which is
+    every row written before they existed, belongs to no scope: it is seen
+    only by an unscoped read.
+    """
+    owner_id:   str = ""
+    agent_id:   str = ""
+    session_id: str = ""
+
+    def __post_init__(self) -> None:
+        for name in SCOPE_FIELDS:
+            value = getattr(self, name)
+            if not isinstance(value, str):
+                raise ScopeError(f"{name} must be a string — got {type(value).__name__}")
+            encodable(value, name)
+            if value != value.strip() or len(value) > 256 or any(c < " " for c in value):
+                raise ScopeError(
+                    f"{name} must be at most 256 characters, with no control "
+                    f"characters and no space at either end — got {value!r}")
+
+    def __bool__(self) -> bool:
+        return any(getattr(self, name) for name in SCOPE_FIELDS)
+
+    @classmethod
+    def of(cls, value: "Scope | Mapping[str, Any] | None") -> "Scope":
+        """*value* as a Scope; ``None`` and absent keys leave a level open."""
+        if value is None:
+            return cls()
+        if isinstance(value, Scope):
+            return value
+        if not isinstance(value, Mapping):
+            raise ScopeError(f"scope must be a Scope or a mapping — got {type(value).__name__}")
+        unknown = set(value) - set(SCOPE_FIELDS)
+        if unknown:
+            raise ScopeError(f"unknown scope field(s): {sorted(unknown)} "
+                             f"(allowed: {', '.join(SCOPE_FIELDS)})")
+        return cls(**{k: ("" if v is None else v) for k, v in value.items()})
+
+    @classmethod
+    def from_env(cls, environ: "Mapping[str, str] | None" = None) -> "Scope":
+        """The scope a process is given: ``AI_HOUKAI_OWNER_ID``,
+        ``AI_HOUKAI_AGENT_ID`` and ``AI_HOUKAI_SESSION_ID``."""
+        env = os.environ if environ is None else environ
+        return cls(**{name: env.get(f"AI_HOUKAI_{name.upper()}", "").strip()
+                      for name in SCOPE_FIELDS})
+
+    def as_dict(self) -> dict[str, str]:
+        """The levels that are set."""
+        return {name: getattr(self, name) for name in SCOPE_FIELDS if getattr(self, name)}
+
+    def narrowed(self, inner: "Scope") -> "Scope":
+        """This scope with the levels *inner* adds. A level set here cannot be
+        given another value: that would be a way out of the scope."""
+        merged = self.as_dict()
+        for name, value in inner.as_dict().items():
+            if merged.get(name, value) != value:
+                raise ScopeError(
+                    f"{name} is {merged[name]!r} here and cannot be changed to {value!r}")
+            merged[name] = value
+        return Scope(**merged)
+
+    def matches(self, row: "Mapping[str, Any] | Memory | None") -> bool:
+        """Whether *row* (a memory, its metadata or its snapshot) is inside."""
+        if row is None:
+            return not self
+        get = row.get if isinstance(row, Mapping) else lambda name: getattr(row, name, "")
+        return all((get(name) or "") == value for name, value in self.as_dict().items())
+
+    def where(self, where: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """*where* narrowed to this scope, as a Chroma clause."""
+        conditions = [{name: value} for name, value in self.as_dict().items()]
+        if where:
+            conditions.insert(0, where)
+        if len(conditions) <= 1:
+            return conditions[0] if conditions else None
+        return {"$and": conditions}
+
+
+class _ScopedCollection:
+    """A Chroma collection as one scope sees it.
+
+    Every read and delete is narrowed to the scope's rows here, at the one
+    place all store operations go through, so an operation added later cannot
+    forget to. Rows are stamped with the scope when they are built, so writes
+    pass through as they are.
+    """
+
+    def __init__(self, inner: Any, scope: Scope) -> None:
+        self._inner = inner
+        self._scope = scope
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def get(self, *args: Any, **kwargs: Any) -> Any:
+        if args:
+            kwargs["ids"] = args[0]
+        kwargs["where"] = self._scope.where(kwargs.get("where"))
+        return self._inner.get(**kwargs)
+
+    def query(self, **kwargs: Any) -> Any:
+        kwargs["where"] = self._scope.where(kwargs.get("where"))
+        return self._inner.query(**kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> Any:
+        if args:
+            kwargs["ids"] = args[0]
+        kwargs["where"] = self._scope.where(kwargs.get("where"))
+        return self._inner.delete(**kwargs)
+
+    def count(self) -> int:
+        return len(self._inner.get(where=self._scope.where(), include=[])["ids"])
 
 
 class ConflictError(Exception):
@@ -394,6 +553,8 @@ class ExportSummary:
     # False when the archive carries no vectors — either by request or because
     # the vector segment was unreadable and export degraded to text+metadata.
     vectors_included: bool = True
+    # Sealed with the store's key; only a store opened with that key reads it.
+    encrypted: bool = False
 
 
 @dataclass
@@ -474,6 +635,11 @@ class Memory:
     fb_pos:         float = 0.0
     fb_neg:         float = 0.0
     fb_at:          float = 0.0
+    # Whose this is (see Scope). All "" = nobody's in particular, which is also
+    # how a row written before the fields existed reads.
+    owner_id:       str = ""
+    agent_id:       str = ""
+    session_id:     str = ""
     # Who links here, as recorded when the row was read (see link_index.py).
     # Derived from the links of other rows, so it is neither written back with
     # this one, nor part of its snapshots, nor compared. ``inbound_overflow``:
@@ -493,6 +659,10 @@ class Memory:
         """How likely this is to help, from 0 to 1, by the feedback on it;
         0.5 without any."""
         return (self.fb_pos + 1.0) / (self.fb_pos + self.fb_neg + 2.0)
+
+    @property
+    def scope(self) -> Scope:
+        return Scope(self.owner_id, self.agent_id, self.session_id)
 
     def fact_fields(self) -> dict[str, str]:
         return {"fact_subject": self.fact_subject, "fact_predicate": self.fact_predicate,
@@ -526,6 +696,9 @@ class Memory:
             "fb_pos":        self.fb_pos,
             "fb_neg":        self.fb_neg,
             "fb_at":         self.fb_at,
+            # Only when set: an unscoped row is stored exactly as it was
+            # before scopes existed.
+            **self.scope.as_dict(),
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -559,6 +732,7 @@ class Memory:
             "fb_pos":        self.fb_pos,
             "fb_neg":        self.fb_neg,
             "fb_at":         self.fb_at,
+            **self.scope.as_dict(),
         }
 
     @classmethod
@@ -592,6 +766,9 @@ class Memory:
             fb_pos=float(d.get("fb_pos") or 0.0),
             fb_neg=float(d.get("fb_neg") or 0.0),
             fb_at=float(d.get("fb_at") or 0.0),
+            owner_id=str(d.get("owner_id") or ""),
+            agent_id=str(d.get("agent_id") or ""),
+            session_id=str(d.get("session_id") or ""),
         )
 
     @classmethod
@@ -635,6 +812,9 @@ class Memory:
             fb_pos=float(meta.get("fb_pos", 0.0)),
             fb_neg=float(meta.get("fb_neg", 0.0)),
             fb_at=float(meta.get("fb_at", 0.0)),
+            owner_id=str(meta.get("owner_id") or ""),
+            agent_id=str(meta.get("agent_id") or ""),
+            session_id=str(meta.get("session_id") or ""),
             inbound=parse_inbound(meta) if meta.get("links_in") else [],
             inbound_overflow=bool(meta.get("links_in_overflow", False)),
             stored_links=frozenset((lnk.to, lnk.rel) for lnk in links),

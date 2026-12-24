@@ -33,7 +33,7 @@ import platform
 import sys
 import textwrap
 import tempfile, shutil
-import importlib, importlib.util, types as _types
+import importlib, importlib.util
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -113,18 +113,6 @@ def verify() -> None:
     """Smoke-test: import the MCP server and call stats()."""
     print("\nVerifying MCP server…")
     try:
-        # Temporarily stub FastMCP so we don't need it installed for the check
-        mcp_mod = _types.ModuleType("mcp")
-        mcp_mod.server = _types.ModuleType("mcp.server")  # type: ignore
-        fastmcp = _types.ModuleType("mcp.server.fastmcp")
-        fastmcp.FastMCP = lambda name: _types.SimpleNamespace(  # type: ignore
-            tool=lambda fn=None, **kw: (lambda f: f) if fn is None else fn
-        )
-        mcp_mod.server.fastmcp = fastmcp  # type: ignore
-        sys.modules.setdefault("mcp", mcp_mod)
-        sys.modules.setdefault("mcp.server", mcp_mod.server)
-        sys.modules.setdefault("mcp.server.fastmcp", fastmcp)
-
         os.environ.setdefault("AI_HOUKAI_PATH", DEFAULT_MEMORY_PATH)
         spec = importlib.util.spec_from_file_location(
             "ai_houkai.mcp_server.server",

@@ -330,7 +330,7 @@ def test_mcp(make, monkeypatch):
     monkeypatch.setattr(mcp_server, "_store", store)
 
     def call(name, **arguments):
-        return asyncio.run(mcp_server.mcp.call_tool(name, arguments))[1]
+        return asyncio.run(mcp_server.mcp.call_tool(name, arguments)).structured_content
     assert call("remember", text="one")["stored"] is True
     call("remember", text="two")
     calls = {

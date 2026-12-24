@@ -48,10 +48,14 @@ from .store import (
     RebuildSummary,
     RememberItem,
     Reranker,
+    Scope,
     TrustLevel,
 )
 from .curation import TagRename, TrashEntry, Version
 from .autolinks import MAX_LINKS, MAX_PER_MEMORY
+from .corecall import MIN_COUNT
+from .journal import CompactSummary
+from .distill import MAX_FACTS
 from .cards import TopicsFn
 from .diary import CheckpointResult
 from .entities import EntityRegistry
@@ -109,8 +113,16 @@ class AsyncMemoryStore:
         quota_protect_types: Collection[str] = ("procedural",),
         quota_decay: Mapping[str, float] | None = None,
         feedback_log_queries: bool = False,
+        corecall: bool = False,
+        gap_threshold: float | None = None,
+        implicit_feedback: bool = False,
+        privacy: Literal["off", "tag", "redact"] = "off",
+        pii_kinds: Iterable[str] | None = None,
+        encryption_key: str | None = None,
+        scope: "Scope | Mapping[str, Any] | None" = None,
     ) -> None:
         self.sync = MemoryStore(
+            scope=scope,
             path=path,
             collection=collection,
             embedding_model=embedding_model,
@@ -138,6 +150,12 @@ class AsyncMemoryStore:
             quota_protect_types=quota_protect_types,
             quota_decay=quota_decay,
             feedback_log_queries=feedback_log_queries,
+            corecall=corecall,
+            gap_threshold=gap_threshold,
+            implicit_feedback=implicit_feedback,
+            privacy=privacy,
+            pii_kinds=pii_kinds,
+            encryption_key=encryption_key,
         )
         # Single thread: ChromaDB (SQLite) is not thread-safe under writes.
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="houkai")
@@ -221,7 +239,7 @@ class AsyncMemoryStore:
         self,
         items: "Iterable[str | RememberItem | Mapping[str, Any]]",
         *,
-        batch_size: int = 128,
+        batch_size: int = 256,
         on_conflict: Literal["ignore", "warn", "supersede"] | None = None,
         contradiction_fn: ConflictFn | None = None,
         idempotent: bool = False,
@@ -370,6 +388,7 @@ class AsyncMemoryStore:
         entity: str | None = None,
         context: int = 0,
         exclude_tags: Iterable[str] | None = None,
+        surface_conflicts: bool = False,
     ) -> PackResult:
         return await self.run(
             self.sync.recall_pack,
@@ -405,6 +424,7 @@ class AsyncMemoryStore:
             entity=entity,
             context=context,
             exclude_tags=exclude_tags,
+            surface_conflicts=surface_conflicts,
         )
 
     async def auto_context_pack(
@@ -448,9 +468,42 @@ class AsyncMemoryStore:
         )
 
     async def feedback(self, memory_ids: Iterable[str], signal: FeedbackSignal, *,
-                       weight: float = 1.0, query: str | None = None) -> list[Memory]:
+                       weight: float = 1.0, query: str | None = None,
+                       via: str | None = None) -> list[Memory]:
         """Record whether recalled memories helped — see MemoryStore.feedback."""
-        return await self.run(self.sync.feedback, memory_ids, signal, weight=weight, query=query)
+        return await self.run(self.sync.feedback, memory_ids, signal, weight=weight, query=query,
+                              via=via)
+
+    async def note_recall(self, query: str, memory_ids: Iterable[str]) -> None:
+        await self.run(self.sync.note_recall, query, memory_ids)
+
+    async def note_use(self, memory_ids: Iterable[str], how: str = "opened") -> int:
+        return await self.run(self.sync.note_use, memory_ids, how)
+
+    async def implicit_status(self) -> dict[str, Any]:
+        return await self.run(self.sync.implicit_status)
+
+    async def gap_open(self, question: str, *, tags: Iterable[str] = (),
+                       importance: float | None = None) -> tuple[Memory, bool]:
+        return await self.run(self.sync.gap_open, question, tags=tags, importance=importance)
+
+    async def gap_list(self, status: Literal["open", "resolved", "all"] = "open", *,
+                       limit: int = 50) -> list[Memory]:
+        return await self.run(self.sync.gap_list, status, limit=limit)
+
+    async def gap_resolve(self, gap_id: str, answer_id: str) -> Memory:
+        return await self.run(self.sync.gap_resolve, gap_id, answer_id)
+
+    async def gap_matches(self, text: str, *,
+                          threshold: float | None = None) -> list[tuple[Memory, float]]:
+        return await self.run(self.sync.gap_matches, text, threshold=threshold)
+
+    async def gap_status(self) -> dict[str, Any]:
+        return await self.run(self.sync.gap_status)
+
+    async def gap_replay(self, *, threshold: float | None = None,
+                         since: float | None = None) -> dict[str, Any]:
+        return await self.run(self.sync.gap_replay, threshold=threshold, since=since)
 
     async def feedback_status(self) -> dict[str, Any]:
         return await self.run(self.sync.feedback_status)
@@ -532,8 +585,10 @@ class AsyncMemoryStore:
     async def embedder_status(self) -> dict[str, Any]:
         return await self.run(self.sync.embedder_status)
 
-    async def readiness(self, *, cache_ttl: float = 0.0) -> dict[str, Any]:
-        return await self.run(self.sync.readiness, cache_ttl=cache_ttl)
+    async def readiness(self, *, cache_ttl: float = 0.0, deadline: float | None = None,
+                        failure_ttl: float = 0.0) -> dict[str, Any]:
+        return await self.run(self.sync.readiness, cache_ttl=cache_ttl,
+                              deadline=deadline, failure_ttl=failure_ttl)
 
     async def link(self, src_id: str, dst_id: str, rel: str = "related") -> None:
         await self.run(self.sync.link, src_id, dst_id, rel)
@@ -603,6 +658,7 @@ class AsyncMemoryStore:
         types: Iterable[MemoryType] | None = None,
         tags: Iterable[str] | None = None,
         since: float | None = None,
+        encrypt: bool | None = None,
     ) -> ExportSummary:
         return await self.run(
             self.sync.export,
@@ -612,6 +668,7 @@ class AsyncMemoryStore:
             types=types,
             tags=tags,
             since=since,
+            encrypt=encrypt,
         )
 
     async def backup(
@@ -644,7 +701,7 @@ class AsyncMemoryStore:
     async def rebuild_vectors(
         self,
         *,
-        batch_size: int = 128,
+        batch_size: int = 256,
         backup_path: str | None = None,
     ) -> RebuildSummary:
         return await self.run(
@@ -661,6 +718,7 @@ class AsyncMemoryStore:
         regenerate_vectors: bool = False,
         dry_run: bool = False,
         evict: bool = False,
+        key: str | None = None,
     ) -> ImportSummary:
         return await self.run(
             self.sync.import_,
@@ -669,6 +727,7 @@ class AsyncMemoryStore:
             regenerate_vectors=regenerate_vectors,
             dry_run=dry_run,
             evict=evict,
+            key=key,
         )
 
     async def eviction_plan(self, until: int | None = None, *,
@@ -752,7 +811,7 @@ class AsyncMemoryStore:
         classify: bool = False,
         on_stale: StalePolicy = "trash",
         restore_missing: bool = False,
-        batch_size: int = 128,
+        batch_size: int = 256,
         dry_run: bool = False,
         max_chunks: int | None = None,
         card: bool = False,
@@ -772,7 +831,7 @@ class AsyncMemoryStore:
         classify: bool = False,
         on_stale: StalePolicy = "trash",
         restore_missing: bool = False,
-        batch_size: int = 128,
+        batch_size: int = 256,
         dry_run: bool = False,
         max_chunks: int | None = None,
         card: bool = False,
@@ -874,5 +933,46 @@ class AsyncMemoryStore:
                               force: bool = False) -> dict[str, Any]:
         return await self.run(self.sync.apply_autolinks, plan, force=force)
 
-    async def prune_autolinks(self, *, apply: bool = False) -> dict[str, Any]:
-        return await self.run(self.sync.prune_autolinks, apply=apply)
+    async def prune_autolinks(self, *, apply: bool = False,
+                              corecall: bool = False) -> dict[str, Any]:
+        return await self.run(self.sync.prune_autolinks, apply=apply, corecall=corecall)
+
+    async def distill_turns(self, turns: Iterable[Any], model: LLM, *, apply: bool = False,
+                            judge: bool = False, type: str = "semantic",
+                            tags: Iterable[str] = (), importance: float | None = None,
+                            source: str | None = None, trust: str = "reported",
+                            max_facts: int = MAX_FACTS) -> dict[str, Any]:
+        return await self.run(self.sync.distill_turns, turns, model, apply=apply, judge=judge,
+                              type=type, tags=tags, importance=importance, source=source,
+                              trust=trust, max_facts=max_facts)
+
+    async def apply_distill(self, plan: Mapping[str, Any]) -> dict[str, Any]:
+        return await self.run(self.sync.apply_distill, plan)
+
+    async def pii_scan(self, *, limit: int = 50,
+                       kinds: Iterable[str] | None = None) -> dict[str, Any]:
+        return await self.run(self.sync.pii_scan, limit=limit, kinds=kinds)
+
+    async def erase_scope(self, scope: "Scope | Mapping[str, Any]", *, apply: bool = False,
+                          verify: bool = True) -> dict[str, Any]:
+        """Erase one scope everywhere — see MemoryStore.erase_scope."""
+        return await self.run(self.sync.erase_scope, scope, apply=apply, verify=verify)
+
+    async def compact_journal(self, *, keep_days: float = 30.0,
+                              before: float | None = None) -> CompactSummary:
+        return await self.run(self.sync.compact_journal, keep_days=keep_days, before=before)
+
+    async def encrypt_journal(self, *, decrypt: bool = False) -> int:
+        return await self.run(self.sync.encrypt_journal, decrypt=decrypt)
+
+    async def corecall_stats(self) -> dict[str, Any]:
+        return await self.run(self.sync.corecall_stats)
+
+    async def plan_corecall_links(self, *, min_count: int = MIN_COUNT,
+                                  max_links: int = MAX_LINKS,
+                                  max_per_memory: int = MAX_PER_MEMORY) -> dict[str, Any]:
+        return await self.run(self.sync.plan_corecall_links, min_count=min_count,
+                              max_links=max_links, max_per_memory=max_per_memory)
+
+    async def apply_corecall_links(self, plan: Mapping[str, Any]) -> dict[str, Any]:
+        return await self.run(self.sync.apply_corecall_links, plan)

@@ -225,3 +225,246 @@ event5|procedural|architecture|5|0.5|A service may not read another service's ta
 mail1|semantic|notifications|44|0.5|Tracking emails are sent through Postmark and text messages through Twilio.
 mail2|episodic|notifications|17|0.5|Gmail put our tracking emails in spam because the DKIM record was missing.
 mail3|procedural|notifications|6|0.4|Send at most three messages per parcel, whatever the carrier reports.
+# --- Tier 1: identifiers, linked answers, dated series, changed decisions ---
+code4012|semantic|errors|60|0.5|Error KES-4012 means the carrier rejected the label because the postcode failed validation.
+code4013|semantic|errors|61|0.5|Error KES-4013 means the carrier rejected the label because the declared weight was zero.
+code4021|semantic|errors|62|0.5|Error KES-4021 means the label was requested for a service the merchant has not enabled.
+code4022|semantic|errors|63|0.5|Error KES-4022 means the label was requested twice with the same idempotency key and a different body.
+code4031|semantic|errors|64|0.5|Error KES-4031 means the pickup window had already closed when the booking was sent.
+code4032|semantic|errors|65|0.5|Error KES-4032 means the pickup address is outside the area the carrier collects from.
+code4044|semantic|errors|66|0.5|Error KES-4044 means the tracking number is not known to the carrier yet.
+code4051|semantic|errors|67|0.5|Error KES-4051 means the customs declaration is missing a tariff code.
+code4052|semantic|errors|68|0.5|Error KES-4052 means the customs value is above the limit for the simplified procedure.
+code4107|semantic|errors|69|0.5|Error KES-4107 means the webhook endpoint answered with a redirect, which is not followed.
+code4108|semantic|errors|70|0.5|Error KES-4108 means the webhook endpoint took longer than ten seconds to answer.
+code4203|semantic|errors|71|0.5|Error KES-4203 means the merchant account is suspended for unpaid invoices.
+code4204|semantic|errors|72|0.5|Error KES-4204 means the merchant has used up the monthly label allowance of the plan.
+code4310|semantic|errors|73|0.5|Error KES-4310 means the parcel dimensions exceed what the chosen locker size accepts.
+code4311|semantic|errors|74|0.5|Error KES-4311 means the chosen locker is full and no neighbouring locker was offered.
+code4402|semantic|errors|75|0.5|Error KES-4402 means the return label was requested after the return period ended.
+cfg_labels_max_batch|semantic|config|45|0.5|The setting labels.max_batch defaults to 200 and caps how many labels one print job holds.
+cfg_labels_reprint_window_h|semantic|config|46|0.5|The setting labels.reprint_window_h defaults to 48 and is how long a label can be printed again without a new charge.
+cfg_tracking_poll_interval_s|semantic|config|47|0.5|The setting tracking.poll_interval_s defaults to 900 and is how often a carrier without webhooks is asked for events.
+cfg_tracking_stale_after_d|semantic|config|48|0.5|The setting tracking.stale_after_d defaults to 14 and marks a parcel as lost in transit when nothing has been heard.
+cfg_webhook_retry_backoff_ms|semantic|config|49|0.5|The setting webhook.retry_backoff_ms defaults to 2000 and is the first wait before a failed delivery is tried again.
+cfg_webhook_max_attempts|semantic|config|50|0.5|The setting webhook.max_attempts defaults to 8 and is how many times a delivery is tried before it is parked.
+cfg_auth_session_idle_min|semantic|config|51|0.5|The setting auth.session_idle_min defaults to 30 and signs a dashboard user out after that long without activity.
+cfg_auth_lockout_threshold|semantic|config|52|0.5|The setting auth.lockout_threshold defaults to 5 and is the number of wrong passwords before an account is locked.
+cfg_billing_grace_days|semantic|config|53|0.5|The setting billing.grace_days defaults to 10 and is how long an unpaid invoice is tolerated before suspension.
+cfg_billing_rounding_mode|semantic|config|54|0.5|The setting billing.rounding_mode defaults to half-even and decides how fractions of a cent are rounded on invoices.
+cfg_search_reindex_chunk|semantic|config|55|0.5|The setting search.reindex_chunk defaults to 5000 and is how many documents one reindex step moves.
+cfg_export_max_rows|semantic|config|56|0.5|The setting export.max_rows defaults to 250000 and is the largest report a merchant can download in one file.
+ops1183|episodic|tickets|30|0.4|OPS-1183 tracked moving the scanner fleet to the new wireless network; closed in week 14.
+ops1190|episodic|tickets|33|0.4|OPS-1190 tracked replacing the label printers at the Gdansk hub; waiting for delivery of the last two.
+ops1204|episodic|tickets|36|0.4|OPS-1204 tracked the duplicate tracking emails sent to Danish recipients; fixed by a dedupe key.
+ops1217|episodic|tickets|39|0.4|OPS-1217 tracked raising the API rate limit for the three largest merchants; approved by finance.
+ops1226|episodic|tickets|42|0.4|OPS-1226 tracked the audit of who can read recipient addresses; found two stale service accounts.
+ops1231|episodic|tickets|45|0.4|OPS-1231 tracked archiving tracking events older than two years; blocked on the legal review.
+ops1245|episodic|tickets|48|0.4|OPS-1245 tracked the slow nightly invoice run; solved by an index on the billing period.
+ops1252|episodic|tickets|51|0.4|OPS-1252 tracked translating the returns portal into Czech; delivered with the autumn release.
+ops1260|episodic|tickets|54|0.4|OPS-1260 tracked retiring the old FTP drop for carrier manifests; two carriers still depend on it.
+ops1274|episodic|tickets|57|0.4|OPS-1274 tracked the courier app crash on devices with a small screen; fixed in build 3.9.2.
+ops1288|episodic|tickets|60|0.4|OPS-1288 tracked moving secrets out of the deployment repository; done except for the staging keys.
+ops1293|episodic|tickets|63|0.4|OPS-1293 tracked the wrong weekday shown on pickup confirmations; caused by a time zone default.
+thing_kst_db_07|semantic|inventory|50|0.5|kst-db-07 is the read replica that serves the merchant dashboard.
+thing_kst_db_09|semantic|inventory|51|0.5|kst-db-09 is the read replica kept three hours behind for accident recovery.
+thing_kst_mq_02|semantic|inventory|52|0.5|kst-mq-02 is the broker node that holds the dead-letter queues.
+thing_kst_edge_11|semantic|inventory|53|0.5|kst-edge-11 is the ingress node in the Frankfurt zone that terminates TLS.
+thing_kst_batch_04|semantic|inventory|54|0.5|kst-batch-04 is the worker that builds the nightly carrier manifests.
+thing_zt411|semantic|inventory|55|0.5|ZT411 is the label printer model used at every hub since the refit.
+thing_zd621|semantic|inventory|56|0.5|ZD621 is the desktop label printer model issued to small pickup shops.
+thing_tc52x|semantic|inventory|57|0.5|TC52x is the handheld scanner model the couriers carry.
+thing_rfc_0042|semantic|inventory|58|0.5|RFC-0042 proposed splitting tracking events into their own database.
+thing_rfc_0057|semantic|inventory|59|0.5|RFC-0057 proposed charging for label reprints after the free window.
+hop0h|semantic|multihop|25|0.5|The returns portal showed blank pages to German merchants for a whole morning.|related=hop0t
+hop0t|semantic|multihop|25|0.5|Pinning the template renderer to version 4.2 and clearing the edge cache ended it.
+hop1h|semantic|multihop|26|0.5|Couriers in Lyon could not sign in to the app after the spring update.|related=hop1t
+hop1t|semantic|multihop|26|0.5|Rolling the certificate bundle back on the gateway let them in again within the hour.
+hop2h|semantic|multihop|27|0.5|The nightly manifest for PostNord arrived empty three nights in a row.|related=hop2t
+hop2t|semantic|multihop|27|0.5|A cron expression had been written in local time; switching it to UTC cured it.
+hop3h|semantic|multihop|28|0.5|Merchants complained that invoice PDFs showed the wrong company address.|related=hop3t
+hop3t|semantic|multihop|28|0.5|The letterhead was read from a cache that never expired; a seven day lifetime was added.
+hop4h|semantic|multihop|29|0.5|Parcels for the Canary Islands were being routed through the Madrid hub twice.|related=hop4t
+hop4t|semantic|multihop|29|0.5|A duplicated rule in the sorting table was removed and the table now refuses duplicates.
+hop5h|semantic|multihop|30|0.5|The warehouse dashboard froze every day shortly after noon.|related=hop5t
+hop5t|semantic|multihop|30|0.5|A report that locked the whole shipments table was moved to the three-hour-delayed copy.
+hop6h|semantic|multihop|31|0.5|Recipients in Norway got their delivery text messages in Swedish.|related=hop6t
+hop6t|semantic|multihop|31|0.5|The language was taken from the sender's country; it now comes from the phone prefix.
+hop7h|semantic|multihop|32|0.5|Bulk label requests of more than a thousand parcels timed out.|related=hop7t
+hop7t|semantic|multihop|32|0.5|They are now cut into pages of two hundred and stitched together on the way back.
+hop8h|semantic|multihop|33|0.5|The address autocomplete suggested streets from the wrong city.|related=hop8t
+hop8t|semantic|multihop|33|0.5|Results are now biased to a twenty kilometre circle around the typed postcode.
+hop9h|semantic|multihop|34|0.5|Scanned signatures were sometimes attached to the neighbouring parcel.|related=hop9t
+hop9t|semantic|multihop|34|0.5|Each capture now carries the barcode it was taken for, and a mismatch is refused.
+hop10h|semantic|multihop|35|0.5|We chose a managed Postgres service over running our own.|derived_from=hop10t
+hop10t|semantic|multihop|35|0.5|Nobody on the team wanted to be woken for a failed disk, and the price gap was small.
+hop11h|semantic|multihop|36|0.5|The mobile team settled on a single codebase for both phone platforms.|derived_from=hop11t
+hop11t|semantic|multihop|36|0.5|Two native apps had drifted apart: the scanner screen had four behaviours between them.
+hop12h|semantic|multihop|37|0.5|Tracking pages are rendered on the server, not in the browser.|derived_from=hop12t
+hop12t|semantic|multihop|37|0.5|A third of recipients open the link on old handsets where the script bundle took nine seconds.
+hop13h|semantic|multihop|38|0.5|We stopped offering same-day delivery in rural postcodes.|derived_from=hop13t
+hop13t|semantic|multihop|38|0.5|Each such parcel lost eleven euros on average once the empty return leg was counted.
+hop14h|semantic|multihop|39|0.5|Merchant passwords must now be at least fourteen characters.|derived_from=hop14t
+hop14t|semantic|multihop|39|0.5|The penetration test recovered a third of the old hashes in an afternoon.
+hop15h|semantic|multihop|40|0.5|The public API no longer accepts XML.|derived_from=hop15t
+hop15t|semantic|multihop|40|0.5|Four clients used it, and each of its three parsers had needed a security patch that year.
+hop16h|semantic|multihop|41|0.5|Support moved from email to a ticket form inside the dashboard.|derived_from=hop16t
+hop16t|semantic|multihop|41|0.5|Half of all messages lacked the account number and needed a reply just to ask for it.
+hop17h|semantic|multihop|42|0.5|Warehouse shifts were changed to start at six.|derived_from=hop17t
+hop17t|semantic|multihop|42|0.5|The first carrier trucks leave at nine and sorting a full night's intake takes three hours.
+hop18h|semantic|multihop|43|0.5|We keep carrier contracts in the legal vault, not in the wiki.|derived_from=hop18t
+hop18t|semantic|multihop|43|0.5|A contractor with wiki access once quoted our negotiated prices to a competitor.
+hop19h|semantic|multihop|44|0.5|The loyalty programme for merchants was shelved.|derived_from=hop19t
+hop19t|semantic|multihop|44|0.5|Interviews showed they wanted fewer failed deliveries far more than points or badges.
+hop20h|semantic|multihop|45|0.5|Onboarding a new warehouse hub follows a fixed checklist.|refines=hop20t
+hop20t|semantic|multihop|45|0.5|Step three is a dry run with two hundred dummy parcels before any real freight is accepted.
+hop21h|semantic|multihop|46|0.5|Closing the books at month end is done by the finance pair on duty.|refines=hop21t
+hop21t|semantic|multihop|46|0.5|Carrier surcharges must be reconciled first, because they arrive up to nine days late.
+hop22h|semantic|multihop|47|0.5|Granting production access goes through the access board.|refines=hop22t
+hop22t|semantic|multihop|47|0.5|It lapses by itself after thirty days and has to be asked for again.
+hop23h|semantic|multihop|48|0.5|A merchant offboarding ends with a data handover.|refines=hop23t
+hop23t|semantic|multihop|48|0.5|The archive is a zip of CSV files, encrypted to a key the customer supplies.
+hop24h|semantic|multihop|49|0.5|New engineers shadow the on-call for their first fortnight.|refines=hop24t
+hop24t|semantic|multihop|49|0.5|They take the pager themselves only after closing two practice incidents in the sandbox.
+hop25h|semantic|multihop|50|0.5|Price changes for merchants are announced in advance.|refines=hop25t
+hop25t|semantic|multihop|50|0.5|The notice is sixty days, sent by post as well as by email to the billing contact.
+hop26h|semantic|multihop|51|0.5|Lost parcel claims are handled by the claims desk.|refines=hop26t
+hop26t|semantic|multihop|51|0.5|Anything under fifty euros is paid without investigation to save the handling cost.
+hop27h|semantic|multihop|52|0.5|Hazardous shipments need a separate booking flow.|refines=hop27t
+hop27t|semantic|multihop|52|0.5|The driver must be shown the safety sheet on the handheld before the parcel can be scanned out.
+hop28h|semantic|multihop|53|0.5|The quarterly security review covers every internet-facing service.|refines=hop28t
+hop28t|semantic|multihop|53|0.5|Its findings are graded, and a red one freezes feature work on that service until fixed.
+hop29h|semantic|multihop|54|0.5|Refunds to merchants are batched weekly.|refines=hop29t
+hop29t|semantic|multihop|54|0.5|The cut-off is Wednesday noon, and the bank file goes out on Thursday morning.
+hop30h|semantic|multihop|55|0.5|Some carriers still need a paper manifest.|example_of=hop30t
+hop30t|semantic|multihop|55|0.5|The ferry operator to Gotland will not load a van without a stamped sheet.
+hop31h|semantic|multihop|56|0.5|A few merchants have negotiated custom tracking pages.|example_of=hop31t
+hop31t|semantic|multihop|56|0.5|The furniture seller from Aarhus shows an assembly video once the van is ten stops away.
+hop32h|semantic|multihop|57|0.5|Certain postcodes are served on fixed weekdays only.|example_of=hop32t
+hop32t|semantic|multihop|57|0.5|The islands off Split get a van on Tuesdays and Fridays, weather permitting.
+hop33h|semantic|multihop|58|0.5|We have had outages caused by a third party.|example_of=hop33t
+hop33t|semantic|multihop|58|0.5|When the address validation vendor changed a field name, checkout failed for forty minutes.
+hop34h|semantic|multihop|59|0.5|Some integrations are kept alive for a single customer.|example_of=hop34t
+hop34t|semantic|multihop|59|0.5|The fax bridge exists only for the hospital pharmacy in Graz.
+hop35h|semantic|multihop|60|0.5|Several cost savings came from small changes.|example_of=hop35t
+hop35t|semantic|multihop|60|0.5|Printing labels two to a sheet at the Lodz hub cut paper spend by a third.
+hop36h|semantic|multihop|61|0.5|Recipient complaints sometimes reveal a product gap.|example_of=hop36t
+hop36t|semantic|multihop|61|0.5|A blind user could not tell which locker door had opened; the door now beeps.
+hop37h|semantic|multihop|62|0.5|There are parcels we refuse to carry.|example_of=hop37t
+hop37t|semantic|multihop|62|0.5|Live bees were turned away in May after a box split open in the sorting hall.
+hop38h|semantic|multihop|63|0.5|A handful of reports are produced by hand.|example_of=hop38t
+hop38t|semantic|multihop|63|0.5|The customs summary for the Swiss authorities is typed from three exports every quarter.
+hop39h|semantic|multihop|64|0.5|Some alerts are deliberately silenced at night.|example_of=hop39t
+hop39t|semantic|multihop|64|0.5|Low toner on a hub printer waits until the morning shift arrives.
+hop40h|semantic|multihop|65|0.5|The pricing calculator gave different totals in the dashboard and the API.|related=hop40t
+hop40t|semantic|multihop|65|0.5|Both now call one shared library; before, the dashboard rounded each line and the API the sum.
+hop41h|semantic|multihop|66|0.5|Label printing stalled whenever a hub lost its internet link.|related=hop41t
+hop41t|semantic|multihop|66|0.5|Each hub now keeps a local queue that holds four hours of jobs and drains when the link returns.
+hop42h|semantic|multihop|67|0.5|Photos of damaged parcels filled the storage bucket in two months.|related=hop42t
+hop42t|semantic|multihop|67|0.5|They are shrunk to a thousand pixels on upload and removed a year after the claim closes.
+hop43h|semantic|multihop|68|0.5|The merchant import tool silently skipped rows with unusual characters.|related=hop43t
+hop43t|semantic|multihop|68|0.5|It now reports every skipped line with its number and offers them as a download.
+hop44h|semantic|multihop|69|0.5|Search in the dashboard could not find parcels by recipient surname.|related=hop44t
+hop44t|semantic|multihop|69|0.5|Names are now indexed without accents and matched from the start of any word.
+hop45h|semantic|multihop|70|0.5|Two hubs reported the same parcel as received.|related=hop45t
+hop45t|semantic|multihop|70|0.5|A scan now needs the hub's own shift token, so a replayed message is thrown away.
+hop46h|semantic|multihop|71|0.5|Password reset emails took up to twenty minutes.|related=hop46t
+hop46t|semantic|multihop|71|0.5|They were sharing a queue with marketing sends and now have their own, with priority.
+hop47h|semantic|multihop|72|0.5|The carrier comparison page showed prices from the previous year.|related=hop47t
+hop47t|semantic|multihop|72|0.5|Tariffs are loaded from the contracts table at each request instead of from a yearly file.
+hop48h|semantic|multihop|73|0.5|Drivers were sent to closed pickup shops on public holidays.|related=hop48t
+hop48t|semantic|multihop|73|0.5|Opening hours now come with a holiday calendar per region that shop owners can edit.
+hop49h|semantic|multihop|74|0.5|Exported reports opened as gibberish in spreadsheet programs.|related=hop49t
+hop49t|semantic|multihop|74|0.5|A byte order mark is written first, and the separator follows the account's locale.
+hop50h|semantic|multihop|75|0.5|We decided against building our own route planner.|derived_from=hop50t
+hop50t|semantic|multihop|75|0.5|The licensed one already handled ferry timetables and low bridges, which took its makers years.
+hop51h|semantic|multihop|76|0.5|Recipients can no longer change the delivery address after dispatch.|derived_from=hop51t
+hop51t|semantic|multihop|76|0.5|Fraudsters had been redirecting phones and laptops to empty flats.
+hop52h|semantic|multihop|77|0.5|The analytics warehouse is refreshed hourly instead of live.|derived_from=hop52t
+hop52t|semantic|multihop|77|0.5|Streaming every scan had tripled the bill for a dashboard looked at twice a day.
+hop53h|semantic|multihop|78|0.5|Customer support does not have a delete button for accounts.|derived_from=hop53t
+hop53t|semantic|multihop|78|0.5|One mis-click had removed a merchant with nine thousand open shipments.
+hop54h|semantic|multihop|79|0.5|We publish our uptime figures every month.|derived_from=hop54t
+hop54t|semantic|multihop|79|0.5|Two large prospects had asked for them in tenders and we had nothing to show.
+hop55h|semantic|multihop|80|0.5|Returning a parcel from a locker follows the locker procedure.|refines=hop55t
+hop55t|semantic|multihop|80|0.5|The code on the screen is valid for ten minutes and a second one needs a new request.
+hop56h|semantic|multihop|81|0.5|Changing a merchant's plan mid-month is allowed.|refines=hop56t
+hop56t|semantic|multihop|81|0.5|The difference is charged by the day, and a downgrade only starts with the next invoice.
+hop57h|semantic|multihop|82|0.5|Every data export request from a recipient gets a formal answer.|refines=hop57t
+hop57t|semantic|multihop|82|0.5|The deadline is thirty days and the reply is checked by the privacy officer before sending.
+hop58h|semantic|multihop|83|0.5|Hub managers can order extra vans for a peak day.|refines=hop58t
+hop58t|semantic|multihop|83|0.5|The order has to be in by four in the afternoon two days before, or the carrier may decline.
+hop59h|semantic|multihop|84|0.5|An engineer leaving the company goes through an exit list.|refines=hop59t
+hop59t|semantic|multihop|84|0.5|Their signing keys are revoked the same day and shared passwords are rotated within the week.
+ser_backlog31|episodic|reports|52|0.4|The label backlog at the Gdansk hub stood at 4100 parcels in the week 31 report.
+ser_backlog32|episodic|reports|45|0.4|The label backlog at the Gdansk hub stood at 3650 parcels in the week 32 report.
+ser_backlog33|episodic|reports|38|0.4|The label backlog at the Gdansk hub stood at 3900 parcels in the week 33 report.
+ser_backlog34|episodic|reports|31|0.4|The label backlog at the Gdansk hub stood at 2800 parcels in the week 34 report.
+ser_backlog35|episodic|reports|24|0.4|The label backlog at the Gdansk hub stood at 2150 parcels in the week 35 report.
+ser_backlog36|episodic|reports|17|0.4|The label backlog at the Gdansk hub stood at 1700 parcels in the week 36 report.
+ser_backlog37|episodic|reports|10|0.4|The label backlog at the Gdansk hub stood at 900 parcels in the week 37 report.
+ser_backlog38|episodic|reports|3|0.4|The label backlog at the Gdansk hub stood at 400 parcels in the week 38 report.
+ser_ontime31|episodic|reports|52|0.4|The on-time delivery rate was 91.2 percent in the week 31 report.
+ser_ontime32|episodic|reports|45|0.4|The on-time delivery rate was 90.4 percent in the week 32 report.
+ser_ontime33|episodic|reports|38|0.4|The on-time delivery rate was 92.8 percent in the week 33 report.
+ser_ontime34|episodic|reports|31|0.4|The on-time delivery rate was 93.1 percent in the week 34 report.
+ser_ontime35|episodic|reports|24|0.4|The on-time delivery rate was 92.2 percent in the week 35 report.
+ser_ontime36|episodic|reports|17|0.4|The on-time delivery rate was 94.0 percent in the week 36 report.
+ser_ontime37|episodic|reports|10|0.4|The on-time delivery rate was 94.6 percent in the week 37 report.
+ser_ontime38|episodic|reports|3|0.4|The on-time delivery rate was 95.3 percent in the week 38 report.
+ser_queue31|episodic|reports|52|0.4|The support ticket queue held 310 open tickets in the week 31 report.
+ser_queue32|episodic|reports|45|0.4|The support ticket queue held 295 open tickets in the week 32 report.
+ser_queue33|episodic|reports|38|0.4|The support ticket queue held 340 open tickets in the week 33 report.
+ser_queue34|episodic|reports|31|0.4|The support ticket queue held 380 open tickets in the week 34 report.
+ser_queue35|episodic|reports|24|0.4|The support ticket queue held 290 open tickets in the week 35 report.
+ser_queue36|episodic|reports|17|0.4|The support ticket queue held 240 open tickets in the week 36 report.
+ser_queue37|episodic|reports|10|0.4|The support ticket queue held 205 open tickets in the week 37 report.
+ser_queue38|episodic|reports|3|0.4|The support ticket queue held 180 open tickets in the week 38 report.
+ser_cloud31|episodic|reports|52|0.4|Weekly cloud spend came to 18400 euros in the week 31 report.
+ser_cloud32|episodic|reports|45|0.4|Weekly cloud spend came to 18900 euros in the week 32 report.
+ser_cloud33|episodic|reports|38|0.4|Weekly cloud spend came to 21300 euros in the week 33 report.
+ser_cloud34|episodic|reports|31|0.4|Weekly cloud spend came to 20100 euros in the week 34 report.
+ser_cloud35|episodic|reports|24|0.4|Weekly cloud spend came to 19500 euros in the week 35 report.
+ser_cloud36|episodic|reports|17|0.4|Weekly cloud spend came to 17800 euros in the week 36 report.
+ser_cloud37|episodic|reports|10|0.4|Weekly cloud spend came to 17200 euros in the week 37 report.
+ser_cloud38|episodic|reports|3|0.4|Weekly cloud spend came to 16900 euros in the week 38 report.
+ser_crash31|episodic|reports|52|0.4|The courier app crash rate was 1.8 percent of sessions in the week 31 report.
+ser_crash32|episodic|reports|45|0.4|The courier app crash rate was 1.6 percent of sessions in the week 32 report.
+ser_crash33|episodic|reports|38|0.4|The courier app crash rate was 2.4 percent of sessions in the week 33 report.
+ser_crash34|episodic|reports|31|0.4|The courier app crash rate was 1.1 percent of sessions in the week 34 report.
+ser_crash35|episodic|reports|24|0.4|The courier app crash rate was 0.9 percent of sessions in the week 35 report.
+ser_crash36|episodic|reports|17|0.4|The courier app crash rate was 0.7 percent of sessions in the week 36 report.
+ser_crash37|episodic|reports|10|0.4|The courier app crash rate was 0.6 percent of sessions in the week 37 report.
+ser_crash38|episodic|reports|3|0.4|The courier app crash rate was 0.4 percent of sessions in the week 38 report.
+ser_lost31|episodic|reports|52|0.4|Parcels lost in transit numbered 62 in the week 31 report.
+ser_lost32|episodic|reports|45|0.4|Parcels lost in transit numbered 58 in the week 32 report.
+ser_lost33|episodic|reports|38|0.4|Parcels lost in transit numbered 71 in the week 33 report.
+ser_lost34|episodic|reports|31|0.4|Parcels lost in transit numbered 49 in the week 34 report.
+ser_lost35|episodic|reports|24|0.4|Parcels lost in transit numbered 44 in the week 35 report.
+ser_lost36|episodic|reports|17|0.4|Parcels lost in transit numbered 40 in the week 36 report.
+ser_lost37|episodic|reports|10|0.4|Parcels lost in transit numbered 37 in the week 37 report.
+ser_lost38|episodic|reports|3|0.4|Parcels lost in transit numbered 31 in the week 38 report.
+chg_oncall0|semantic|decisions|400|0.5|On-call shifts last one week, handed over on Monday morning.
+chg_oncall1|semantic|decisions|150|0.5|On-call shifts were shortened to four days after the winter burnout survey.
+chg_oncall2|semantic|decisions|12|0.5|On-call shifts are now three days, with a half-day overlap for the handover.
+chg_standup0|semantic|decisions|380|0.5|The daily stand-up is at nine thirty in the main room.
+chg_standup1|semantic|decisions|140|0.5|The daily stand-up moved to ten fifteen so the Lisbon office can join.
+chg_standup2|semantic|decisions|9|0.5|The daily stand-up is now written in the team channel before eleven; nobody meets.
+chg_browser0|semantic|decisions|500|0.5|The dashboard supports the last four versions of every major browser.
+chg_browser1|semantic|decisions|200|0.5|The dashboard dropped the old desktop browser from Redmond and supports the last three versions of the rest.
+chg_browser2|semantic|decisions|20|0.5|The dashboard supports only the last two versions of each browser as of this quarter.
+chg_freeze0|semantic|decisions|420|0.5|The code freeze before peak season starts on the first of December.
+chg_freeze1|semantic|decisions|60|0.5|The code freeze before peak season was brought forward to the twentieth of November.
+chg_freeze2|semantic|decisions|6|0.5|The code freeze before peak season now starts on the fifteenth of November.
+chg_budget0|semantic|decisions|450|0.5|The training budget is eight hundred euros per engineer per year.
+chg_budget1|semantic|decisions|180|0.5|The training budget was raised to twelve hundred euros per engineer per year.
+chg_budget2|semantic|decisions|15|0.5|The training budget is fifteen hundred euros per engineer this year.
+chg_retention0|semantic|decisions|390|0.5|Delivery photos are kept for ninety days.
+chg_retention1|semantic|decisions|130|0.5|Delivery photos are kept for sixty days following the privacy review.
+chg_retention2|semantic|decisions|8|0.5|Delivery photos are now kept for thirty days.
+chg_review0|semantic|decisions|410|0.5|A change needs one approval before it can be merged.
+chg_review1|semantic|decisions|160|0.5|A change needs two approvals when it touches billing, one otherwise.
+chg_review2|semantic|decisions|11|0.5|Every change now needs two approvals, whatever it touches.
+chg_vendor0|semantic|decisions|430|0.5|Text messages are sent through the Dutch aggregator we signed with at launch.
+chg_vendor1|semantic|decisions|170|0.5|Text messages moved to the Irish provider after the price increase.
+chg_vendor2|semantic|decisions|14|0.5|Text messages are now sent through the Estonian provider, with the Irish one as fallback.

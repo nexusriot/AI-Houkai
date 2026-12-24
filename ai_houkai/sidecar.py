@@ -89,10 +89,15 @@ SIDECARS = (
     SidecarSpec("journal", ("journal.log", "journal-*.log", "journal-*.log.gz", "journal.seq"),
                 backup=True, rewrite="scope"),
     SidecarSpec("trash", ("trash.jsonl.gz",), backup=True),
+    # Says the journal is encrypted, and lets a key be checked against it.
+    SidecarSpec("keycheck", ("keycheck.json",), backup=True),
+    # What an erasure removed, without saying what it was.
+    SidecarSpec("receipt", ("erasure-*.json",), backup=True),
     SidecarSpec("embedder", ("embedder.{key}.json",), backup=True, rewrite="store"),
     SidecarSpec("sources", ("sources.{key}/*.json",), backup=True, rewrite="collection"),
     SidecarSpec("entities", ("entities.{key}.json",), backup=True),
     SidecarSpec("autolinks", ("autolinks.{key}.json",), backup=True),
+    SidecarSpec("corecall", ("corecall.{key}.json",), backup=True),
     SidecarSpec("maintenance", ("maintenance.state.{key}.json",), backup=True),
     # Made again from the collection.
     SidecarSpec("links", ("links.{key}.json",)),
@@ -101,7 +106,7 @@ SIDECARS = (
     SidecarSpec("in-flight", (".write-in-flight.{key}.*",)),
     SidecarSpec("lock", ("*.lock", "sources.*/*.lock")),
     SidecarSpec("process", ("maintenance.pid", "maintenance.log")),
-    SidecarSpec("temporary", ("*.tmp", "sources.*/*.tmp")),
+    SidecarSpec("temporary", ("*.tmp", "sources.*/*.tmp", "journal.compact")),
     # Kept for a person to look at.
     SidecarSpec("unreadable", ("*.corrupt-*", "sources.*/*.corrupt-*")),
     SidecarSpec("rebuild", ("*.rebuild.ahkai",)),
