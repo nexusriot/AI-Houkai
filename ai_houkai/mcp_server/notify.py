@@ -230,7 +230,9 @@ class Notifier:
                 try:
                     await client.send_resource_updated(uri)
                 except Exception:  # a client that went away
-                    self._legacy[uri].discard(client)
+                    # Its leaving may have dropped the whole entry by now.
+                    if (left := self._legacy.get(uri)) is not None:
+                        left.discard(client)
 
     async def once(self) -> set[str]:
         """Look at the feed and tell whoever listens; returns what was told."""

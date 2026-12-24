@@ -450,12 +450,16 @@ def signal_agreement(entries: Iterable[Any]) -> dict[str, Any]:
     return report
 
 
-def cases_from_gaps(entries: Iterable[Any], known: Container[str]) -> list[dict[str, Any]]:
+def cases_from_gaps(entries: Iterable[Any], known: Container[str],
+                    questions: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
     """Gold-set lines from the gaps somebody closed by hand: the question, and
     the memory chosen as its answer. A gap the store closed by itself is left
     out (it is what such a set is there to check), and so is one reopened
-    since or whose answer is gone."""
-    questions: dict[str, str] = {}
+    since or whose answer is gone.
+
+    *questions* gives the text of gaps by id, for those opened before the
+    first of *entries*: a gap closed within a window may be older than it."""
+    questions = dict(questions or {})
     answers: dict[str, str] = {}
     for e in entries:
         row = e.after or {}

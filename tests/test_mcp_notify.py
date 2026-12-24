@@ -310,6 +310,32 @@ class TestOlderClients:
         assert self.run(server, steps) == [RECENT]
         assert server.mcp.notifier.wanted is False
 
+    def test_a_client_that_leaves_while_being_told(self, server):
+        """Its leaving drops its entry; the others are still told, of this
+        address and of the ones after it."""
+        told: list[str] = []
+        notifier = server.mcp.notifier
+
+        class Leaving:
+            async def send_resource_updated(self, uri):
+                notifier._legacy.pop(uri, None)     # what the exit callback does
+                raise RuntimeError("the connection closed")
+
+        class Staying:
+            async def send_resource_updated(self, uri):
+                told.append(uri)
+
+        async def go():
+            leaving, staying = Leaving(), Staying()
+            for uri in (RECENT, STATS):
+                notifier._legacy[uri] = {leaving, staying}
+            await notifier.publish([RECENT, STATS])
+        try:
+            asyncio.run(go())
+        finally:
+            notifier._legacy.clear()
+        assert STATS in told
+
     def test_a_client_that_left_is_forgotten(self, server):
         async def steps(client):
             await client.subscribe_resource(STATS)

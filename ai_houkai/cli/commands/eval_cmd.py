@@ -36,6 +36,7 @@ from ai_houkai.cli import output as out
 from ai_houkai.eval import (EvalCase, cases_from_feedback, cases_from_gaps, check_baseline,
                             evaluate, metrics_by_tag, signal_agreement)
 from ai_houkai.memory_system import ExpandSpec, HybridWeights
+from ai_houkai.memory_system.gaps import is_gap
 from ai_houkai.sidecar import write_json
 from ai_houkai.timeparse import parse_timestamp
 
@@ -332,8 +333,12 @@ def harvest_cmd(
     alive = store.get_many({e.id for e in entries if e.op == "feedback"})
     cases = cases_from_feedback(entries, alive, implicit=implicit)
     if gaps:
-        answers = {str((e.meta or {}).get("new_id") or "") for e in entries if e.op == "supersede"}
-        cases += cases_from_gaps(entries, store.get_many(answers - {""}))
+        closings = [e for e in entries if e.op == "supersede"]
+        answers = {str((e.meta or {}).get("new_id") or "") for e in closings} - {""}
+        # A gap closed since then may have been opened before.
+        older = {mid: mem.text for mid, mem in store.get_many({e.id for e in closings}).items()
+                 if is_gap(mem)}
+        cases += cases_from_gaps(entries, store.get_many(answers), older)
     text = "".join(jsonlib.dumps(c, ensure_ascii=False) + "\n" for c in cases)
     if out_path is None:
         typer.echo(text, nl=False)

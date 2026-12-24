@@ -219,7 +219,12 @@ def load_experimental() -> dict[str, Any]:
             gap = False     # "off", "no": not a way to agree
     if gap is True:
         threshold: float | None = GAP_RESOLVE_DEFAULT
-    elif isinstance(gap, (int, float)) and not isinstance(gap, bool) and gap > 0:
+    elif isinstance(gap, (int, float)) and not isinstance(gap, bool) and gap != 0:
+        # Said here, where the setting has a name: the store would refuse it
+        # at every start, in words about an argument nobody wrote.
+        if not 0 < gap <= 1:
+            raise ValueError("gap_resolve (AI_HOUKAI_GAP_RESOLVE) must be true, or a similarity "
+                             f"above 0 and at most 1, got {gap!r}")
         threshold = float(gap)
     else:
         threshold = None

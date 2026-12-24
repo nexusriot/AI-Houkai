@@ -18,6 +18,7 @@ question. Whether a threshold is right for a store is measured, not assumed:
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Iterable, Literal, Sequence
 
@@ -34,6 +35,13 @@ GAP_ACTOR = "gaps"          # who the journal says closed a gap, when the store 
 GAP_THRESHOLD = 0.65        # what `gap_resolve = true` means in a config file
 GAP_STATUSES = ("open", "resolved", "all")
 MAX_CHECKED = 500           # open gaps looked at per write, newest first
+VECTOR_BATCH = 500          # vectors read from the store at a time
+
+log = logging.getLogger(__name__)
+
+
+def _scope_of(mem: Memory) -> tuple[str, str, str]:
+    return mem.owner_id, mem.agent_id, mem.session_id
 
 
 def is_gap(mem: Memory) -> bool:
@@ -143,31 +151,58 @@ class GapsMixin:
         gaps = [g for g in self._gap_rows() if not g.superseded_by][:MAX_CHECKED]
         if not gaps:
             return [], []
-        res = self.collection.get(ids=[g.id for g in gaps], include=["embeddings"])
-        embs = [] if res["embeddings"] is None else res["embeddings"]
-        by_id = {i: [float(x) for x in v] for i, v in zip(res["ids"], embs)}
+        by_id = self._stored_vectors(g.id for g in gaps)
         gaps = [g for g in gaps if g.id in by_id]
         return gaps, [by_id[g.id] for g in gaps]
 
+    def _stored_vectors(self, ids: Iterable[str]) -> dict[str, list[float]]:
+        """The vectors the store holds for *ids*; nothing is embedded."""
+        ids, found = list(dict.fromkeys(ids)), {}
+        for start in range(0, len(ids), VECTOR_BATCH):
+            res = self.collection.get(ids=ids[start:start + VECTOR_BATCH], include=["embeddings"])
+            embs = [] if res["embeddings"] is None else res["embeddings"]
+            found.update((i, [float(x) for x in v]) for i, v in zip(res["ids"], embs))
+        return found
+
     def _gaps_answered(self, mems: Sequence[Memory],
                        vectors: Sequence[Sequence[float]] | None = None) -> None:
-        """Close the open gaps that one of the rows just written answers."""
+        """Close the open gaps that one of the rows just written answers.
+
+        The rows are stored and journaled by now, so nothing here may fail
+        the write: a caller told of an error would store them again.
+        """
         if self._gap_threshold is None or self.read_only:
             return
+        try:
+            self._close_gaps(mems, vectors)
+        except Exception:
+            log.warning("could not look for gaps the new memories answer", exc_info=True)
+
+    def _close_gaps(self, mems: Sequence[Memory],
+                    vectors: Sequence[Sequence[float]] | None) -> None:
+        now = time.time()
+        # Only what the store was told to trust closes a question by itself: a
+        # page that was fetched, or a tool's output, must not be able to.
         new = [(n, m) for n, m in enumerate(mems)
-               if m.source != GAP_SOURCE and CARD_TAG not in m.tags and not m.superseded_by]
+               if m.source != GAP_SOURCE and CARD_TAG not in m.tags and not m.superseded_by
+               and m.trust == "trusted" and not (m.expires_at and m.expires_at <= now)]
         if not new:
             return
         gaps, gap_vectors = self._open_gaps()
         if not gaps:
             return
         if vectors is None:
-            vectors = self._document_vectors([m.text for _, m in new])
-            new = [(n, m) for n, (_, m) in enumerate(new)]
+            held = self._stored_vectors(m.id for _, m in new)
+        else:
+            held = {m.id: list(vectors[n]) for n, m in new}
         pairs = []
         for gap, gap_vector in zip(gaps, gap_vectors):
-            score, answer = max(((_cosine_sim(gap_vector, list(vectors[n])), m) for n, m in new),
-                                key=lambda pair: pair[0])
+            # An answer in another scope is one the asker cannot read.
+            scored = [(_cosine_sim(gap_vector, held[m.id]), m) for _, m in new
+                      if m.id in held and _scope_of(m) == _scope_of(gap)]
+            if not scored:
+                continue
+            score, answer = max(scored, key=lambda pair: pair[0])
             if score >= self._gap_threshold:
                 pairs.append((gap.id, answer.id))
         if pairs:
@@ -177,7 +212,8 @@ class GapsMixin:
     def gap_replay(self, *, threshold: float | None = None,
                    since: float | None = None) -> dict[str, Any]:
         """What closing gaps automatically at *threshold* would have done to
-        the gaps people closed by hand, read from the journal. Changes nothing.
+        the gaps people closed by hand, read from the journal. Changes nothing
+        and embeds nothing: the vectors are the ones the store holds.
 
         For each such gap, the memories stored between its opening and its
         closing are gone through in order, as the store would have met them:
@@ -186,36 +222,41 @@ class GapsMixin:
         ``precision`` is right / (right + wrong) and ``recall`` is right over
         all three. A gap answered by a memory older than itself is counted
         apart (``answered_earlier``): nothing stored could have closed it.
+
+        *since* counts only the gaps closed from then on; what was stored
+        while they were open is read however far back that goes.
         """
         limit = self._gap_limit(threshold)
         opened: dict[str, tuple[float, str]] = {}
         stored: list[tuple[float, str]] = []
         closed: dict[str, tuple[float, str]] = {}
-        for e in self.journal.read(since=since, include_archives=True):
+        for e in self.journal.read(include_archives=True):
             row = e.after or {}
-            if e.op == "remember" and row.get("source") == GAP_SOURCE:
-                opened[e.id] = (e.ts, str(row.get("text") or ""))
+            if e.op in ("remember", "snapshot") and row.get("source") == GAP_SOURCE:
+                opened[e.id] = (float(row.get("created_at") or e.ts), str(row.get("text") or ""))
             elif e.op == "remember" and CARD_TAG not in (row.get("tags") or ()):
                 stored.append((e.ts, e.id))
-            elif e.op == "supersede" and e.id in opened and e.actor != GAP_ACTOR:
+            elif e.op == "supersede" and e.actor != GAP_ACTOR:
                 closed[e.id] = (e.ts, str((e.meta or {}).get("new_id") or ""))
             elif e.op == "restore":
                 closed.pop(e.id, None)
+        closed = {gap: at for gap, at in closed.items()
+                  if gap in opened and (since is None or at[0] >= since)}
         out: dict[str, Any] = {"threshold": limit, "gaps": 0, "right": 0, "wrong": 0,
                                "missed": 0, "answered_earlier": 0}
         alive = self.get_many({i for _, i in stored} | {a for _, a in closed.values()})
+        vectors = self._stored_vectors([*alive, *closed])
         for gap_id, (closed_at, answer_id) in closed.items():
             opened_at, question = opened[gap_id]
-            if answer_id not in alive or not question:
+            if answer_id not in vectors or gap_id not in vectors or not question:
                 continue
-            between = [i for ts, i in stored if opened_at <= ts <= closed_at and i in alive]
+            between = [i for ts, i in stored if opened_at <= ts <= closed_at and i in vectors]
             if answer_id not in between:
                 out["answered_earlier"] += 1
                 continue
             out["gaps"] += 1
-            vectors = self._document_vectors([question, *(alive[i].text for i in between)])
-            first = next((i for i, v in zip(between, vectors[1:])
-                          if _cosine_sim(vectors[0], v) >= limit), None)
+            first = next((i for i in between
+                          if _cosine_sim(vectors[gap_id], vectors[i]) >= limit), None)
             out["right" if first == answer_id else "missed" if first is None else "wrong"] += 1
         closed_n = out["right"] + out["wrong"]
         out["precision"] = round(out["right"] / closed_n, 4) if closed_n else None

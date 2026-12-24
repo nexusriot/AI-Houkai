@@ -1368,7 +1368,7 @@ LLM API  ──►  assistant reply to user
 
 ## 11. Test Architecture
 
-### 3254 tests across 97 files
+### 3274 tests across 97 files
 
 | File | Tests | What it covers |
 |---|---|---|
@@ -1446,13 +1446,13 @@ LLM API  ──►  assistant reply to user
 | `test_change_feed.py` | 41 | Journal numbers and checksums, several processes writing, rotation, 0.40.1 journals, `verify`, `changes()` paging and resets, `GET /changes` waiting |
 | `test_freshness.py` | 19 | **Several processes, one store**: a recall finds what another process wrote, processes writing at once lose nothing, the index is locked whenever it is used and never while embedding, a write that happened is no error, nothing is lost when both save the index, the index is loaded again only for new vectors; a full disk neither hangs the engine nor loses anything (needs `unshare`) |
 | `test_mcp_wire.py` | 9 | Every MCP tool called by an SDK client in JSON-RPC; the listed surface, every resource read and every prompt rendered in both protocol revisions; a refused value reaches the model in words |
-| `test_mcp_notify.py` | 28 | **Change notifications**: which addresses a change touches; the watcher (starts at the present, nothing twice, other processes, other collections, scopes, resets, long backlogs); the interval; a `subscriptions/listen` client told of what it asked about and nothing else, of changes made outside the server, not of the past; the older `resources/subscribe` with unsubscribe, a client that left, and a bound on what is kept |
+| `test_mcp_notify.py` | 29 | **Change notifications**: which addresses a change touches; the watcher (starts at the present, nothing twice, other processes, other collections, scopes, resets, long backlogs); the interval; a `subscriptions/listen` client told of what it asked about and nothing else, of changes made outside the server, not of the past; the older `resources/subscribe` with unsubscribe, a client that left, and a bound on what is kept |
 | `test_client.py` | 30 | **HTTP client**: its route table against `parity.json`, every route of a live server called through it; what is sent (escaping, query strings, explicit nulls, scope headers); refusals; errors by status and code, no answer, no redirect followed; imports nothing but the standard library |
 | `test_integrations_langchain.py` | 22 | **LangChain adapters** over a store and over a server: retriever documents and options; chat history order, sessions, window, clear; the core imports neither framework. Skipped without `langchain-core` |
 | `test_integrations_llamaindex.py` | 21 | **LlamaIndex adapters** over a store and over a server: scored nodes whose metadata the model is not shown; the memory block's fenced context and what it stores, inside a real `Memory`. Skipped without `llama-index-core` |
 | `test_recall_deleted_rows.py` | 7 | A row deleted by another process between query and read is left out of recall instead of failing it |
 | `test_feedback.py` | 33 | Feedback: evidence, fading, the cap, ranking and decay weights off by default, questions kept only on request, `eval harvest`, every surface |
-| `test_gaps.py` | 29 | **Known gaps**: a gap as a memory, asking again, closing by hand and reopening, automatic closing off by default and on every way of storing, a gap never answering a gap, scopes, read-only; the replay of gaps closed by hand; gold cases; MCP, HTTP, client, CLI and configuration |
+| `test_gaps.py` | 47 | **Known gaps**: a gap as a memory, asking again, closing by hand and reopening, automatic closing off by default and on every way of storing, a gap never answering a gap, scopes, read-only; the replay of gaps closed by hand; gold cases; MCP, HTTP, client, CLI and configuration |
 | `test_implicit.py` | 26 | **Learning from use**: off by default; opened, linked and asked-again signals with their weights, once per recall, within the window, only the results read; it is feedback (journal, undo, cap, question kept on request); scopes, erasure, threads; the agreement measure; MCP tools and HTTP routes telling the store |
 | `test_inbound_links.py` | 46 | Incoming links: same answers as the scan after random histories, overflow, writes by an older version, crash between the two ends, reindex |
 | `test_mcp_prompts.py` | 14 | Prompts: arguments, only tools that exist, hidden with the tools they need |
@@ -1463,7 +1463,7 @@ LLM API  ──►  assistant reply to user
 | `test_distill.py` | 64 | **Distillation** with a fake model: turns in several shapes, long talks read in pieces, unusable replies dropped; add / update / merge / noop by rule and by `judge`; update through `supersede`, merge keeps the id and lowers trust; a second run and a second apply write nothing; stale targets, edited plans, plans that are not plans; scope, read-only, async, CLI |
 | `test_corecall.py` | 36 | **Co-recall links**: off by default and then nothing written; pairs counted per touching recall, bounded, kept across restarts; plan by count with caps, applied once, recorded with their origin; `prune-auto --corecall` removes exactly these and leaves hand-made links; CLI, HTTP, MCP |
 | `test_privacy.py` | 70 | **Privacy tier**: each kind found and its near misses left alone (Luhn, mod 97, lengths); `off` / `tag` / `redact`; idempotency and facts still match; imported rows; `pii_scan` without values; **the canary gate**: six kinds of value through every way in, then export, backup, rotation and compaction, and a search of every file; hooks, configuration, CLI, MCP, HTTP |
-| `test_erasure.py` | 44 | **Scope erasure**: **the gate** (plant, erase, search the directory; plain and encrypted journal); the receipt and what it does not say; dry run; narrower and other scopes, other collections; journal numbering, history, undo and the change feed afterwards; rows known only to the journal; records beside the store; residue reported; CLI, HTTP, MCP with their guards |
+| `test_erasure.py` | 45 | **Scope erasure**: **the gate** (plant, erase, search the directory; plain and encrypted journal); the receipt and what it does not say; dry run; narrower and other scopes, other collections; journal numbering, history, undo and the change feed afterwards; rows known only to the journal; records beside the store; residue reported; CLI, HTTP, MCP with their guards |
 | `test_journal_compact.py` | 30 | **Journal compaction**: verify passes and `state_at` answers the same for kept history; one snapshot per memory, numbers without a hole; readers reset or carry on; kept lines byte for byte; idempotent; an interrupted run finished by the next reader; several collections, scoped rows, an encrypted and a pre-numbering journal; refusals; CLI, HTTP, MCP |
 | `test_encryption.py` | 56 | **Encryption at rest**: files round-trip, wrong keys and every kind of damage refused; the journal sealed and still readable, rotated, verified and undone; a wrong or missing key writes nothing; sealing older lines and decrypting; sealed exports and their import, with the store's key or another; configuration and CLI |
 | `test_scope.py` | 120 | **Scopes**: every public `MemoryStore` method classified as read, write, whole-store or exempt, and every read path called as one owner looking for another's canary text; unscoped stores unchanged; nesting, validation, quota and counts per scope, journal, trash and undo; the scope over HTTP headers, CLI flags, MCP environment and the async store |
@@ -4118,7 +4118,11 @@ written, by `remember`, `remember_many`, the diary, facts or ingestion, is
 compared with the open gaps (at most 500, newest first), and a gap whose
 question is that close to the new text is closed by it. The journal names
 `gaps` as the actor, so such a closing can be told from one made by hand. A
-gap never answers a gap. `gap_matches(text)` shows what a text would close
+gap never answers a gap, and three more things do not close one: a memory not
+stored as `trusted` (a fetched page must not be able to settle a question), one
+in another scope (the asker could not read its own answer), and one already
+expired. The new rows' vectors are read back from the store, not computed
+again, and a failure here is logged and never fails the write that caused it. `gap_matches(text)` shows what a text would close
 without closing it.
 
 The risk is a memory *about* the subject that is not the answer. On twelve
@@ -4138,7 +4142,8 @@ it was written for the purpose. The gate is `gap_replay()` (`houkai eval
 gaps`) on a store in use. It reads from the journal the gaps people closed by
 hand and plays each through automatic closing, meeting the memories stored
 between its opening and its closing in the order they came: right, wrong or
-missed, at any threshold, with nothing changed.
+missed, at any threshold, with nothing changed and nothing embedded (it uses
+the vectors the store holds).
 
 ### Learning from use
 

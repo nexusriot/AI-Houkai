@@ -192,6 +192,22 @@ class TestScopes:
         store.erase_scope({"session_id": "s1"}, apply=True)
         assert [m.id for m in store.list_recent()] == [kept]
 
+    def test_what_an_erased_memory_had_superseded_comes_back(self, store):
+        """It would stay hidden for good behind an id that no longer exists."""
+        with store.scoped(owner_id="alice"):
+            older = store.remember("the depot opens at eight").id
+        with store.scoped(owner_id="alice", session_id="s1"):
+            newer = store.remember(f"{CANARY} the depot opens at seven").id
+        mine = store.remember("nobody's note on opening hours").id
+        store.supersede(older, newer)
+        store.supersede(mine, newer)
+        assert older not in [m.id for m in store.list_recent()]
+        store.erase_scope({"session_id": "s1"}, apply=True)
+        assert sorted(m.id for m in store.list_recent()) == sorted([older, mine])
+        assert not store.get(older).superseded_by and not store.get(mine).superseded_by
+        with store.scoped(owner_id="alice"):
+            assert [m.id for m, _ in store.recall("the depot opens at eight", k=1)] == [older]
+
     def test_unscoped_memories_belong_to_nobody(self, store):
         plain = store.remember("written before anyone had a scope").id
         write_as_alice(store, n=2)

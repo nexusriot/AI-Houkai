@@ -392,3 +392,169 @@ def test_the_cli_store_closes_gaps_when_configured(make, cli, tmp_path):
     cli("gap", "open", QUESTION)
     assert cli("remember", ANSWER).exit_code == 0
     assert "0 open, 1 resolved; closed by itself at similarity 0.65." in cli("gap", "list", "-f", "text").output
+
+
+class Counting:
+    """The word embedder, counting the texts it is given, failing on request."""
+
+    def __init__(self):
+        self.texts = 0
+        self.fail = False
+
+    def __call__(self, texts):
+        if self.fail:
+            raise RuntimeError("the embedder is away")
+        self.texts += len(texts)
+        return words(texts)
+
+
+@pytest.fixture()
+def counted(tmp_path):
+    embedder = Counting()
+    store = MemoryStore(str(tmp_path / "counted"), "gaps", embedding_function=embedder,
+                        gap_threshold=0.6)
+    yield store, embedder
+    store.client.close()
+
+
+class TestAWriteIsNotFailedByClosingGaps:
+    """The row is stored and journaled before gaps are looked at: an error
+    there would have the caller store it again."""
+
+    def test_a_new_row_is_embedded_once(self, counted):
+        store, embedder = counted
+        store.gap_open("what did the scribe write about the harbour ledger")
+        before = embedder.texts
+        entry, _ = store.diary_write("scribe", "the scribe did write about the harbour ledger")
+        assert embedder.texts == before + 1, "its vector is read back, not computed again"
+        assert store.gap_list() == [] and store.gap_list("resolved")[0].superseded_by == entry.id
+
+    def test_an_embedder_that_fails_after_the_write(self, counted, monkeypatch):
+        store, embedder = counted
+        gap, _ = store.gap_open(QUESTION)
+        real = store._rows_add
+
+        def add_then_lose_the_embedder(*args, **kwargs):
+            real(*args, **kwargs)
+            embedder.fail = True
+        monkeypatch.setattr(store, "_rows_add", add_then_lose_the_embedder)
+        entry, new = store.diary_write("scribe", ANSWER)
+        assert new and store.get(entry.id).text == ANSWER
+        assert [e.id for e in store.journal.read(op="remember")][-1] == entry.id
+
+    def test_a_closing_that_fails(self, counted, monkeypatch, caplog):
+        store, _ = counted
+        gap, _ = store.gap_open(QUESTION)
+
+        def refuse(pairs, **kwargs):
+            raise ValueError("already superseded by somebody else")
+        monkeypatch.setattr(store, "_supersede_pairs", refuse)
+        answer = store.remember(ANSWER)
+        assert store.get(answer.id) is not None and store.count() == 2
+        assert [g.id for g in store.gap_list()] == [gap.id]
+        assert "could not look for gaps" in caplog.text
+
+
+class TestWhatMayCloseAGap:
+    def test_not_an_answer_from_a_wider_scope(self, make):
+        store = make(gap_threshold=0.6)
+        with store.scoped(owner_id="alice", session_id="s1"):
+            gap, _ = store.gap_open(QUESTION)
+        with store.scoped(owner_id="alice"):
+            store.remember(ANSWER)              # alice, in no session: s1 cannot read it
+        store.remember(ANSWER + " indeed")      # nobody's
+        with store.scoped(owner_id="alice", session_id="s1"):
+            assert [g.id for g in store.gap_list()] == [gap.id]
+            mine = store.remember(ANSWER + " still")
+            assert store.get(gap.id).superseded_by == mine.id
+
+    def test_not_a_gap_of_a_narrower_scope_by_an_unscoped_write(self, make):
+        store = make(gap_threshold=0.6)
+        mine, _ = store.gap_open(QUESTION)
+        with store.scoped(owner_id="alice"):
+            theirs, _ = store.gap_open(QUESTION)
+        answer = store.remember(ANSWER)
+        assert store.get(mine.id).superseded_by == answer.id
+        assert not store.get(theirs.id).superseded_by
+
+    @pytest.mark.parametrize("trust, closes", [("trusted", True), ("reported", False),
+                                               ("untrusted", False)])
+    def test_only_what_is_trusted(self, make, trust, closes):
+        store = make(gap_threshold=0.6)
+        gap, _ = store.gap_open(QUESTION)
+        store.remember(ANSWER, trust=trust)
+        assert bool(store.get(gap.id).superseded_by) is closes
+
+    def test_an_untrusted_document_closes_nothing(self, make):
+        store = make(gap_threshold=0.3)
+        gap, _ = store.gap_open(QUESTION)
+        store.ingest(f"# Page\n\n{ANSWER}.\n", source="text:fetched-page", trust="untrusted")
+        assert [g.id for g in store.gap_list()] == [gap.id]
+
+    def test_not_a_memory_that_has_expired(self, make):
+        store = make(gap_threshold=0.6)
+        gap, _ = store.gap_open(QUESTION)
+        store.remember(ANSWER, expires_at=1.0)
+        assert not store.get(gap.id).superseded_by
+
+
+class TestReplayReadsTheStoredVectors:
+    def test_nothing_is_embedded(self, counted):
+        store, embedder = counted
+        store._gap_threshold = None
+        for n in range(6):
+            gap, _ = store.gap_open(f"{QUESTION} number {n}")
+            store.remember(f"{OTHER} {n}")
+            store.gap_resolve(gap.id, store.remember(f"{ANSWER} number {n}").id)
+        before = embedder.texts
+        reports = [store.gap_replay(threshold=t) for t in (0.3, 0.6, 0.9)]
+        assert embedder.texts == before
+        assert [r["gaps"] for r in reports] == [6, 6, 6] and reports[1]["right"] == 6
+
+    def test_a_gap_older_than_the_window(self, make, monkeypatch):
+        store = make()
+        now = [1_800_000_000.0]
+        monkeypatch.setattr("time.time", lambda: now[0])
+        gap, _ = store.gap_open(QUESTION)
+        now[0] += 40 * 86_400
+        answer = store.remember(ANSWER)
+        now[0] += 60
+        store.gap_resolve(gap.id, answer.id)
+        month = now[0] - 30 * 86_400
+        assert store.gap_replay(threshold=0.6, since=month)["right"] == 1
+        assert store.gap_replay(threshold=0.6, since=now[0] + 1)["gaps"] == 0
+
+        entries = list(store.journal.read(since=month))
+        assert cases_from_gaps(entries, {answer.id}) == [], "the window alone does not know it"
+        assert cases_from_gaps(entries, {answer.id}, {gap.id: QUESTION}) == [
+            {"query": QUESTION, "relevant_ids": [answer.id], "tags": ["gap"]}]
+
+
+def test_harvest_finds_a_gap_opened_before_the_window(make, cli, tmp_path, monkeypatch):
+    store = make()
+    now = [1_800_000_000.0]
+    monkeypatch.setattr("time.time", lambda: now[0])
+    gap, _ = store.gap_open(QUESTION)
+    now[0] += 40 * 86_400
+    answer = store.remember(ANSWER)
+    now[0] += 60
+    store.gap_resolve(gap.id, answer.id)
+    since = str(int(now[0] - 30 * 86_400))
+    out = tmp_path / "gold.jsonl"
+    assert cli("eval", "harvest", "--gaps", "--since", since, "--out", str(out)).exit_code == 0
+    assert [json.loads(line) for line in out.read_text().splitlines()] == [
+        {"query": QUESTION, "relevant_ids": [answer.id], "tags": ["gap"]}]
+
+
+@pytest.mark.parametrize("setting, env", [
+    ("gap_resolve = 65", None), ("gap_resolve = 1.5", None), ("gap_resolve = -0.5", None),
+    ("", "2"), ("gap_resolve = true", "65"),
+])
+def test_a_similarity_out_of_range_is_named(tmp_path, monkeypatch, setting, env):
+    monkeypatch.setattr(config, "_CONFIG_FILE", tmp_path / "config.toml")
+    (tmp_path / "config.toml").write_text(setting + "\n")
+    monkeypatch.delenv("AI_HOUKAI_GAP_RESOLVE", raising=False)
+    if env is not None:
+        monkeypatch.setenv("AI_HOUKAI_GAP_RESOLVE", env)
+    with pytest.raises(ValueError, match="gap_resolve"):
+        config.load_experimental()

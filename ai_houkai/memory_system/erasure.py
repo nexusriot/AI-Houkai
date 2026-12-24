@@ -226,6 +226,9 @@ class ErasureMixin:
                 self._pending_touch.pop(mid, None)
         for start in range(0, len(mems), 500):
             self._rows_delete(mems[start:start + 500])
+        # A row outside the scope that one of these had superseded would stay
+        # hidden for good behind an id that no longer exists.
+        self._release_superseded([m.id for m in mems])
         if parked:
             with self._trash_lock():
                 self._write_trash([
