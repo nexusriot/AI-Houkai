@@ -21,8 +21,13 @@ def astore(tmp_path):
     s.close()
 
 
+# A loop of this file's own: asyncio.get_event_loop() has none to give on
+# Python 3.14, nor on older ones after another test called asyncio.run().
+_LOOP = asyncio.new_event_loop()
+
+
 def _run(coro):
-    return asyncio.get_event_loop().run_until_complete(coro)
+    return _LOOP.run_until_complete(coro)
 
 
 class TestAsyncRemember:
@@ -147,7 +152,7 @@ class TestAsyncContextManager:
                 assert mem.id
                 return await store.count()
 
-        count = asyncio.get_event_loop().run_until_complete(_inner())
+        count = _run(_inner())
         assert count == 1
 
 
@@ -167,7 +172,7 @@ class TestAsyncConcurrency:
             ]
             return await asyncio.gather(*tasks)
 
-        mems = asyncio.get_event_loop().run_until_complete(_inner())
+        mems = _run(_inner())
         assert len(mems) == 10
         assert _run(astore.count()) == 10
 
@@ -178,7 +183,7 @@ class TestAsyncConcurrency:
             hits = await astore.recall("shared memory", k=5)
             return hits
 
-        hits = asyncio.get_event_loop().run_until_complete(_inner())
+        hits = _run(_inner())
         assert len(hits) >= 1
 
 
@@ -208,7 +213,7 @@ class TestAsyncAutoContext:
             return await astore.auto_context_pack(
                 "deploy the api to production", token_budget=500)
 
-        pack = asyncio.get_event_loop().run_until_complete(_inner())
+        pack = _run(_inner())
         assert pack.budget == 500
         assert pack.items
         assert "## Relevant memory" in pack.text
@@ -222,7 +227,7 @@ class TestAsyncAutoContext:
                 "deploy the api", token_budget=500, touch=False)
             return await astore.run(astore.sync.get, mem.id)
 
-        after = asyncio.get_event_loop().run_until_complete(_inner())
+        after = _run(_inner())
         assert after.access_count == 0
 
 

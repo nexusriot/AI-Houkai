@@ -18,6 +18,8 @@ def show(
         raise typer.Exit(1)
 
     mem = store.get(full_id)
+    if mem is not None:
+        store.note_use([mem.id], "opened")
     if mem is None:
         typer.echo(f"Error: memory {id!r} not found", err=True)
         raise typer.Exit(1)

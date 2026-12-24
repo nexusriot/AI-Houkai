@@ -18,7 +18,7 @@ from ai_houkai.http_server.server import make_server
 from ai_houkai.mcp_server import server as mcp_server
 from ai_houkai.memory_system import AsyncMemoryStore, MemoryStore
 from ai_houkai.memory_system.implicit import (
-    IMPLICIT_ACTOR, IMPLICIT_WEIGHTS, KEEP, REASK_SECONDS, REASK_WEIGHT, TOP, WINDOW_SECONDS,
+    IMPLICIT_ACTOR, IMPLICIT_SIGNALS, IMPLICIT_WEIGHTS, KEEP, REASK_SECONDS, REASK_WEIGHT, TOP, WINDOW_SECONDS,
 )
 from ai_houkai.testing import FakeEmbedder
 
@@ -59,7 +59,7 @@ def test_off_by_default(make):
     assert store.note_use([mem.id]) == 0 and store.note_use([mem.id], "linked") == 0
     assert _signals(store) == [] and store.get(mem.id).utility == 0.5
     assert store.implicit_status() == {"enabled": False, "recalls": 0,
-                                       "signals": {"opened": 0, "linked": 0, "reasked": 0}}
+                                       "signals": dict.fromkeys(IMPLICIT_SIGNALS, 0)}
 
 
 def test_opening_a_result_is_a_weak_helpful(make):
@@ -71,7 +71,7 @@ def test_opening_a_result_is_a_weak_helpful(make):
     got = store.get(shown.id)
     assert got.fb_pos == 0.25 and got.utility == pytest.approx(1.25 / 2.25)
     assert store.get(other.id).utility == 0.5
-    assert store.implicit_status()["signals"] == {"opened": 1, "linked": 0, "reasked": 0}
+    assert store.implicit_status()["signals"] == {**dict.fromkeys(IMPLICIT_SIGNALS, 0), "opened": 1}
 
 
 def test_linking_counts_for_more_and_each_result_once(make):

@@ -402,6 +402,9 @@ def check_baseline(metrics: Mapping[str, float | None],
     return failures
 
 
+_AGAINST = ("reasked", "superseded", "forgotten")   # drawn signals that speak against a memory
+
+
 def _implicit(meta: Mapping[str, Any]) -> str:
     """How a signal nobody gave outright was drawn ("opened", ...), or ""."""
     via = str(meta.get("via") or "")
@@ -424,8 +427,9 @@ def signal_agreement(entries: Iterable[Any]) -> dict[str, Any]:
     """How often feedback drawn from use says what people said outright.
 
     For every memory that has both, each kind of drawn signal is held against
-    the last thing said outright about that memory: ``opened`` and ``linked``
-    agree with ``helpful``, ``reasked`` with ``unhelpful`` or ``wrong``.
+    the last thing said outright about that memory: ``opened``, ``linked`` and
+    ``echoed`` agree with ``helpful``; ``reasked``, ``superseded`` and
+    ``forgotten`` with ``unhelpful`` or ``wrong``.
     ``rate`` is ``None`` where there is nothing to compare.
     """
     outright: dict[str, str] = {}
@@ -441,7 +445,7 @@ def signal_agreement(entries: Iterable[Any]) -> dict[str, Any]:
     compared = agreed = 0
     for how, ids in sorted(drawn.items()):
         both = [outright[i] for i in ids if i in outright]
-        same = sum(1 for said in both if (said == "helpful") == (how != "reasked"))
+        same = sum(1 for said in both if (said == "helpful") == (how not in _AGAINST))
         compared, agreed = compared + len(both), agreed + same
         report["by"][how] = {"signals": len(ids), "compared": len(both), "agree": same,
                              "rate": round(same / len(both), 4) if both else None}

@@ -27,6 +27,7 @@ def forget(
         return
 
     there = store.get_many(full_ids)
+    store.note_use(there, "forgotten")
     deleted = store.forget_many(there)
     for fid in full_ids:
         if fid in there:

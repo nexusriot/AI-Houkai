@@ -151,7 +151,8 @@ auto_entities       = false      # record the names each new memory mentions
 feedback_log_queries = false     # true: keep the question with each feedback
 corecall            = false      # true: count which memories are recalled together
 gap_resolve         = false      # experimental. true: close a known gap when its answer is stored (or the similarity: 0.65)
-implicit_feedback   = false      # experimental. true: weak feedback from what an agent opens, links or asks again
+gap_on_miss         = false      # experimental. true: open a known gap when a recall shows nothing close (or the similarity: 0.3)
+implicit_feedback   = false      # experimental. true: weak feedback from what an agent does with what it recalled
 privacy             = "off"      # "tag": mark memories holding personal data; "redact": store placeholders
 # pii_kinds         = ["email", "phone", "card", "iban", "ssn", "secret"]   # add "ip" if wanted
 # key_file          = "~/.ai_houkai/key"   # encrypt the journal and exports with the key in this file
@@ -209,7 +210,8 @@ short text about you that opens every wake-up block.
 | `AI_HOUKAI_NOTIFY_INTERVAL` | MCP | seconds between looks at the change feed while a client is subscribed to a resource (default `1`); `0` switches the notifications off |
 | `AI_HOUKAI_CORECALL` | CLI, MCP, HTTP | `1` → count which memories recalls return together, for `houkai links suggest --corecall` |
 | `AI_HOUKAI_GAP_RESOLVE` | CLI, MCP, HTTP | experimental. `1` → close a known gap when a memory that close to its question is stored; a number sets the similarity (default `0.65`) |
-| `AI_HOUKAI_IMPLICIT_FEEDBACK` | MCP, HTTP | experimental. `1` → draw weak feedback from what an agent does with recalled memories |
+| `AI_HOUKAI_GAP_ON_MISS` | CLI, MCP, HTTP | experimental. `1` → open a known gap when a recall shows nothing that close to what was asked; a number sets the similarity (default `0.3`) |
+| `AI_HOUKAI_IMPLICIT_FEEDBACK` | CLI, MCP, HTTP | experimental. `1` → draw weak feedback from what an agent does with recalled memories |
 | `AI_HOUKAI_FEEDBACK_LOG_QUERIES` | CLI, MCP, HTTP | `1` → keep the question with each feedback, for `houkai eval harvest` |
 | `AI_HOUKAI_ALLOW_EMBEDDER_MISMATCH` | store | `1` → use vectors recorded under another model name |
 | `AI_HOUKAI_SANITIZE_QUERY` | MCP, HTTP | `0` → search for an over-long query as given instead of the question in it |
@@ -1516,11 +1518,20 @@ finds "not known" instead of nothing. Agents have `gap_open`, `gap_list` and
   can close it wrongly, so measure first: `houkai eval gaps` plays the gaps you
   closed by hand through it and counts right, wrong and missed at 0.5, 0.6 and
   0.7 (`-t` for others).
-- `implicit_feedback = true` makes an MCP or HTTP server count it as weak
-  feedback when an agent opens or links a memory it has just recalled, or asks
-  again in other words. `houkai eval signals` shows how often that agrees with
-  the feedback given outright. It changes ranking only where a `utility_weight`
-  is set.
+- `gap_on_miss = true` opens a gap by itself when a recall shows nothing close
+  to what was asked. The query is stored as the gap's question, under the
+  privacy tier like any memory. Searches narrowed by a filter, queries under
+  3 words, `touch=false` reads and `auto_context` open nothing, and no more
+  than 200 such gaps stay open. `houkai gap list` says how many of them were
+  ever answered: if almost none are, switch it off.
+- `implicit_feedback = true` counts it as weak feedback when an agent opens,
+  links, builds on, supersedes or forgets a memory it has just recalled or
+  been given in a pack, or asks again in other words. It works on the MCP and
+  HTTP servers and across CLI commands; for the CLI the last ten minutes of
+  what was shown are kept in `recalls.<key>.json` beside the store, as ids and
+  hashes with no text. `houkai eval signals` shows how often each kind agrees
+  with the feedback given outright. It changes ranking only where a
+  `utility_weight` is set.
 
 ### Audit journal
 

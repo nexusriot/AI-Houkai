@@ -7,6 +7,7 @@ import typer
 
 from ai_houkai.cli import output as out
 from ai_houkai.memory_system import PackResult
+from ai_houkai.memory_system.gaps import narrowed
 from ai_houkai.timeparse import parse_timestamp
 
 
@@ -124,6 +125,9 @@ def pack(
             as_of=out.moment(as_of, "--as-of"),
             surface_conflicts=surface_conflicts,
         )
+        store.note_recall(query, [item.memory.id for item in result.items], pack=True,
+                          narrowed=narrowed(type, tag, min_importance, source, since, until,
+                                            entity, as_of, include_superseded))
 
     _print_pack(result, fmt)
 
@@ -167,5 +171,8 @@ def auto_context(
             sanitize_query=sanitize_query,
             fence=fence,
         )
+        # A task is not a question: what it lacks is no gap.
+        store.note_recall(task, [item.memory.id for item in result.items], pack=True,
+                          narrowed=True)
 
     _print_pack(result, fmt)

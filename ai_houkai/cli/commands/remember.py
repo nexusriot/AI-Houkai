@@ -100,4 +100,5 @@ def remember(
                 err=True,
             )
         raise typer.Exit(1)
+    store.note_write([mem.id])
     typer.echo(mem.id)

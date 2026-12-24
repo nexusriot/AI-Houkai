@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import inspect
 import json
 import re
@@ -75,6 +76,54 @@ def echo():
     yield serve(server)
     server.shutdown()
     server.server_close()
+
+
+class TestWhatTheServerSendsBack:
+    def test_an_answer_that_is_not_http_is_a_connection_error(self):
+        """http.client raises its own exceptions for those, which are neither
+        an OSError nor a URLError."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+
+        def answer():
+            conn, _ = listener.accept()
+            conn.recv(65536)
+            conn.sendall(b"this is not http\r\n\r\n")
+            conn.close()
+        threading.Thread(target=answer, daemon=True).start()
+        client = HoukaiClient(f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=5)
+        try:
+            with pytest.raises(HoukaiConnectionError):
+                client.stats()
+        finally:
+            listener.close()
+
+    @pytest.mark.parametrize("owner", ["Zo\u00eb", "\u30e6\u30fc\u30b6\u30fc", "plain"])
+    def test_a_scope_name_in_any_script(self, tmp_path, owner):
+        store = make_store(tmp_path / "names")
+        server = make_server(port=0, store=store)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            mine = HoukaiClient(base, owner_id=owner)
+            stored = mine.remember("a note of mine")["id"]
+            assert store.get(stored).owner_id == owner, "the name the CLI and MCP would use"
+            with store.scoped(owner_id=owner):
+                theirs = store.remember("written in the process").id
+            assert {m["id"] for m in mine.list_recent()["memories"]} == {stored, theirs}
+            assert HoukaiClient(base, owner_id="someone else").list_recent()["memories"] == []
+            # As any other client sends it: the bytes of the name in UTF-8.
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+            conn.putrequest("GET", "/memories")
+            conn.putheader("X-Houkai-Owner", owner.encode("utf-8"))
+            conn.endheaders()
+            assert len(json.loads(conn.getresponse().read())["memories"]) == 2
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            store.client.close()
 
 
 class TestCoverage:

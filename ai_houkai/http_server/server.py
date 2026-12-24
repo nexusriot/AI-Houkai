@@ -94,7 +94,6 @@ import re
 import threading
 import time
 import uuid
-from contextlib import nullcontext
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
@@ -122,7 +121,7 @@ from ai_houkai.memory_system.autolinks import (MAX_LINKS, MAX_PER_MEMORY,
                                                 StalePlanError)
 from ai_houkai.memory_system.backup import DEFAULT_DIR, BackupBusyError, BackupError
 from ai_houkai.memory_system.corecall import MIN_COUNT
-from ai_houkai.memory_system.gaps import gap_report
+from ai_houkai.memory_system.gaps import gap_report, narrowed
 from ai_houkai.memory_system.context import CONTEXT_KEYS
 from ai_houkai.memory_system.entities import auto_entities
 from ai_houkai.memory_system.feedback import feedback_report
@@ -329,8 +328,18 @@ SCOPE_HEADERS = {"owner_id": "X-Houkai-Owner", "agent_id": "X-Houkai-Agent",
 
 def _request_scope(headers: Any) -> Scope:
     """The scope a request asks for; narrower than the server's own or 400."""
-    return Scope(**{name: (headers.get(header) or "").strip()
+    return Scope(**{name: _header_text(headers.get(header) or "").strip()
                     for name, header in SCOPE_HEADERS.items()})
+
+
+def _header_text(value: str) -> str:
+    """A header as the client wrote it. The standard library reads the bytes
+    as Latin-1; a name sent as UTF-8, which is what every client sends, comes
+    out as other text than the same name given to the CLI or the MCP server."""
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return value
 
 
 READY_DEADLINE = 5.0
@@ -499,6 +508,7 @@ def _remember(store: MemoryStore, m, q, b):
         }
     if deduped:
         return 200, {"stored": False, **_mem_dict(mem)}
+    store.note_write([mem.id])
     return 201, {"stored": True, **_mem_dict(mem), **_evicted_since(store, evicted)}
 
 
@@ -552,6 +562,7 @@ def _remember_many(store: MemoryStore, m, q, b):
     # written N rows when it had written none. Counting distinct new ids also
     # collapses intra-batch duplicates, which map to one row.
     created = {x.id for x in mems if x.created_at >= started}
+    store.note_write(created)
     status = 201 if created else 200
     return status, {"stored": len(created),
                     "memories": [_mem_dict(x) for x in mems], **_evicted_since(store, evicted)}
@@ -566,6 +577,7 @@ def _get_one(store: MemoryStore, m, q, b):
 
 
 def _forget(store: MemoryStore, m, q, b):
+    store.note_use([m.group("id")], "forgotten")
     ok = store.forget(m.group("id"))
     if not ok:
         raise HttpError(404, "memory not found")
@@ -673,6 +685,10 @@ def _body_exclude(b: dict[str, Any]) -> Optional[list[str]]:
     return tags
 
 
+_NARROWING = ("type", "tag", "min_importance", "source", "since", "until", "entity", "as_of",
+              "exclude_tags", "include_superseded", "include_expired")
+
+
 def _recall_params(q, b):
     """Pull recall arguments from a query string (GET) or JSON body (POST)."""
     if b:
@@ -748,7 +764,9 @@ def _recall(store: MemoryStore, m, q, b):
     # callable can't cross the JSON boundary, so it's a library/server-config
     # concern, not a per-request param.
     hits = store.recall(**p)
-    store.note_recall(p["query"], [hit[0].id for hit in hits])
+    if p["touch"]:   # a read that leaves no trace is not an agent at work
+        store.note_recall(p["query"], [hit[0].id for hit in hits], narrowed=narrowed(
+            *(p.get(name) for name in _NARROWING)))
     if p["context"] and not p["explain"]:
         return 200, {"results": [{**_hit_dict(mem, s), **extra} for mem, s, extra in hits]}
     if p.get("explain"):
@@ -828,6 +846,9 @@ def _recall_pack(store: MemoryStore, m, q, b):
         exclude_tags=_body_exclude(b),
         surface_conflicts=_body_bool(b, "surface_conflicts"),
     )
+    if _body_bool(b, "touch", True):
+        store.note_recall(b["query"], [item.memory.id for item in res.items], pack=True,
+                          narrowed=narrowed(*(b.get(name) for name in _NARROWING)))
     return 200, _pack_payload(res)
 
 
@@ -850,6 +871,8 @@ def _auto_context(store: MemoryStore, m, q, b):
         fence=_body_bool(b, "fence"),
         weights=_weights_from_body(b),
     )
+    if _body_bool(b, "touch", True):   # a task is not a question: what it lacks is no gap
+        store.note_recall(task, [item.memory.id for item in res.items], pack=True, narrowed=True)
     payload = _pack_payload(res)
     payload["queries"] = res.queries
     return 200, payload
@@ -910,6 +933,7 @@ def _supersede(store: MemoryStore, m, q, b):
         # unknown id → 404; self-supersede/cycle (ValueError) becomes 400
         # via the dispatcher.
         raise HttpError(404, e.args[0] if e.args else str(e))
+    store.note_use([b["old_id"]], "superseded")
     return 200, {"ok": True}
 
 
@@ -1047,16 +1071,24 @@ def _wait_for_change(store: MemoryStore, since: int, seconds: float) -> None:
         time.sleep(min(WAIT_POLL_SECONDS, left))
 
 
+def _await_change(store: MemoryStore, q) -> None:
+    """The waiting half of ``GET /changes?wait=``. The dispatcher runs it
+    before it takes the store lock or enters the request's scope: a wait
+    inside either would hold up every other request for as long as it lasts,
+    and the scope belongs to the one store object all requests share."""
+    wait = _as_float(_qs_one(q, "wait")) or 0.0
+    if wait <= 0:
+        return
+    if not _waiters.acquire(blocking=False):
+        raise HttpError(429, "too many waiting clients", {"Retry-After": "1"})
+    try:
+        _wait_for_change(store, _as_int(_qs_one(q, "since"), 0), wait)
+    finally:
+        _waiters.release()
+
+
 def _changes(store: MemoryStore, m, q, b):
     since = _as_int(_qs_one(q, "since"), 0)
-    wait = _as_float(_qs_one(q, "wait")) or 0.0
-    if wait > 0:
-        if not _waiters.acquire(blocking=False):
-            raise HttpError(429, "too many waiting clients", {"Retry-After": "1"})
-        try:
-            _wait_for_change(store, since, wait)
-        finally:
-            _waiters.release()
     page = store.changes(
         since, limit=min(_as_int(_qs_one(q, "limit"), 500), CHANGES_MAX_LIMIT),
         include=_qs_one(q, "include") or "ids")
@@ -1722,10 +1754,12 @@ def build_handler(
                     body = self._read_body() if needs_body else {}
                     _embed_ahead(store, fn, query, body)
                     scope = _request_scope(self.headers)
-                    # The scope is the store's while the request runs, so a
-                    # scoped request never runs beside another.
-                    with store_lock if locked or scope else nullcontext(), \
-                            store.scoped(scope):
+                    if not locked:
+                        _await_change(store, query)
+                    # The scope is the store's while the request runs, and the
+                    # store is one object for every request: nothing enters a
+                    # scope, an empty one included, except under the lock.
+                    with store_lock, store.scoped(scope):
                         status, payload = fn(store, match, query, body)
                     self._send(status, payload)
                 except HttpError as e:

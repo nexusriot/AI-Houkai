@@ -30,6 +30,7 @@ def link(
         raise typer.Exit(1)
     with out.friendly_errors():
         store.link(src_id, dst_id, rel)
+        store.note_use([src_id, dst_id], "linked")
     typer.echo(f"Linked {out.short_id(src_id)} --[{rel}]--> {out.short_id(dst_id)}")
 
 

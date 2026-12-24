@@ -16,6 +16,7 @@ from ai_houkai.cli.config import (load as load_config, load_corecall, load_exper
                                   load_quota)
 from ai_houkai.memory_system import MemoryStore, Scope, ScopeError
 from ai_houkai.memory_system.entities import auto_entities
+from ai_houkai.memory_system.implicit import keep_recalls_on_disk
 from ai_houkai.cli.commands.remember import remember
 from ai_houkai.cli.commands.recall import recall
 from ai_houkai.cli.commands.pack import pack, auto_context
@@ -111,6 +112,8 @@ class _CliContext(dict):
             **load_quota(), **load_feedback(), **load_corecall(), **load_privacy(),
             **load_experimental(),
         )
+        # A process per command: what one showed, the next may use.
+        keep_recalls_on_disk(store)
         self["store"] = store
         return store
 

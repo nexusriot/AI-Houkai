@@ -5,6 +5,7 @@ from typing import Optional
 import typer
 
 from ai_houkai.cli import output as out
+from ai_houkai.memory_system.gaps import narrowed
 from ai_houkai.timeparse import parse_timestamp
 
 
@@ -61,6 +62,9 @@ def recall(
             entity=entity,
             as_of=out.moment(as_of, "--as-of"),
         )
+        store.note_recall(query, [hit[0].id for hit in results], narrowed=narrowed(
+            type, tag, min_importance, source, since, until, entity, as_of, include_superseded,
+            include_expired))
     if not results:
         typer.echo("No memories found.", err=True)
         if not out.is_machine_format(fmt):

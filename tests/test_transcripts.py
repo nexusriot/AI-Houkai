@@ -103,6 +103,29 @@ def test_ordinary_text_is_not_redacted(text):
     assert redact_secrets(text) == (text, False) or "tokenizer" in text
 
 
+@pytest.mark.parametrize("text, redacted", [
+    ("key sk-ant\u200b-api03-abcdefghijklmnop end", "key [REDACTED:api-key] end"),
+    ("\uff53\uff4b-abcdefghijklmnopqrstuv", "[REDACTED:api-key]"),
+    ("pass\u00adword=hunter2222 \u00e9", "password=[REDACTED:assignment] \u00e9"),
+    ("Zo\u00eb: Bearer abcdefghij\u200dklmnopqrst.", "Zo\u00eb: Bearer [REDACTED:bearer-token]"),
+    ("\u00e9 ghp_abcdefghijklmnopqrstuvwxyz0123 and AKIA\u200bIOSFODNN7EXAMPLE \u00e9",
+     "\u00e9 [REDACTED:github-token] and [REDACTED:aws-key-id] \u00e9"),
+])
+def test_a_secret_is_found_however_it_is_written(text, redacted):
+    """Full-width letters and characters that take no room read the same to a
+    person; such a secret used to pass, or leave a part of itself behind."""
+    assert redact_secrets(text) == (redacted, True)
+    assert redact_secrets(redacted) == (redacted, False)
+
+
+@pytest.mark.parametrize("text", [
+    "h\u00e9llo w\u00f6rld \ufb01ne", "\u30d1\u30b9\u30ef\u30fc\u30c9\u3092\u5909\u66f4", "a\u200db \u00bd",
+    "\u00e9 password: ask the admin", "caf\u00e9 token={token}",
+])
+def test_other_scripts_are_not_redacted(text):
+    assert redact_secrets(text) == (text, False)
+
+
 def test_redaction_is_stable():
     once, hit = redact_secrets("password=hunter2222 Bearer abcdefghijklmnopqrst")
     assert hit and redact_secrets(once) == (once, False)

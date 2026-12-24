@@ -195,16 +195,19 @@ def load_corecall() -> dict[str, bool]:
 # What `gap_resolve = true` means; the store's own default (gaps.GAP_THRESHOLD),
 # repeated here so that reading the configuration loads no store.
 GAP_RESOLVE_DEFAULT = 0.65
+GAP_MISS_DEFAULT = 0.3
 
 
 def load_experimental() -> dict[str, Any]:
-    """The two experimental switches, as arguments for ``MemoryStore``: whether
-    a gap is closed by itself when its answer is stored, and whether the store
-    learns from what an agent does with a result. Both off unless asked for.
+    """The experimental switches, as arguments for ``MemoryStore``: whether a
+    gap is closed by itself when its answer is stored, whether one is opened
+    by itself when a recall finds nothing close, and whether the store learns
+    from what an agent does with a result. All off unless asked for.
 
-    ``gap_resolve`` is ``true`` (close at the default similarity) or the
-    similarity itself; ``AI_HOUKAI_GAP_RESOLVE`` and
-    ``AI_HOUKAI_IMPLICIT_FEEDBACK`` override the config file."""
+    ``gap_resolve`` and ``gap_on_miss`` are ``true`` (the default similarity)
+    or the similarity itself; ``AI_HOUKAI_GAP_RESOLVE``,
+    ``AI_HOUKAI_GAP_ON_MISS`` and ``AI_HOUKAI_IMPLICIT_FEEDBACK`` override the
+    config file."""
     raw: dict = {}
     if _CONFIG_FILE.exists():
         with open(_CONFIG_FILE, "rb") as f:
@@ -228,9 +231,25 @@ def load_experimental() -> dict[str, Any]:
         threshold = float(gap)
     else:
         threshold = None
+    miss: Any = raw.get("gap_on_miss")
+    env = os.environ.get("AI_HOUKAI_GAP_ON_MISS")
+    if env:
+        try:
+            miss = env.lower() in truthy or float(env)
+        except ValueError:
+            miss = False
+    if miss is True:
+        floor: float | None = GAP_MISS_DEFAULT
+    elif isinstance(miss, (int, float)) and not isinstance(miss, bool) and miss != 0:
+        if not 0 < miss <= 1:
+            raise ValueError("gap_on_miss (AI_HOUKAI_GAP_ON_MISS) must be true, or a similarity "
+                             f"above 0 and at most 1, got {miss!r}")
+        floor = float(miss)
+    else:
+        floor = None
     env = os.environ.get("AI_HOUKAI_IMPLICIT_FEEDBACK")
     implicit = env.lower() in truthy if env else raw.get("implicit_feedback") is True
-    return {"gap_threshold": threshold, "implicit_feedback": implicit}
+    return {"gap_threshold": threshold, "gap_on_miss": floor, "implicit_feedback": implicit}
 
 
 def load_privacy() -> dict[str, Any]:

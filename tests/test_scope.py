@@ -189,6 +189,7 @@ WRITES = {
     "gap_resolve": lambda s, a, b: _raises(lambda: s.gap_resolve(b["gap"], a["a"]),
                                            KeyError, ValueError),
     "note_use": lambda s, a, b: s.note_use([b["a"]], "linked"),
+    "note_write": lambda s, a, b: s.note_write([b["a"]]),
     "note_recall": lambda s, a, b: s.note_recall(f"{BOB} parcel depot", [b["a"]]),
     "touch": lambda s, a, b: None,   # given a row it could not have read: see the test
     "undo": lambda s, a, b: None,    # likewise

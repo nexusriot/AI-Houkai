@@ -1368,7 +1368,7 @@ LLM API  ──►  assistant reply to user
 
 ## 11. Test Architecture
 
-### 3274 tests across 97 files
+### 3366 tests across 98 files
 
 | File | Tests | What it covers |
 |---|---|---|
@@ -1440,20 +1440,21 @@ LLM API  ──►  assistant reply to user
 | `test_spool.py` | 15 | The hook queue: dedupe key, retries, `failed/`, presence and drain locks |
 | `test_topics.py` | 12 | Topic plans: one topic each, existing topics kept, consent, stale plans refused |
 | `test_transcript_cursor.py` | 16 | The verified cursor: right counts after appends, rewrites, truncation and partial lines |
-| `test_transcripts.py` | 35 | Transcript formats, redaction and the exchange chunker, pinned turn by turn against fixtures |
+| `test_transcripts.py` | 45 | Transcript formats, redaction and the exchange chunker, pinned turn by turn against fixtures |
 | `test_api_surface.py` | 2 | Public names and signatures against a committed snapshot, so moving code between modules cannot change an import |
 | `test_backup.py` | 23 | Backup and restore: contents, checksums, damaged and foreign archives refused, the old store moved aside, moved stores keep history and undo, pruning, no write lost or halved while one runs |
-| `test_change_feed.py` | 41 | Journal numbers and checksums, several processes writing, rotation, 0.40.1 journals, `verify`, `changes()` paging and resets, `GET /changes` waiting |
+| `test_change_feed.py` | 44 | Journal numbers and checksums, several processes writing, rotation, 0.40.1 journals, `verify`, `changes()` paging and resets, `GET /changes` waiting |
 | `test_freshness.py` | 19 | **Several processes, one store**: a recall finds what another process wrote, processes writing at once lose nothing, the index is locked whenever it is used and never while embedding, a write that happened is no error, nothing is lost when both save the index, the index is loaded again only for new vectors; a full disk neither hangs the engine nor loses anything (needs `unshare`) |
 | `test_mcp_wire.py` | 9 | Every MCP tool called by an SDK client in JSON-RPC; the listed surface, every resource read and every prompt rendered in both protocol revisions; a refused value reaches the model in words |
 | `test_mcp_notify.py` | 29 | **Change notifications**: which addresses a change touches; the watcher (starts at the present, nothing twice, other processes, other collections, scopes, resets, long backlogs); the interval; a `subscriptions/listen` client told of what it asked about and nothing else, of changes made outside the server, not of the past; the older `resources/subscribe` with unsubscribe, a client that left, and a bound on what is kept |
-| `test_client.py` | 30 | **HTTP client**: its route table against `parity.json`, every route of a live server called through it; what is sent (escaping, query strings, explicit nulls, scope headers); refusals; errors by status and code, no answer, no redirect followed; imports nothing but the standard library |
+| `test_client.py` | 34 | **HTTP client**: its route table against `parity.json`, every route of a live server called through it; what is sent (escaping, query strings, explicit nulls, scope headers); refusals; errors by status and code, no answer, no redirect followed; imports nothing but the standard library |
 | `test_integrations_langchain.py` | 22 | **LangChain adapters** over a store and over a server: retriever documents and options; chat history order, sessions, window, clear; the core imports neither framework. Skipped without `langchain-core` |
 | `test_integrations_llamaindex.py` | 21 | **LlamaIndex adapters** over a store and over a server: scored nodes whose metadata the model is not shown; the memory block's fenced context and what it stores, inside a real `Memory`. Skipped without `llama-index-core` |
 | `test_recall_deleted_rows.py` | 7 | A row deleted by another process between query and read is left out of recall instead of failing it |
 | `test_feedback.py` | 33 | Feedback: evidence, fading, the cap, ranking and decay weights off by default, questions kept only on request, `eval harvest`, every surface |
 | `test_gaps.py` | 47 | **Known gaps**: a gap as a memory, asking again, closing by hand and reopening, automatic closing off by default and on every way of storing, a gap never answering a gap, scopes, read-only; the replay of gaps closed by hand; gold cases; MCP, HTTP, client, CLI and configuration |
 | `test_implicit.py` | 26 | **Learning from use**: off by default; opened, linked and asked-again signals with their weights, once per recall, within the window, only the results read; it is feedback (journal, undo, cap, question kept on request); scopes, erasure, threads; the agreement measure; MCP tools and HTTP routes telling the store |
+| `test_use_signals.py` | 61 | **More from use**: a gap opened by itself when a recall shows nothing close (off by default, the five results read, what is no question, narrowed searches, the cap, read-only, a failure kept from the recall, its scope, configuration), and closed again by its answer; echo, superseded and forgotten signals with their weights; more of a pack counting as read; the recall window kept on disk for the CLI (no question or name in it, expiry, a damaged file, erasure, concurrent processes); the CLI, HTTP and MCP surfaces; the async store |
 | `test_inbound_links.py` | 46 | Incoming links: same answers as the scan after random histories, overflow, writes by an older version, crash between the two ends, reindex |
 | `test_mcp_prompts.py` | 14 | Prompts: arguments, only tools that exist, hidden with the tools they need |
 | `test_mcp_resources.py` | 21 | Resources: budget, fence, no touch, names checked, by profile |
@@ -1462,11 +1463,11 @@ LLM API  ──►  assistant reply to user
 | `test_write_gateway.py` | 10 | Every write goes through the gateway; writers and a backup exclude each other, across threads and processes |
 | `test_distill.py` | 64 | **Distillation** with a fake model: turns in several shapes, long talks read in pieces, unusable replies dropped; add / update / merge / noop by rule and by `judge`; update through `supersede`, merge keeps the id and lowers trust; a second run and a second apply write nothing; stale targets, edited plans, plans that are not plans; scope, read-only, async, CLI |
 | `test_corecall.py` | 36 | **Co-recall links**: off by default and then nothing written; pairs counted per touching recall, bounded, kept across restarts; plan by count with caps, applied once, recorded with their origin; `prune-auto --corecall` removes exactly these and leaves hand-made links; CLI, HTTP, MCP |
-| `test_privacy.py` | 70 | **Privacy tier**: each kind found and its near misses left alone (Luhn, mod 97, lengths); `off` / `tag` / `redact`; idempotency and facts still match; imported rows; `pii_scan` without values; **the canary gate**: six kinds of value through every way in, then export, backup, rotation and compaction, and a search of every file; hooks, configuration, CLI, MCP, HTTP |
+| `test_privacy.py` | 83 | **Privacy tier**: each kind found and its near misses left alone (Luhn, mod 97, lengths); `off` / `tag` / `redact`; idempotency and facts still match; imported rows; `pii_scan` without values; **the canary gate**: six kinds of value through every way in, then export, backup, rotation and compaction, and a search of every file; hooks, configuration, CLI, MCP, HTTP |
 | `test_erasure.py` | 45 | **Scope erasure**: **the gate** (plant, erase, search the directory; plain and encrypted journal); the receipt and what it does not say; dry run; narrower and other scopes, other collections; journal numbering, history, undo and the change feed afterwards; rows known only to the journal; records beside the store; residue reported; CLI, HTTP, MCP with their guards |
 | `test_journal_compact.py` | 30 | **Journal compaction**: verify passes and `state_at` answers the same for kept history; one snapshot per memory, numbers without a hole; readers reset or carry on; kept lines byte for byte; idempotent; an interrupted run finished by the next reader; several collections, scoped rows, an encrypted and a pre-numbering journal; refusals; CLI, HTTP, MCP |
 | `test_encryption.py` | 56 | **Encryption at rest**: files round-trip, wrong keys and every kind of damage refused; the journal sealed and still readable, rotated, verified and undone; a wrong or missing key writes nothing; sealing older lines and decrypting; sealed exports and their import, with the store's key or another; configuration and CLI |
-| `test_scope.py` | 120 | **Scopes**: every public `MemoryStore` method classified as read, write, whole-store or exempt, and every read path called as one owner looking for another's canary text; unscoped stores unchanged; nesting, validation, quota and counts per scope, journal, trash and undo; the scope over HTTP headers, CLI flags, MCP environment and the async store |
+| `test_scope.py` | 121 | **Scopes**: every public `MemoryStore` method classified as read, write, whole-store or exempt, and every read path called as one owner looking for another's canary text; unscoped stores unchanged; nesting, validation, quota and counts per scope, journal, trash and undo; the scope over HTTP headers, CLI flags, MCP environment and the async store |
 | `test_rough_input.py` | 71 | Input nobody should send: half surrogate pairs, NaN, huge `k`, unusable paths, settings with a typo, an embedding service that is slow or away; random operations against a dictionary |
 | `test_wakeup.py` | 8 | The session-start block: order, budget, trust floor, project filter |
 
@@ -3765,6 +3766,7 @@ hook finds it without knowing the store.
 | `erasure-*.json` | the receipt of an erasure (§38) | the record that it happened |
 | `journal.compact` | the plan of a compaction in progress (§38) | present only while one runs |
 | `write.<key>.lock` | nothing; writers and backups lock it | made again |
+| `recalls.<key>.json` | what the CLI showed in the last ten minutes, for learning from use (§40); ids and hashes, no text; not in a backup | uses of those results are not credited |
 
 ---
 
@@ -4145,6 +4147,33 @@ between its opening and its closing in the order they came: right, wrong or
 missed, at any threshold, with nothing changed and nothing embedded (it uses
 the vectors the store holds).
 
+### A gap opened by itself
+
+`MemoryStore(gap_on_miss=0.3)` (`gap_on_miss = true` in the config file, or the
+similarity itself) opens a gap when a recall an agent made showed nothing that
+close to what was asked: none of the five best results, or no result at all.
+
+- **The question is the query**, stored like any memory, so the privacy tier
+  applies to it. The gap carries the tag `auto` and the journal names `gaps`
+  as who opened it.
+- **Not every recall is a question worth tracking.** A query of fewer than 3
+  or more than 60 words opens nothing; nor does a search narrowed by a filter
+  (type, tag, source, dates, entity, trust), a read with `touch=false`, or
+  `auto_context`, whose task is not a question. At most 200 such gaps stay
+  open; beyond that none is added until some are answered.
+- **Asking again is the same gap**, asked once more.
+- **It costs one read**: the query's vector is the one the recall just used,
+  and the results' vectors are read from the store. A failure is logged and
+  never reaches the recall.
+- **With `gap_resolve` as well the loop closes without anyone**: a recall that
+  finds nothing opens the gap, and storing the answer closes it.
+
+The 0.3 is a guess for all-MiniLM-L6-v2, where a question and a text that
+answers it usually sit above 0.4 and unrelated ones below 0.2; it is not
+measured. The measure is in `gap_status()` (`houkai gap list`): of the gaps
+the store opened, how many were ever answered. A store where almost none are
+is collecting noise and should have this off.
+
 ### Learning from use
 
 Feedback (§37) needs an agent to say something. `MemoryStore(implicit_feedback=True)`
@@ -4154,23 +4183,39 @@ Feedback (§37) needs an agent to say something. `MemoryStore(implicit_feedback=
 |---|---|---|
 | opens one of the results by id (`get`) | `helpful` | 0.25 |
 | links one of them to something | `helpful` | 0.5 |
+| stores something that builds on one of them (an *echo*: the new text is within 0.6 of the result's) | `helpful` | 0.25 |
+| supersedes or forgets one of them | `unhelpful` | 0.5 |
 | asks again in other words within two minutes | `unhelpful`, for the results it had not used and did not get again | 0.1 |
 
 - **Only the five best results of a recall** can be credited, once per recall,
-  for ten minutes.
+  for ten minutes. Of a pack (`recall_pack`, `auto_context`) it is the first
+  twenty: a pack is put before the agent whole.
+- **An echo embeds nothing.** It compares the vectors the store holds for the
+  new memory and for the results shown. The 0.6 is a guess, not a measurement.
+- **Superseding and forgetting are said before the memory goes**, so the copy
+  that `restore` or the trash can bring back carries it.
+- **A read that leaves no trace is not counted**: a recall with `touch=false`
+  (evaluation, monitoring) is no agent at work.
 - **It is ordinary feedback.** Each signal is journaled as `feedback` by the
-  actor `implicit`, with `via: implicit:opened` (or `linked`, `reasked`), so it
+  actor `implicit`, with `via: implicit:opened` (or `linked`, `echoed`,
+  `superseded`, `forgotten`, `reasked`), so it
   fades, is capped at the same 20 signals' worth, shows in `history`, and can
   be undone. The question is kept under the same rule: only with
   `feedback_log_queries`.
 - **It changes ranking no more than feedback does**: not at all, unless a
   `utility_weight` is set.
-- **The surfaces tell the store** (`note_recall`, `note_use`): the MCP `recall`,
-  `get` and `link` tools and the HTTP routes behind them. The store's own
-  methods are also called from inside, where a read is not something an agent
-  chose to do. A program using the library calls the two itself.
-- **What was shown is kept in memory only**, for this process: the last 64
-  recalls, by scope. Erasing a scope drops it.
+- **The surfaces tell the store** (`note_recall`, `note_use`, `note_write`):
+  the MCP tools, the HTTP routes and the CLI commands for recall, the two
+  packs, get, link, remember, supersede and forget. The store's own methods
+  are also called from inside, where a read is not something an agent chose to
+  do. A program using the library calls the three itself.
+- **What was shown is kept in memory** by a server: the last 64 recalls, by
+  scope. The CLI is a new process for each command, so it keeps them in
+  `recalls.<key>.json` beside the store (`keep_recalls_on_disk`): ids, times
+  and hashes of the words asked and of the scope, never a question or a name,
+  nothing older than ten minutes, and not part of a backup. A signal drawn
+  across two commands therefore carries no question. Erasing a scope drops its
+  memories from both.
 
 The measure is `signal_agreement()` (`houkai eval signals`): for memories that
 have both, how often a drawn signal says what was said outright. Until that is
@@ -4183,12 +4228,10 @@ drawn from use is left out unless `--implicit`, since a set made of it cannot
 check it), and with `--gaps` from the gaps closed by hand, each a question and
 the memory chosen as its answer.
 
-**Left out:** the CLI is a new process for each command, so it draws nothing
-from use (it has `houkai feedback`). `recall_pack` and `auto_context` are not
-counted as a recall an agent read. A gap is not opened by itself when a recall
-comes back empty: whether that was a miss is the agent's call. Automatic
-closing compares with the question as it was asked, so a gap worded far from
-its answer is closed by hand.
+**Left out:** automatic closing compares with the question as it was asked, so
+a gap worded far from its answer is closed by hand. An echo is looked for only
+where a surface stores one memory or a batch, not in ingest, facts or the
+diary.
 
 ---
 

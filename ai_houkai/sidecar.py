@@ -99,6 +99,8 @@ SIDECARS = (
     SidecarSpec("autolinks", ("autolinks.{key}.json",), backup=True),
     SidecarSpec("corecall", ("corecall.{key}.json",), backup=True),
     SidecarSpec("maintenance", ("maintenance.state.{key}.json",), backup=True),
+    # The last few minutes of what was shown, for learning from use.
+    SidecarSpec("recalls", ("recalls.{key}.json",)),
     # Made again from the collection.
     SidecarSpec("links", ("links.{key}.json",)),
     SidecarSpec("wakeup", ("wakeup.{key}.md",)),

@@ -115,6 +115,7 @@ class AsyncMemoryStore:
         feedback_log_queries: bool = False,
         corecall: bool = False,
         gap_threshold: float | None = None,
+        gap_on_miss: float | None = None,
         implicit_feedback: bool = False,
         privacy: Literal["off", "tag", "redact"] = "off",
         pii_kinds: Iterable[str] | None = None,
@@ -152,6 +153,7 @@ class AsyncMemoryStore:
             feedback_log_queries=feedback_log_queries,
             corecall=corecall,
             gap_threshold=gap_threshold,
+            gap_on_miss=gap_on_miss,
             implicit_feedback=implicit_feedback,
             privacy=privacy,
             pii_kinds=pii_kinds,
@@ -474,8 +476,12 @@ class AsyncMemoryStore:
         return await self.run(self.sync.feedback, memory_ids, signal, weight=weight, query=query,
                               via=via)
 
-    async def note_recall(self, query: str, memory_ids: Iterable[str]) -> None:
-        await self.run(self.sync.note_recall, query, memory_ids)
+    async def note_recall(self, query: str, memory_ids: Iterable[str], *, pack: bool = False,
+                          narrowed: bool = False) -> None:
+        await self.run(self.sync.note_recall, query, memory_ids, pack=pack, narrowed=narrowed)
+
+    async def note_write(self, memory_ids: Iterable[str]) -> int:
+        return await self.run(self.sync.note_write, memory_ids)
 
     async def note_use(self, memory_ids: Iterable[str], how: str = "opened") -> int:
         return await self.run(self.sync.note_use, memory_ids, how)

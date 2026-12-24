@@ -45,7 +45,11 @@ def list_(
         typer.echo(f"{out.short_id(gap.id)}  asked {gap.access_count + 1}x  {gap.text}{answer}")
     closing = (f"closed by itself at similarity {state['threshold']:g}"
                if state["auto_resolve"] else "closed by hand only")
-    typer.echo(f"{state['open']} open, {state['resolved']} resolved; {closing}.", err=True)
+    auto = state["auto_opened"]
+    opened = (f" {auto['open'] + auto['resolved']} opened by the store, "
+              f"{auto['resolved']} of them answered." if state["auto_open"] or any(auto.values())
+              else "")
+    typer.echo(f"{state['open']} open, {state['resolved']} resolved; {closing}.{opened}", err=True)
 
 
 def resolve(

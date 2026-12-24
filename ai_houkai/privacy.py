@@ -3,7 +3,8 @@
 Pattern-based and best-effort, like :mod:`ai_houkai.redact`: it catches the
 shapes in ``data/pii_patterns.json``, checked where a check exists (Luhn for
 card numbers, mod 97 for IBANs), and nothing else. A name, an address or a
-number written out in words passes through. Standard library only, so a client
+number written out in words passes through, and so does an address spelled
+``name (at) host``. Standard library only, so a client
 hook can use it without loading the store.
 """
 
@@ -15,7 +16,7 @@ from dataclasses import dataclass
 from typing import Callable, Collection, Iterable
 
 from ai_houkai.data import load
-from ai_houkai.redact import redact_secrets
+from ai_houkai.redact import plain_view, redact_secrets
 
 PRIVACY_MODES = ("off", "tag", "redact")
 PRIVACY_ENV = "AI_HOUKAI_PRIVACY"
@@ -102,13 +103,17 @@ def find_pii(text: str, kinds: Collection[str] | None = None) -> list[Finding]:
     Credentials are not located here; :func:`pii_kinds` and :func:`redact_pii`
     cover them."""
     wanted = default_kinds() if kinds is None else kinds
+    plain, origin = plain_view(text)
     found: list[Finding] = []
     for kind, pattern, check, _ in _patterns():
         if kind not in wanted:
             continue
-        for match in pattern.finditer(text):
+        for match in pattern.finditer(plain):
             if check is None or check(match[0]):
-                found.append(Finding(kind, match.start(), match.end()))
+                start, end = match.span()
+                if origin is not None:
+                    start, end = origin[start], origin[end - 1] + 1
+                found.append(Finding(kind, start, end))
     # The earliest wins, then the longest; a later one inside it is dropped.
     found.sort(key=lambda f: (f.start, f.start - f.end))
     kept: list[Finding] = []

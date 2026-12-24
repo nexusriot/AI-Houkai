@@ -302,7 +302,7 @@ Left out, and named so:
 
 ## Tier 5 — bets
 
-In the working tree, not yet committed. Both are built, off by default, and
+Both are built, off by default, and
 **experimental: the gate below is not met.**
 
 | Bet | State |
@@ -326,14 +326,42 @@ Where the gate stands:
   default similarity of 0.65 and prove nothing about a store in use. Both stay
   experimental until someone runs the two commands on one.
 
+What Tier 5 left out is Tier 6.
+
+## Tier 6 — the rest of the bets · M
+
+In the working tree, not yet committed. All of it sits behind the experimental
+switches, and **the Tier 5 gate still stands: none of it has shown a gain on a
+store in use.**
+
+| Item | State |
+|---|---|
+| **Packs and the CLI feed learning from use** | Built ([DESIGN.md](DESIGN.md) §40). `recall_pack` and `auto_context` count as recalls (the first twenty results). The CLI keeps the last ten minutes of what it showed in `recalls.<key>.json`, as ids and hashes with no text, so one command can credit what another showed |
+| **A gap opened by itself** | Built (§40), behind `gap_on_miss`: a recall that shows nothing close to the question opens a gap tagged `auto`. With `gap_resolve` the loop closes with nobody saying anything |
+| **Echo, supersede and forget as signals** | Built (§40), behind `implicit_feedback`: storing something that builds on a result is a weak `helpful`; superseding or forgetting one is a weak `unhelpful` |
+
+**Acceptance:** each is off by default and does nothing until switched on;
+none can fail the recall or the write it follows; a read with `touch=false`
+draws nothing; the file the CLI keeps holds no question and no scope name, and
+an erasure reaches it.
+
+**Gate:** the same as Tier 5, with one measure more.
+
+- `houkai eval signals` now reports `echoed`, `superseded` and `forgotten`
+  beside the others: a kind that agrees with outright feedback less than half
+  the time should lose its weight or go.
+- `houkai gap list` says how many of the gaps the store opened were ever
+  answered. That share is the measure for `gap_on_miss`.
+- **Two numbers are guesses**: the similarity below which a recall is a miss
+  (0.3) and the one above which a new memory is an echo (0.6). Neither was
+  measured, not even on a made-up sample.
+
 Left out, and named so:
 
-- **The CLI draws nothing from use** (a process per command), and
-  `recall_pack` / `auto_context` are not counted as a recall an agent read.
-- **A gap is not opened by itself** when a recall comes back empty.
-- **Echo as a signal** (a new memory that builds on a recalled one) and
-  supersede or forget as negative signals: each is plausible and none has
-  data behind it.
+- **An echo is looked for only where a surface stores a memory or a batch**,
+  not in ingest, facts or the diary.
+- **A signal drawn across two CLI commands carries no question**, since the
+  file keeps none, so `houkai eval harvest --implicit` gets nothing from it.
 
 ---
 

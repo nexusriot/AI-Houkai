@@ -113,7 +113,7 @@ from ai_houkai.memory_system.curation import MergeError
 from ai_houkai.memory_system.sanitize import remote_default
 from ai_houkai.memory_system.autolinks import MAX_LINKS, MAX_PER_MEMORY
 from ai_houkai.memory_system.corecall import MIN_COUNT
-from ai_houkai.memory_system.gaps import gap_report
+from ai_houkai.memory_system.gaps import gap_report, narrowed
 from ai_houkai.memory_system.backup import DEFAULT_DIR, BackupError
 from ai_houkai.memory_system.context import CONTEXT_KEYS
 from ai_houkai.memory_system.entities import auto_entities
@@ -282,6 +282,8 @@ def remember(
                 for c in e.conflicts
             ],
         }
+    if not deduped:
+        get_store().note_write([mem.id])
     return {"id": mem.id, "stored": not deduped, "importance": mem.importance,
             "expires_at": mem.expires_at or None, "pinned": mem.pinned,
             "trust": mem.trust, **_evicted_since(evicted)}
@@ -324,6 +326,7 @@ def remember_many(
     # facts when it had written none. Distinct ids also collapse intra-batch
     # duplicates, which map to one row.
     created = {m.id for m in mems if m.created_at >= started}
+    get_store().note_write(created)
     return {"stored": len(created), "ids": [m.id for m in mems], **_evicted_since(evicted)}
 
 
@@ -533,7 +536,11 @@ def recall(
             "expires_at": m.expires_at or None,
         }
 
-    get_store().note_recall(query, [hit[0].id for hit in hits])
+    if touch:   # a read that leaves no trace is not an agent at work
+        get_store().note_recall(
+            query, [hit[0].id for hit in hits],
+            narrowed=narrowed(type, tag, min_importance, source, since, until, entity, as_of,
+                              exclude_tags, include_superseded, include_expired))
     if explain or context:
         rows = []
         for m, score, extra in hits:
@@ -659,6 +666,11 @@ def recall_pack(
         exclude_tags=exclude_tags,
         surface_conflicts=surface_conflicts,
     )
+    if touch:
+        get_store().note_recall(
+            query, [item.memory.id for item in pack.items], pack=True,
+            narrowed=narrowed(type, tag, min_importance, source, since, until, entity, as_of,
+                              exclude_tags, include_superseded))
     return {
         "text": pack.text,
         "used_tokens": pack.used_tokens,
@@ -749,6 +761,9 @@ def auto_context(
         fence=fence,
         weights=_weights(None, utility=utility_weight),
     )
+    if touch:   # a task is not a question: what it lacks is no gap
+        get_store().note_recall(task, [item.memory.id for item in pack.items], pack=True,
+                                narrowed=True)
     return {
         "text": pack.text,
         "queries": pack.queries,
@@ -894,6 +909,7 @@ def get(memory_id: str) -> dict[str, Any]:
 @mcp.tool()
 def forget(memory_id: str) -> dict[str, Any]:
     """Permanently delete a memory by id."""
+    get_store().note_use([memory_id], "forgotten")
     return {"deleted": get_store().forget(memory_id)}
 
 
@@ -1178,6 +1194,7 @@ def supersede(old_id: str, new_id: str) -> dict[str, Any]:
     """
     try:
         get_store().supersede(old_id=old_id, new_id=new_id)
+        get_store().note_use([old_id], "superseded")
         return {"ok": True, "old_id": old_id, "new_id": new_id}
     except (KeyError, ValueError) as e:
         return {"ok": False, "error": str(e)}

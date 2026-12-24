@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import socket
+from http.client import HTTPException
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -181,7 +182,9 @@ class HoukaiClient:
                 if not isinstance(value, str) or not value.strip() or any(
                         c in value for c in "\r\n"):
                     raise ValueError(f"{name} must be a non-empty single line")
-                self._headers[SCOPE_HEADERS[name]] = value
+                # http.client writes a header as Latin-1; this makes the
+                # bytes on the wire the UTF-8 the server reads.
+                self._headers[SCOPE_HEADERS[name]] = value.encode("utf-8").decode("latin-1")
         handlers: list[Any] = [_NoRedirect()]
         if not trust_env:
             handlers.append(ProxyHandler({}))
@@ -221,7 +224,7 @@ class HoukaiClient:
                 return payload
             message = (payload.get("error") if isinstance(payload, Mapping) else None) or exc.reason
             raise HoukaiError(exc.code, str(message), payload) from None
-        except (URLError, socket.timeout, ConnectionError, TimeoutError) as exc:
+        except (URLError, HTTPException, socket.timeout, ConnectionError, TimeoutError) as exc:
             reason = getattr(exc, "reason", exc)
             raise HoukaiConnectionError(f"{method} {self.base_url}{path}: {reason}") from exc
 

@@ -27,6 +27,7 @@ from ai_houkai.memory_system.models import ReadOnlyError
 QUESTION = "where does the staging cluster run"
 ANSWER = "the staging cluster does run where Frankfurt is"
 OTHER = "lunch on friday is soup and bread"
+NO_AUTO = {"auto_open": False, "miss": None, "auto_opened": {"open": 0, "resolved": 0}}
 
 
 def words(texts):
@@ -63,7 +64,7 @@ def test_a_gap_is_a_memory_of_its_own(make):
         "id": gap.id, "question": QUESTION, "status": "open", "answered_by": None,
         "opened_at": gap.created_at, "resolved_at": None, "asked": 1, "tags": ["infra"]}
     assert store.gap_status() == {"open": 1, "resolved": 0, "auto_resolve": False,
-                                  "threshold": None}
+                                  "threshold": None, **NO_AUTO}
 
 
 def test_asking_again_stores_nothing(make):
@@ -155,7 +156,7 @@ def test_the_answer_closes_the_gap(make):
     closing = [e for e in store.journal.read(op="supersede")]
     assert [(e.id, e.actor, e.meta["new_id"]) for e in closing] == [(gap.id, GAP_ACTOR, answer.id)]
     assert store.gap_status() == {"open": 1, "resolved": 1, "auto_resolve": True,
-                                  "threshold": 0.6}
+                                  "threshold": 0.6, **NO_AUTO}
     assert store.restore(gap.id), "and a wrong closing is taken back like any other"
     assert store.undo(store.journal.tail(1)[0]) is not None
 
@@ -179,7 +180,7 @@ def test_a_gap_does_not_answer_a_gap(make):
     gap, _ = store.gap_open(QUESTION)
     store.gap_open(QUESTION + " today")
     assert store.gap_status() == {"open": 2, "resolved": 0, "auto_resolve": True,
-                                  "threshold": 0.3}
+                                  "threshold": 0.3, **NO_AUTO}
     assert not store.get(gap.id).superseded_by
 
 

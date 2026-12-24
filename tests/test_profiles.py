@@ -74,7 +74,7 @@ def test_a_parameter_left_out_still_works(monkeypatch, tmp_path):
             seen.update(kw)
             return []
 
-        def note_recall(self, query, ids):
+        def note_recall(self, query, ids, **how):
             pass
     monkeypatch.setattr(server, "get_store", Store)
     monkeypatch.setenv(PROFILE_ENV, "core")

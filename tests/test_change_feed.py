@@ -446,6 +446,87 @@ def test_waiting_ends_with_a_write_and_blocks_nobody(server, store):
     assert result["at"] - written < http_mod.WAIT_POLL_SECONDS + 1.0
 
 
+def _scoped_call(url: str, owner: str, body=None):
+    request = Request(url, data=json.dumps(body).encode() if body is not None else None,
+                      headers={"X-Houkai-Owner": owner})
+    with urlopen(request, timeout=40) as r:
+        return r.status, json.loads(r.read())
+
+
+def test_a_scoped_wait_blocks_nobody_either(server, store):
+    """It used to wait with the store lock held: the write that would end the
+    wait could not start, and neither could anything else."""
+    store.remember("before")
+    result: dict = {}
+
+    def wait():
+        result["page"] = _scoped_call(f"{server}/changes?since=1&wait=20", "alice")[1]
+        result["at"] = time.monotonic()
+    waiter = threading.Thread(target=wait)
+    waiter.start()
+    time.sleep(0.4)
+    started = time.monotonic()
+    assert _call(f"{server}/stats")[0] == 200
+    status, _ = _scoped_call(f"{server}/memories", "alice", {"text": "alice writes"})
+    written = time.monotonic()
+    assert status == 201 and written - started < 5.0
+    waiter.join(10)
+    assert not waiter.is_alive()
+    assert [c["seq"] for c in result["page"]["changes"]] == [2]
+    assert result["at"] - written < http_mod.WAIT_POLL_SECONDS + 1.0
+
+
+def test_the_store_scope_is_only_entered_under_the_lock(store, monkeypatch):
+    """Every request shares one store object, and its scope with it. A request
+    that entered a scope beside another, even the empty one, put back a stale
+    scope when it ended: the other request went on unscoped, or the server
+    stayed in somebody's scope."""
+    httpd = make_server(host="127.0.0.1", port=0, store=store)
+    lock = httpd.store_lock
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = "http://%s:%s" % httpd.server_address
+    entered = []
+    real = store.scoped
+
+    def watched(*args, **kwargs):
+        entered.append(lock.locked())
+        return real(*args, **kwargs)
+    monkeypatch.setattr(store, "scoped", watched)
+    try:
+        store.remember("before")
+        assert _call(f"{base}/changes?since=0")[0] == 200
+        assert _call(f"{base}/changes?since=1&wait=0.3")[0] == 200
+        assert _scoped_call(f"{base}/changes?since=0", "alice")[0] == 200
+        assert _call(f"{base}/stats")[0] == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert entered == [True] * 4
+
+
+def test_a_wait_beside_scoped_requests_leaves_every_scope_as_it_was(server, store):
+    with store.scoped(owner_id="bob"):
+        store.remember("bob's note")
+    head = store.journal.head()
+    pages: list = []
+    waiters = [threading.Thread(target=lambda: pages.append(
+        _call(f"{server}/changes?since={head}&wait=3")[1])) for _ in range(4)]
+    for waiter in waiters:
+        waiter.start()
+    time.sleep(0.3)
+    seen = []
+    for n in range(12):
+        _scoped_call(f"{server}/memories", "alice", {"text": f"alice's note {n}"})
+        seen += [m["text"] for m in _scoped_call(f"{server}/memories?limit=50", "alice")[1][
+            "memories"]]
+    for waiter in waiters:
+        waiter.join(10)
+    assert seen and not [text for text in seen if "bob" in text]
+    assert not store.scope, "nothing is left of any request's scope"
+    assert len(_call(f"{server}/memories?limit=50")[1]["memories"]) == 13
+    assert all(page["changes"] for page in pages)
+
+
 def test_waiting_gives_up_at_the_deadline(server, store):
     store.remember("quiet")
     started = time.monotonic()

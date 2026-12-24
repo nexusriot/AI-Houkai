@@ -154,7 +154,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         quota_decay: Mapping[str, float] | None = None,
         feedback_log_queries: bool = False,
         corecall: bool = False,
-        gap_threshold: float | None = None,
+        gap_threshold: float | None = None, gap_on_miss: float | None = None,
         implicit_feedback: bool = False,
         scope: "Scope | Mapping[str, Any] | None" = None,
         privacy: Literal["off", "tag", "redact"] = "off",
@@ -232,7 +232,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         self._entity_fn          = entity_fn
         self._init_feedback(feedback_log_queries)
         self._init_corecall(corecall)
-        self._init_gaps(gap_threshold)
+        self._init_gaps(gap_threshold, gap_on_miss)
         self._init_implicit(implicit_feedback)
         self._init_privacy(privacy, pii_kinds)
         self._registry: tuple[int, EntityRegistry] | None = None

@@ -14,6 +14,12 @@ by itself if the answer is forgotten.
 closes a gap by itself when a memory is stored whose text is that close to the
 question. Whether a threshold is right for a store is measured, not assumed:
 :meth:`gap_replay` plays the gaps people closed by hand through it.
+
+Also experimental and off by default: a store opened with ``gap_on_miss``
+opens a gap by itself when a recall an agent made shows nothing that close to
+what was asked. Such a gap carries the tag ``auto``, and ``gap_status`` says
+how many of them were ever answered, which is the measure of whether opening
+them is worth it.
 """
 
 from __future__ import annotations
@@ -27,13 +33,18 @@ from .models import Memory, content_hash
 from .textmath import _cosine_sim
 from .validate import validate_choice
 
-__all__ = ["GAP_ACTOR", "GAP_SOURCE", "GAP_TAG", "GAP_THRESHOLD", "GapsMixin", "gap_report"]
+__all__ = ["GAP_ACTOR", "GAP_AUTO_TAG", "GAP_MISS", "GAP_SOURCE", "GAP_TAG", "GAP_THRESHOLD",
+           "GapsMixin", "gap_report"]
 
 GAP_TAG = "gap"
 GAP_SOURCE = "gap"
 GAP_ACTOR = "gaps"          # who the journal says closed a gap, when the store did
 GAP_THRESHOLD = 0.65        # what `gap_resolve = true` means in a config file
+GAP_AUTO_TAG = "auto"       # on a gap the store opened by itself
+GAP_MISS = 0.3              # what `gap_on_miss = true` means; not measured
 GAP_STATUSES = ("open", "resolved", "all")
+MAX_AUTO_OPEN = 200         # gaps opened by the store and still open: no more are added
+MISS_WORDS = (3, 60)        # a question worth tracking has this many words
 MAX_CHECKED = 500           # open gaps looked at per write, newest first
 VECTOR_BATCH = 500          # vectors read from the store at a time
 
@@ -42,6 +53,12 @@ log = logging.getLogger(__name__)
 
 def _scope_of(mem: Memory) -> tuple[str, str, str]:
     return mem.owner_id, mem.agent_id, mem.session_id
+
+
+def narrowed(*filters: Any) -> bool:
+    """Whether a search was limited by any of *filters* (its type, tag,
+    source, dates and so on): finding little is then no sign of a gap."""
+    return any(f not in (None, "", (), [], False) for f in filters)
 
 
 def is_gap(mem: Memory) -> bool:
@@ -60,12 +77,38 @@ def gap_report(gap: Memory) -> dict[str, Any]:
 class GapsMixin:
     """Tracked unknowns, mixed into :class:`MemoryStore`."""
 
-    def _init_gaps(self, threshold: float | None) -> None:
-        if threshold is not None and (isinstance(threshold, bool)
-                                      or not isinstance(threshold, (int, float))
-                                      or not 0.0 < threshold <= 1.0):
-            raise ValueError("gap_threshold must be a number above 0 and at most 1, or None")
+    def _init_gaps(self, threshold: float | None, on_miss: float | None = None) -> None:
+        for name, value in (("gap_threshold", threshold), ("gap_on_miss", on_miss)):
+            if value is not None and (isinstance(value, bool)
+                                      or not isinstance(value, (int, float))
+                                      or not 0.0 < value <= 1.0):
+                raise ValueError(f"{name} must be a number above 0 and at most 1, or None")
         self._gap_threshold = None if threshold is None else float(threshold)
+        self._gap_on_miss = None if on_miss is None else float(on_miss)
+
+    def _gap_missed(self, query: str, shown: Sequence[str]) -> Memory | None:
+        """Open a gap for *query* if the recall that showed *shown* found
+        nothing close to it; returns the gap. Never fails the recall."""
+        floor = self._gap_on_miss
+        if floor is None or self.read_only:  # type: ignore[attr-defined]
+            return None
+        question = query.strip()
+        if not MISS_WORDS[0] <= len(question.split()) <= MISS_WORDS[1]:
+            return None
+        try:
+            if shown:
+                asked = self._query_embedding(question)  # type: ignore[attr-defined]
+                held = self._stored_vectors(shown).values()
+                if any(_cosine_sim(asked, v) >= floor for v in held):
+                    return None
+            mine = [g for g in self._gap_rows() if not g.superseded_by]
+            if sum(1 for g in mine if GAP_AUTO_TAG in g.tags) >= MAX_AUTO_OPEN:
+                return None
+            with self.as_actor(GAP_ACTOR):  # type: ignore[attr-defined]
+                return self.gap_open(question, tags=[GAP_AUTO_TAG])[0]
+        except Exception:  # noqa: BLE001 — the recall it follows has been answered
+            log.warning("could not open a gap for a recall that found nothing", exc_info=True)
+            return None
 
     def gap_open(self, question: str, *, tags: Iterable[str] = (),
                  importance: float | None = None) -> tuple[Memory, bool]:
@@ -126,9 +169,13 @@ class GapsMixin:
         them by itself."""
         rows = self._gap_rows()
         closed = sum(1 for g in rows if g.superseded_by)
+        auto = [g for g in rows if GAP_AUTO_TAG in g.tags]
         return {"open": len(rows) - closed, "resolved": closed,
                 "auto_resolve": self._gap_threshold is not None,
-                "threshold": self._gap_threshold}
+                "threshold": self._gap_threshold,
+                "auto_open": self._gap_on_miss is not None, "miss": self._gap_on_miss,
+                "auto_opened": {"open": sum(1 for g in auto if not g.superseded_by),
+                                "resolved": sum(1 for g in auto if g.superseded_by)}}
 
     def _gap_limit(self, threshold: float | None) -> float:
         if threshold is None:

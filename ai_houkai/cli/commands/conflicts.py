@@ -87,6 +87,7 @@ def supersede(
         raise typer.Exit(1)
     with out.friendly_errors():
         store.supersede(old, new)
+        store.note_use([old], "superseded")
     typer.echo(f"{out.short_id(old)} superseded by {out.short_id(new)}")
 
 

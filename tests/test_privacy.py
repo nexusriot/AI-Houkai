@@ -94,6 +94,31 @@ class TestScanner:
         assert redact_pii(f"Dear Sam, ({EMAIL}), thanks.")[0] == \
             "Dear Sam, ([REDACTED:email]), thanks."
 
+    @pytest.mark.parametrize("text, redacted, kind", [
+        ("\uff2a\uff2f\uff28\uff2e\uff20example.com", "[REDACTED:email]", "email"),
+        ("j\u200bohn@example.com", "[REDACTED:email]", "email"),
+        ("to jo\u00adhn@exam\u200dple.com, ok", "to [REDACTED:email], ok", "email"),
+        ("card \uff14\uff11\uff11\uff11 1111 1111 1111 end", "card [REDACTED:card] end", "card"),
+        ("ssn 078\u200b-05-1120", "ssn [REDACTED:ssn]", "ssn"),
+        ("\u200bjohn@example.com\u200b", "\u200b[REDACTED:email]\u200b", "email"),
+        ("Zo\u00eb, \u00bd done: zoe@example.com", "Zo\u00eb, \u00bd done: [REDACTED:email]", "email"),
+    ])
+    def test_found_however_it_is_written(self, text, redacted, kind):
+        """Full-width letters and characters that take no room read the same
+        to a person; they used to pass, or leave a part of the value behind."""
+        assert redact_pii(text) == (redacted, [kind])
+        assert redact_pii(redacted) == (redacted, [])
+
+    def test_findings_in_such_a_text_say_where_in_it(self):
+        text = "\u00e9 j\u200bohn@example.com \ufb01n"
+        (found,) = find_pii(text)
+        assert text[found.start:found.end] == "j\u200bohn@example.com"
+
+    @pytest.mark.parametrize("text", ["h\u00e9llo w\u00f6rld \ufb01ne", "\u30e6\u30fc\u30b6\u30fc",
+                                      "a\u200db", "\u200b", "\u00bd of \u2460"])
+    def test_other_scripts_are_left_alone(self, text):
+        assert redact_pii(text) == (text, [])
+
     def test_findings_say_where(self):
         text = f"a {EMAIL} b {CARD} c"
         found = find_pii(text)
