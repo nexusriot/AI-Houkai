@@ -23,6 +23,13 @@ from __future__ import annotations
 
 import os
 
+# Typer colours its usage errors when GITHUB_ACTIONS (or FORCE_COLOR) is set,
+# even into CliRunner's buffer, and the escape codes split option names such as
+# ``--as-of`` so a plain substring assertion passes locally and fails in CI.
+# Read once when typer.rich_utils is imported, so it is set before anything
+# imports the CLI.
+os.environ["_TYPER_FORCE_DISABLE_TERMINAL"] = "1"
+
 import pytest
 from chromadb.api.shared_system_client import SharedSystemClient
 

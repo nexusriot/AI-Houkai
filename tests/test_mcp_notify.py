@@ -256,6 +256,22 @@ class TestListening:
                     return await heard(sub, 1, within=0.5)
         assert asyncio.run(go()) == []
 
+    @pytest.mark.parametrize("left_at", [0, 1, 5])
+    def test_nor_when_they_arrive_before_the_first_look(self, server, monkeypatch, left_at):
+        """Where an earlier listener left the watcher must not matter to the
+        next one, however soon after the write they come (on a fast disk,
+        sooner than one interval)."""
+        monkeypatch.setenv(notify.INTERVAL_ENV, "0.3")
+        server.get_store()
+        server.mcp.notifier._watcher.cursor = left_at
+
+        async def go():
+            async with Client(server.mcp) as client:
+                await client.call_tool("remember", {"text": "old news"})
+                async with client.listen(resource_subscriptions=[RECENT]) as sub:
+                    return await heard(sub, 1, within=0.7)
+        assert asyncio.run(go()) == []
+
     def test_two_clients_each_get_theirs(self, server):
         async def go():
             async with Client(server.mcp) as one, Client(server.mcp) as two:

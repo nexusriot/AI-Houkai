@@ -105,13 +105,21 @@ class ChangeWatcher:
 
     def __init__(self) -> None:
         self.cursor: int | None = None
+        self.forgotten = 0          # times told to start again
+        self._followed: Any = None  # the journal the cursor counts in
 
     def forget(self) -> None:
         """Nobody is listening: the next look starts from the present."""
         self.cursor = None
+        self.forgotten += 1
 
     def look(self, store: MemoryStore) -> set[str]:
         """The resources changed since the last look; none on the first."""
+        followed = getattr(store.journal, "path", None)
+        if followed != self._followed:
+            # Another store: a number from the last one means nothing here.
+            self._followed = followed
+            self.cursor = None
         if self.cursor is None:
             self.cursor = store.journal.head()
             return set()
@@ -136,9 +144,12 @@ class CountingBus(InMemorySubscriptionBus):
     def __init__(self) -> None:
         super().__init__()
         self.listeners = 0
+        self.arriving: Callable[[], None] | None = None  # called before each joins
         self._count = threading.Lock()
 
     def subscribe(self, listener: Callable[[ServerEvent], None]) -> Callable[[], None]:
+        if self.arriving is not None:
+            self.arriving()
         leave = super().subscribe(listener)
         with self._count:
             self.listeners += 1
@@ -169,6 +180,7 @@ class Notifier:
         self._lock = lock
         self._interval = interval
         self._watcher = ChangeWatcher()
+        self.bus.arriving = self._arriving
         self._legacy: dict[str, weakref.WeakSet[Any]] = {}
         self._running = 0
 
@@ -179,7 +191,15 @@ class Notifier:
         lowlevel.add_request_handler("resources/unsubscribe", UnsubscribeRequestParams,
                                      self._unsubscribe)
 
+    def _arriving(self) -> None:
+        """Somebody is about to listen. When nobody was, what the watcher last
+        saw is from before they came: without this, a client arriving sooner
+        than the next look was told of changes made while nobody listened."""
+        if not self.wanted:
+            self._watcher.forget()
+
     async def _subscribe(self, ctx: Any, params: SubscribeRequestParams) -> EmptyResult:
+        self._arriving()
         uri = str(params.uri)
         if uri not in self._legacy and len(self._legacy) >= MAX_LEGACY:
             self._drop_empty()
@@ -239,7 +259,12 @@ class Notifier:
         if not self.wanted:
             self._watcher.forget()
             return set()
+        forgotten = self._watcher.forgotten
         uris = await anyio.to_thread.run_sync(self._look)
+        if forgotten != self._watcher.forgotten:
+            # Whoever was listening left and somebody else came during the
+            # look: what it found happened before they arrived.
+            return set()
         await self.publish(uris)
         return uris
 
