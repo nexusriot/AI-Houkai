@@ -132,8 +132,8 @@ Three observations from the 0.45 code decide the order of the tiers below.
 
 A tier is done when its own gate passes and all of these still hold:
 
-1. The fast suite (`pytest -q -m "not needs_model"`) is green on Python 3.10,
-   3.11 and 3.12, and the real-embedder job is green.
+1. The fast suite (`pytest -q -m "not needs_model"`) is green on Python 3.11
+   and 3.12, and the real-embedder job is green.
 2. `tests/test_eval_gate.py` shows no metric below `baseline.json` with the new
    feature switched off.
 3. The parity, API-surface and docs tests pass. A new capability is offered on

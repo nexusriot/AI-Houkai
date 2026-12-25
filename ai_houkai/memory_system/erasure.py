@@ -140,23 +140,30 @@ def scrub_index_slack(directory: Path) -> int:
     """
     cleaned = 0
     for header in directory.rglob("header.bin"):
-        data = header.with_name("data_level0.bin")
         try:
             head = header.read_bytes()
-            if len(head) < 36 or not data.is_file():
+            if len(head) < 36:
                 continue
             version, _, room, used, each = struct.unpack_from("<IQQQQ", head)
-            size = data.stat().st_size
-            if version != 1 or not each or room * each != size or used > room:
+            if version != 1 or not each or used > room:
                 continue
-            start = used * each
-            with open(data, "r+b") as f:
-                f.seek(start)
-                if not f.read().strip(b"\0"):
+            # The vectors, and beside them one 4-byte count per slot, which is
+            # allocated the same way and holds the same leftovers.
+            for name, width in (("data_level0.bin", each), ("length.bin", 4)):
+                data = header.with_name(name)
+                if not data.is_file():
                     continue
-                f.seek(start)
-                f.write(bytes(size - start))
-            cleaned += 1
+                size = data.stat().st_size
+                if room * width != size:
+                    continue
+                start = used * width
+                with open(data, "r+b") as f:
+                    f.seek(start)
+                    if not f.read().strip(b"\0"):
+                        continue
+                    f.seek(start)
+                    f.write(bytes(size - start))
+                cleaned += 1
         except (OSError, struct.error):
             continue
     return cleaned

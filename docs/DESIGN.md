@@ -1368,7 +1368,7 @@ LLM API  ──►  assistant reply to user
 
 ## 11. Test Architecture
 
-### 3366 tests across 98 files
+### 3369 tests across 98 files
 
 | File | Tests | What it covers |
 |---|---|---|
@@ -1446,7 +1446,7 @@ LLM API  ──►  assistant reply to user
 | `test_change_feed.py` | 44 | Journal numbers and checksums, several processes writing, rotation, 0.40.1 journals, `verify`, `changes()` paging and resets, `GET /changes` waiting |
 | `test_freshness.py` | 19 | **Several processes, one store**: a recall finds what another process wrote, processes writing at once lose nothing, the index is locked whenever it is used and never while embedding, a write that happened is no error, nothing is lost when both save the index, the index is loaded again only for new vectors; a full disk neither hangs the engine nor loses anything (needs `unshare`) |
 | `test_mcp_wire.py` | 9 | Every MCP tool called by an SDK client in JSON-RPC; the listed surface, every resource read and every prompt rendered in both protocol revisions; a refused value reaches the model in words |
-| `test_mcp_notify.py` | 29 | **Change notifications**: which addresses a change touches; the watcher (starts at the present, nothing twice, other processes, other collections, scopes, resets, long backlogs); the interval; a `subscriptions/listen` client told of what it asked about and nothing else, of changes made outside the server, not of the past; the older `resources/subscribe` with unsubscribe, a client that left, and a bound on what is kept |
+| `test_mcp_notify.py` | 32 | **Change notifications**: which addresses a change touches; the watcher (starts at the present, nothing twice, other processes, other collections, scopes, resets, long backlogs); the interval; a `subscriptions/listen` client told of what it asked about and nothing else, of changes made outside the server, not of the past; the older `resources/subscribe` with unsubscribe, a client that left, and a bound on what is kept |
 | `test_client.py` | 34 | **HTTP client**: its route table against `parity.json`, every route of a live server called through it; what is sent (escaping, query strings, explicit nulls, scope headers); refusals; errors by status and code, no answer, no redirect followed; imports nothing but the standard library |
 | `test_integrations_langchain.py` | 22 | **LangChain adapters** over a store and over a server: retriever documents and options; chat history order, sessions, window, clear; the core imports neither framework. Skipped without `langchain-core` |
 | `test_integrations_llamaindex.py` | 21 | **LlamaIndex adapters** over a store and over a server: scored nodes whose metadata the model is not shown; the memory block's fenced context and what it stores, inside a real `Memory`. Skipped without `llama-index-core` |

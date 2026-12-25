@@ -363,6 +363,13 @@ class TestIndexSlack:
         assert scrub_index_slack(tmp_path) == 1
         assert data.read_bytes() == b"x" * 48 + bytes(112)
         assert scrub_index_slack(tmp_path) == 0, "nothing left to do"
+        # The per-slot counts beside the vectors are allocated the same way.
+        counts = data.with_name("length.bin")
+        counts.write_bytes(b"y" * 40)
+        assert scrub_index_slack(tmp_path) == 1
+        assert counts.read_bytes() == b"y" * 12 + bytes(28)
+        counts.write_bytes(b"y" * 41)
+        assert scrub_index_slack(tmp_path) == 0, "a size it does not expect"
 
     def test_a_full_index_is_left(self, tmp_path):
         data = self.index(tmp_path / "seg", used=10)
@@ -388,8 +395,9 @@ class TestIndexSlack:
         bob = write_as_bob(store)
         planted = 0
         for data in (tmp_path / "db").rglob("data_level0.bin"):
-            data.write_bytes(CANARY.encode().ljust(data.stat().st_size, b"!"))
-            planted += 1
+            for part in (data, data.with_name("length.bin")):
+                part.write_bytes(CANARY.encode().ljust(part.stat().st_size, b"!"))
+                planted += 1
         receipt = store.erase_scope(ALICE, apply=True)
         assert receipt["vector_store"]["index_files"] == planted
         assert receipt["complete"] and residue(tmp_path) == []
