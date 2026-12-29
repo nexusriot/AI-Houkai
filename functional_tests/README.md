@@ -78,8 +78,8 @@ Needs the package installed with the `cli` extra so the console scripts are on
 `PATH`:
 
 ```bash
-pip install ".[cli,dev]"
-pytest functional_tests/ -v
+make install EXTRAS=dev
+make test-functional
 ```
 
 (If `houkai` / `ai-houkai-serve` aren't installed, the tests skip themselves.)
@@ -87,15 +87,15 @@ pytest functional_tests/ -v
 ## Running in Docker (recommended — hermetic)
 
 The image installs a clean copy of the package, pre-downloads the embedding
-model at build time, and runs offline (`TRANSFORMERS_OFFLINE=1`):
+model at build time, and runs with no network at all (`--network none`):
 
 ```bash
-./functional_tests/run.sh            # unit + functional, in the container
-./functional_tests/run.sh functional # functional suite only
+make test-hermetic                   # unit + functional, in the container
+make test-hermetic SUITE=functional  # functional suite only
 
 # or by hand, from the repo root:
 docker build -f functional_tests/Dockerfile -t ai-houkai-functional .
-docker run --rm ai-houkai-functional
+docker run --rm --network none ai-houkai-functional
 ```
 
 > The first build is large and slow — it pulls CPU-only torch and the

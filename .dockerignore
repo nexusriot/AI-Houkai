@@ -10,3 +10,8 @@ build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.idea/
+.serena/
+# Never let a credential into an image layer.
+.env
+.pypirc

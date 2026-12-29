@@ -1494,17 +1494,18 @@ marker.
 From a checkout, one command gives an environment the fast suite runs in:
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -e ".[test]"   # no torch, no model download
+make install                 # .venv with .[test]: no torch, no model download
 ```
 
-Use `.[dev]` instead to add the local model for the `needs_model` tests. Then,
-with the environment active:
+`make install EXTRAS=dev` adds the local model for the `needs_model` and
+functional tests. Then (`make` alone lists every target):
 
 ```bash
-pytest tests/ -q                       # whole unit suite
-pytest tests/ -q -m "not needs_model"  # the fast subset — no torch, no download
-pytest functional_tests -v             # 21 black-box e2e tests (needs an install)
-./functional_tests/run.sh              # hermetic container: unit + functional
+make test-unit               # the fast subset — no torch, no download
+make test-model              # the needs_model tests
+make test-functional         # 21 black-box e2e tests
+make test-hermetic           # container without a network: unit + functional
+make test-hermetic SUITE=functional   # or SUITE=unit
 ```
 
 The functional suite drives the installed `houkai` / `ai-houkai-serve` console
@@ -1515,6 +1516,22 @@ exercises a genuinely clean install. CI runs the unit and functional suites plus
 This is what makes CI viable: the fast job installs the `[test]` extra, which
 deliberately omits `sentence-transformers`, and asserts the module is absent so
 the promise cannot rot.
+
+### Building and publishing
+
+```bash
+make build                   # wheel + sdist into dist/, then `twine check`
+make build-docker            # the same in a container, built without a network
+make publish-docker REPOSITORY=testpypi   # build and upload a rehearsal
+make publish-docker          # build and upload to PyPI (`make publish`: no docker)
+make clean                   # build output and caches; never a store or .venv
+```
+
+Publishing takes an API token from `TWINE_PASSWORD`, or else `~/.pypirc`. It
+refuses a checkout with uncommitted changes (`ALLOW_DIRTY=1` overrides) and asks
+before uploading (`YES=1` answers for it), because PyPI never takes the same
+version twice: raise `version` in `pyproject.toml` first. The container sees the
+token only while it uploads; it is never part of an image.
 
 ### Test isolation strategy
 
