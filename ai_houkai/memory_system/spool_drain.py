@@ -16,6 +16,7 @@ from ai_houkai.sidecar import exclusive_lock
 from ai_houkai.transcripts import normalize_transcript
 
 from .identity import EmbedderMismatchError
+from .session_distill import file_facts
 from .wakeup import refresh_snapshot
 
 if TYPE_CHECKING:
@@ -59,6 +60,8 @@ def _run_job(store: "MemoryStore", job: spool.SpoolJob, max_chunks: int | None,
         res = store.ingest_transcript(transcript, max_chunks=max_chunks)
         result.chunks_ingested += res.added
         return res.complete
+    elif job.kind == "facts":
+        file_facts(store, payload)
     elif job.kind != "wakeup_refresh":
         raise ValueError(f"unknown job kind {job.kind!r}")
     return True

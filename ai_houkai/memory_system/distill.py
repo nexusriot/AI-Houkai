@@ -34,7 +34,7 @@ from .trust import TRUST_LEVELS, worst_trust
 if TYPE_CHECKING:
     from ai_houkai.llm import LLM
 
-__all__ = ["ACTIONS", "DistillMixin", "render_turns"]
+__all__ = ["ACTIONS", "DistillMixin", "extract_facts", "render_turns"]
 
 DISTILL_ACTOR = "distill"
 ACTIONS = ("add", "update", "merge", "noop")
@@ -141,6 +141,11 @@ def _extract(model: "LLM", windows: Sequence[str], max_facts: int) -> list[str]:
     return list(facts.values())
 
 
+def extract_facts(turns: Iterable[Any], model: "LLM", *, max_facts: int = MAX_FACTS) -> list[str]:
+    """What *model* finds worth keeping in a conversation. Needs no store."""
+    return _extract(model, _windows(render_turns(turns)), max_facts)
+
+
 def _may_change(mem: Memory) -> bool:
     """Whether a memory may be superseded or added to from here: not a fact
     with its own history, a piece of an ingested document, or its card."""
@@ -190,17 +195,25 @@ class DistillMixin:
             raise ValueError(f"trust must be one of {', '.join(TRUST_LEVELS)}")
         if isinstance(max_facts, bool) or not isinstance(max_facts, int) or max_facts < 1:
             raise ValueError("max_facts must be a whole number >= 1")
-        write = {"type": type, "tags": sorted(dict.fromkeys(tags)), "importance": importance,
-                 "source": source, "trust": trust}
-        facts = _extract(model, _windows(render_turns(turns)), max_facts)
-        # As they will be stored: a plan is a file too.
-        facts = list(dict.fromkeys(self._as_stored(f) for f in facts))
-        routes = self._route_facts(facts, write, model if judge else None)
-        plan = {"v": 1, "kind": "distill", "write": write, "facts": routes,
-                "counts": {a: sum(r["action"] == a for r in routes) for a in ACTIONS}}
+        facts = extract_facts(turns, model, max_facts=max_facts)
+        plan = self._plan_facts(facts, judge=model if judge else None, type=type, tags=tags,
+                                importance=importance, source=source, trust=trust)
         if apply:
             plan["applied"] = self.apply_distill(plan)
         return plan
+
+    def _plan_facts(self, facts: Iterable[str], *, judge: "LLM | None" = None,
+                    type: str = "semantic", tags: Iterable[str] = (),
+                    importance: float | None = None, source: str | None = None,
+                    trust: str = "reported") -> dict[str, Any]:
+        """A plan for statements that were extracted already."""
+        write = {"type": type, "tags": sorted(dict.fromkeys(tags)), "importance": importance,
+                 "source": source, "trust": trust}
+        # As they will be stored: a plan is a file too.
+        routes = self._route_facts(
+            list(dict.fromkeys(self._as_stored(f) for f in facts)), write, judge)
+        return {"v": 1, "kind": "distill", "write": write, "facts": routes,
+                "counts": {a: sum(r["action"] == a for r in routes) for a in ACTIONS}}
 
     def _route_facts(self, facts: Sequence[str], write: Mapping[str, Any],
                      judge: "LLM | None") -> list[dict[str, Any]]:

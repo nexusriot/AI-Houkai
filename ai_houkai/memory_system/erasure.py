@@ -20,7 +20,6 @@ import hashlib
 import json
 import re
 import sqlite3
-import struct
 import time
 import uuid
 from contextlib import closing, suppress
@@ -33,6 +32,7 @@ from ai_houkai.spool import wakeup_path
 from .autolinks import autolinks_path
 from .corecall import corecall_path
 from .gateway import whole
+from .index_slack import scrub_index_slack
 from .journal import JournalEntry
 from .models import ReadOnlyError, Scope
 from .sources import ledger_dir
@@ -44,12 +44,12 @@ _UUID = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 _NOT_SEARCHED = (".lock", ".pid")
 NOTES = (
     "backups and exported archives made before the erasure are not touched",
-    "the spool of pending hook jobs is not examined",
+    "the spool (pending hook jobs, plans waiting for a review) is not examined",
     "the vector index may keep the vectors of erased memories, without their "
     "text, until rebuild_vectors",
-    "a process that stays up after the erasure can write what its own memory "
-    "still holds into the vector index's unused space: erase from the command "
-    "line, or restart the server afterwards",
+    "a process on version 0.45 or older that stays up after the erasure can "
+    "write what its memory still holds into the vector index's unused space: "
+    "restart it",
 )
 
 
@@ -127,46 +127,6 @@ def scrub_vector_store(db: Path, ids: list[str]) -> dict[str, Any]:
     except sqlite3.Error as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
     return result
-
-
-def scrub_index_slack(directory: Path) -> int:
-    """Zero the unused space of Chroma's vector index files; returns how many
-    files were changed.
-
-    The index is written with room for more vectors than it holds, and that
-    room is whatever the process had in memory when it was allocated: pieces
-    of database pages and of texts, the erased ones included. Only a file
-    whose header and size agree with the layout known here is touched.
-    """
-    cleaned = 0
-    for header in directory.rglob("header.bin"):
-        try:
-            head = header.read_bytes()
-            if len(head) < 36:
-                continue
-            version, _, room, used, each = struct.unpack_from("<IQQQQ", head)
-            if version != 1 or not each or used > room:
-                continue
-            # The vectors, and beside them one 4-byte count per slot, which is
-            # allocated the same way and holds the same leftovers.
-            for name, width in (("data_level0.bin", each), ("length.bin", 4)):
-                data = header.with_name(name)
-                if not data.is_file():
-                    continue
-                size = data.stat().st_size
-                if room * width != size:
-                    continue
-                start = used * width
-                with open(data, "r+b") as f:
-                    f.seek(start)
-                    if not f.read().strip(b"\0"):
-                        continue
-                    f.seek(start)
-                    f.write(bytes(size - start))
-                cleaned += 1
-        except (OSError, struct.error):
-            continue
-    return cleaned
 
 
 class ErasureMixin:
@@ -253,7 +213,8 @@ class ErasureMixin:
         counts["journal_entries"] = self.journal.tombstones(gone_from_journal)
         counts.update(self._erase_records(ids))
         vector_store = scrub_vector_store(Path(self.path) / "chroma.sqlite3", sorted(ids))
-        vector_store["index_files"] = scrub_index_slack(Path(self.path))
+        with self._index_in_use():
+            vector_store["index_files"] = scrub_index_slack(Path(self.path))
 
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
         name = f"{RECEIPT_PREFIX}{stamp}-{uuid.uuid4().hex[:8]}.json"

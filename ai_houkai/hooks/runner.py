@@ -20,9 +20,9 @@ from typing import Any, Callable, NamedTuple
 from ai_houkai.hooks.checkpoint import add_prompt, checkpoint_entry
 from ai_houkai.hooks.config import HooksConfig, home_dir, load_all, load_privacy_mode
 from ai_houkai.hooks.harness import HARNESSES, Harness, HookInput, parse_input
-from ai_houkai.hooks.spawn import spawn_drain
+from ai_houkai.hooks.spawn import spawn_distill, spawn_drain
 from ai_houkai.privacy import redact_pii
-from ai_houkai.spool import enqueue, has_pending, prune_failed, read_snapshot
+from ai_houkai.spool import enqueue, has_pending, plan_files, prune_failed, read_snapshot
 from ai_houkai.transcript_cursor import Cursor, advance, load_cursor, save_cursor
 from ai_houkai.transcripts import project_from_cwd
 
@@ -99,6 +99,23 @@ def _read_transcript(ctx: Context) -> Cursor | None:
     return cursor
 
 
+def _hands_over_transcript(ctx: Context, cursor: Cursor, setting: str, noted: str) -> bool:
+    """Whether the host names a transcript file; the first time it does not,
+    the log says that *setting* is ignored."""
+    if ctx.harness.messages == "transcript":
+        return True
+    if not cursor.state.get(noted):
+        log(f"{setting} is not supported for {ctx.hook.harness}; skipped")
+        cursor.state[noted] = True
+    return False
+
+
+def _transcript_job(ctx: Context) -> dict[str, Any]:
+    return {"path": os.path.abspath(ctx.hook.transcript), "format_hint": ctx.hook.harness,
+            "session_id": ctx.session,
+            "project": project_from_cwd(ctx.hook.cwd) or "workstation"}
+
+
 def _save(ctx: Context, cursor: Cursor) -> int:
     """Queue what this event should store; returns the message count."""
     count = cursor.state["count"]
@@ -114,17 +131,10 @@ def _save(ctx: Context, cursor: Cursor) -> int:
             "topic": None,
             "idempotency_key": key,
         }, dedupe_key=f"checkpoint:{key}")
-    if ctx.cfg.ingest_transcript and ctx.harness.messages != "transcript":
-        if not cursor.state.get("ingest_noted"):
-            log(f"ingest_transcript is not supported for {ctx.hook.harness}; skipped")
-            cursor.state["ingest_noted"] = True
-    elif ctx.cfg.ingest_transcript:
-        enqueue(ctx.store_path, ctx.collection, "transcript", {
-            "path": os.path.abspath(ctx.hook.transcript),
-            "format_hint": ctx.hook.harness,
-            "session_id": ctx.session,
-            "project": project,
-        }, dedupe_key=f"transcript:{ctx.session}")
+    if ctx.cfg.ingest_transcript and _hands_over_transcript(
+            ctx, cursor, "ingest_transcript", "ingest_noted"):
+        enqueue(ctx.store_path, ctx.collection, "transcript", _transcript_job(ctx),
+                dedupe_key=f"transcript:{ctx.session}")
     cursor.state["last_save"] = count
     return count
 
@@ -172,11 +182,20 @@ def _on_session_end(ctx: Context) -> dict[str, Any]:
     cursor = _load_state(ctx)
     if cursor is not None and cursor.state.get("count", 0) > cursor.state.get("last_save", 0):
         _save(ctx, cursor)
+    distill = ctx.cfg.distill != "off" and cursor is not None \
+        and cursor.state.get("count", 0) > 0 \
+        and _hands_over_transcript(ctx, cursor, "distill", "distill_noted")
+    if distill:
+        enqueue(ctx.store_path, ctx.collection, "distill",
+                {**_transcript_job(ctx), "apply": ctx.cfg.distill == "apply"},
+                dedupe_key=f"distill:{ctx.session}")
     if ctx.harness.messages == "transcript":
         ctx.cursor_path.unlink(missing_ok=True)
     elif cursor is not None:
         _forget_prompts(ctx, cursor)
     _drain(ctx)
+    if distill:
+        spawn_distill(ctx.store_path, ctx.collection)
     return {}
 
 
@@ -199,11 +218,17 @@ def _on_pre_compact(ctx: Context) -> dict[str, Any]:
 
 
 def _on_session_start(ctx: Context) -> dict[str, Any]:
-    if not ctx.cfg.wakeup:
-        return {}
-    text = read_snapshot(ctx.store_path, ctx.collection,
-                         max_age=ctx.cfg.wakeup_max_age_days * 86400)
-    return {"context": text} if text else {}
+    answer = {}
+    if ctx.cfg.wakeup:
+        text = read_snapshot(ctx.store_path, ctx.collection,
+                             max_age=ctx.cfg.wakeup_max_age_days * 86400)
+        if text:
+            answer["context"] = text
+    waiting = len(plan_files(ctx.store_path, ctx.collection)) if ctx.cfg.toast else 0
+    if waiting:
+        answer["toast"] = (f"facts from {waiting} finished session{'' if waiting == 1 else 's'} "
+                           "to review: houkai distill list")
+    return answer
 
 
 EVENTS: dict[str, Callable[[Context], dict[str, Any]]] = {

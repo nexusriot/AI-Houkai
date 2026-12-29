@@ -181,8 +181,9 @@ apply = false                    # true: link memories sharing names, unreviewed
 [hooks]                          # see "Session hooks" below
 save_interval     = 15
 ingest_transcript = false
+distill           = "off"
 
-[llm]                            # topics, cards and fact normalisation
+[llm]                            # topics, cards, fact normalisation, distilling
 model          = "ollama:llama3.1"
 allow_external = false           # true: memory text may leave this machine
 ```
@@ -569,8 +570,9 @@ What differs between them:
   (for OpenCode 1 and 2) that runs the same `ai-houkai-hook`. It leaves
   subagent sessions alone. The installer refuses to overwrite a file of that
   name it did not write.
-- **`ingest_transcript`** works with Claude Code only. The other two do not hand
-  over a transcript file; the setting is ignored there and the log says so once.
+- **`ingest_transcript`** and **`distill`** work with Claude Code only. The other
+  two do not hand over a transcript file; the settings are ignored there and the
+  log says so once.
 
 | Moment | Effect |
 |---|---|
@@ -591,10 +593,11 @@ enabled             = true
 save_interval       = 15      # your messages between checkpoints
 checkpoint          = true
 ingest_transcript   = false   # true: also store the conversation itself
+distill             = "off"   # "plan" or "apply": facts from each finished session
 wakeup              = true
 wakeup_token_budget = 400
 wakeup_max_age_days = 7
-toast               = false   # say when a checkpoint was saved
+toast               = false   # say when a checkpoint was saved, or plans wait
 agent               = ""      # diary name; empty = the client's name
 spool_interval      = 30      # seconds between a server's passes
 ```
@@ -610,6 +613,43 @@ houkai spool retry-failed
 houkai wakeup                # what the next session will be shown
 houkai diary read claude-code -n 5
 ```
+
+### Facts from each finished session
+
+With `distill` on, a language model reads each session when it ends and picks
+out the few facts worth keeping. It is off by default and needs a model:
+
+```toml
+[hooks]
+distill = "plan"             # "apply" writes the facts without asking you
+
+[llm]
+model = "ollama:llama3.1"    # on this machine; see below for one elsewhere
+```
+
+`"plan"` writes nothing to the store. It leaves a plan per session for you to
+look at, at your leisure:
+
+```bash
+houkai distill list              # what waits: session age, project, what it would do
+houkai distill show 3f9a         # + add  ~ update  & merge  = known already
+houkai distill apply 3f9a        # or --all, oldest first
+houkai distill discard 3f9a
+```
+
+- The model runs in a background process after the session has closed. It holds
+  up neither the client nor the server, however slow it is.
+- A resumed session is read from where it was left. A session that teaches
+  nothing new leaves no plan.
+- If the model cannot be reached or none is set, sessions wait and are read when
+  the next one ends, or on `houkai spool distill`. The reason is in
+  `~/.ai_houkai/hooks.log`, and `houkai spool status` counts what waits.
+  Sessions and plans are dropped after 30 days.
+- A session is sent to a model on another machine only with
+  `allow_external = true` under `[llm]`. Known credential shapes are always
+  taken out first, and personal data too with `privacy = "redact"`.
+- Plans are plain files under `~/.ai_houkai/spool/`, readable by you alone, and
+  not encrypted even when the store is.
 
 ## Read-only mode and tool profiles
 
@@ -1413,6 +1453,7 @@ houkai links prune-auto --corecall --apply   # take every such link away again
 houkai distill propose talk.jsonl --llm ollama:llama3.1   # + add  ~ update  & merge  = noop
 houkai distill apply distill.plan.json                    # safe to repeat
 houkai distill propose talk.jsonl --judge --apply         # the model routes too; write at once
+# To have it done after every session, see "Facts from each finished session".
 
 # Links are also indexed by where they point. An old store gets the index on the
 # maintenance tick; build or check it yourself with:

@@ -185,6 +185,8 @@ ai_houkai/                        pip package name: ai-houkai
 │   ├── privacy.py · erasure.py   the privacy tier; erasing a scope (§38)
 │   ├── gaps.py · implicit.py     known gaps; feedback drawn from use (§40, experimental)
 │   ├── distill.py                facts from a conversation: add / update / merge / noop (§29)
+│   ├── index_slack.py            no leftovers in the vector index files (§19)
+│   ├── session_distill.py        the same after each session, by itself (§30)
 │   ├── confidence.py             whether the results answer the question (§14)
 │   ├── presets.py                named sets of recall options (§14)
 │   ├── context.py · cards.py     neighbour chunks and source cards (§32)
@@ -236,12 +238,12 @@ ai_houkai/                        pip package name: ai-houkai
 │       ├── feedback.py           houkai feedback
 │       ├── ingest.py             houkai ingest
 │       ├── sources.py            houkai sources list / forget
-│       ├── spool.py              houkai spool status / drain / retry-failed
+│       ├── spool.py              houkai spool status / drain / distill / retry-failed
 │       ├── diary.py              houkai diary write / read, houkai wakeup
 │       ├── entities.py           houkai entities show / add / alias / block / backfill
 │       ├── links.py              houkai links suggest / apply / prune-auto / reindex
 │       ├── topics.py             houkai topics propose / apply
-│       ├── distill.py            houkai distill propose / apply
+│       ├── distill.py            houkai distill propose / apply / list / show / discard
 │       ├── privacy.py            houkai privacy check / scan / erase / keygen
 │       ├── gap.py                houkai gap open / list / resolve / check
 │       ├── facts.py              houkai fact assert / retract / query / timeline / normalize
@@ -1370,7 +1372,7 @@ LLM API  ──►  assistant reply to user
 
 ## 11. Test Architecture
 
-### 3449 tests across 100 files
+### 3479 tests across 102 files
 
 | File | Tests | What it covers |
 |---|---|---|
@@ -1440,6 +1442,7 @@ LLM API  ──►  assistant reply to user
 | `test_read_only.py` | 41 | Read-only mode over MCP and HTTP: writes hidden and refused, recall leaves no trace |
 | `test_sanitize.py` | 27 | Query sanitiser against recorded cases, and that the remote surfaces apply and report it |
 | `test_sources.py` | 43 | Tracked ingest: unchanged text does nothing, edits keep rows, `on_stale` policies, resume after a crash, removed chunks stay removed |
+| `test_session_distill.py` | 25 | **Distilling finished sessions** with a fake model: off by default, plan or apply, a resumed session read once, an absent model costs no attempt, a slow one holds up nothing, redaction and consent, reviewing plans |
 | `test_spool.py` | 15 | The hook queue: dedupe key, retries, `failed/`, presence and drain locks |
 | `test_topics.py` | 12 | Topic plans: one topic each, existing topics kept, consent, stale plans refused |
 | `test_transcript_cursor.py` | 16 | The verified cursor: right counts after appends, rewrites, truncation and partial lines |
@@ -1447,6 +1450,7 @@ LLM API  ──►  assistant reply to user
 | `test_api_surface.py` | 2 | Public names and signatures against a committed snapshot, so moving code between modules cannot change an import |
 | `test_backup.py` | 23 | Backup and restore: contents, checksums, damaged and foreign archives refused, the old store moved aside, moved stores keep history and undo, pruning, no write lost or halved while one runs |
 | `test_change_feed.py` | 44 | Journal numbers and checksums, several processes writing, rotation, 0.40.1 journals, `verify`, `changes()` paging and resets, `GET /changes` waiting |
+| `test_index_slack.py` | 5 | Unused room in the vector index files: empty after the first write, every save and a read-only recall, not so without the clearing; no vector lost over saves by three processes; done only after a save and under the lock |
 | `test_freshness.py` | 19 | **Several processes, one store**: a recall finds what another process wrote, processes writing at once lose nothing, the index is locked whenever it is used and never while embedding, a write that happened is no error, nothing is lost when both save the index, the index is loaded again only for new vectors; a full disk neither hangs the engine nor loses anything (needs `unshare`) |
 | `test_mcp_wire.py` | 9 | Every MCP tool called by an SDK client in JSON-RPC; the listed surface, every resource read and every prompt rendered in both protocol revisions; a refused value reaches the model in words |
 | `test_mcp_notify.py` | 32 | **Change notifications**: which addresses a change touches; the watcher (starts at the present, nothing twice, other processes, other collections, scopes, resets, long backlogs); the interval; a `subscriptions/listen` client told of what it asked about and nothing else, of changes made outside the server, not of the past; the older `resources/subscribe` with unsubscribe, a client that left, and a bound on what is kept |
@@ -2361,12 +2365,12 @@ rejected before a collection is opened, not after.
 | `trash` (group) | `curation.py` | put/list/restore/purge — recoverable deletes (§26) |
 | `wakeup` | `diary.py` | `store.wakeup_pack()` (§30) |
 | `sources` (group) | `sources.py` | list/forget — tracked sources (§29) |
-| `spool` (group) | `spool.py` | status/drain/retry-failed — hook jobs (§30) |
+| `spool` (group) | `spool.py` | status/drain/distill/retry-failed — hook jobs (§30) |
 | `diary` (group) | `diary.py` | write/read |
 | `entities` (group) | `entities.py` | show/add/alias/block/backfill (§31) |
 | `links` (group) | `links.py` | suggest/apply/prune-auto, from shared names or `--corecall` (§31), reindex (§12) |
 | `topics` (group) | `topics.py` | propose/apply (§31) |
-| `distill` (group) | `distill.py` | propose/apply: facts from a conversation (§29) |
+| `distill` (group) | `distill.py` | propose/apply: facts from a conversation (§29); list/show/discard: plans from finished sessions (§30) |
 | `fact` (group) | `facts.py` | assert/retract/query/timeline/normalize (§33) |
 | `collections` (group) | `collections.py` | Chroma client — list/create/delete/copy (embeddings copied verbatim) |
 
@@ -2786,6 +2790,14 @@ times of the index files say whether another process has been there since; if so
 the index is loaded again first. The first call to a newly loaded engine, even a
 count, brings the index up to date, so one is made under the lock. Without `fcntl` (Windows) only the threads of
 one process are kept apart.
+
+Chroma creates an index with room for a hundred vectors, and writes that room
+to disk as it was allocated: with pieces of whatever the process had in memory,
+which can be a text before it was redacted, or a key. Until some thousand
+vectors bring the first real save, every process that opens the store does so
+again, a read-only one too. `index_slack.py` zeroes the room after each write of
+these files, before the lock is given up. Looking whether there was one costs
+some 10 µs per call.
 
 Chroma stores the rows of a write before it updates its index. If only the
 second step fails, the write has happened: it is checked, journaled and logged as
@@ -3616,7 +3628,7 @@ user's session. So it does no memory work at all.
 |---|---|
 | `stop` | Every `save_interval` user messages (15), queue a checkpoint |
 | `pre-compact` | Queue a checkpoint and start a background drain |
-| `session-end` | Queue what is unsaved and start a background drain |
+| `session-end` | Queue what is unsaved and start a background drain; with `distill`, queue the session for the model and start it |
 | `session-start` | Print the wake-up snapshot, if it is younger than `wakeup_max_age_days` |
 | `prompt` | Cursor and OpenCode only: note the message, redacted |
 
@@ -3631,7 +3643,7 @@ Nothing else in the hook knows which client it runs under.
 | Runs the hook | itself | itself | our plugin |
 | Counts messages by | reading the transcript | `prompt` events | `prompt` events |
 | Wake-up block goes to | the session's context | the session's context, 10,000 characters at most | the system prompt |
-| `ingest_transcript` | yes | no | no |
+| `ingest_transcript`, `distill` | yes | no | no |
 
 Cursor and OpenCode hand over no transcript that could be counted, so the hook
 keeps a small state file per session: a count and the latest requests. The
@@ -3655,6 +3667,40 @@ skips subagent sessions.
 - **Failures** go to `~/.ai_houkai/hooks.log`, never to the session.
 - **Transcript ingestion is off** (`[hooks] ingest_transcript`), because it
   stores conversation text. Everything a hook files is `reported`.
+
+### Distilling finished sessions
+
+`[hooks] distill = "plan"` or `"apply"` runs `distill_turns` (§29) on each
+session as it ends. Asking a model takes from seconds to minutes, so it is a
+step of its own (`memory_system/session_distill.py`):
+
+```
+ session-end hook ──► spool/<key>/distill/   the transcript's path
+                          │  houkai spool distill (background, asks the model)
+                          ▼
+                      spool/<key>/pending/   a "facts" job
+                          │  whoever drains: server, tick, houkai spool drain
+                          ▼
+                      spool/<key>/plans/     or, with "apply", the store
+```
+
+- **The model holds up nobody.** The process that asks it opens no store and
+  takes only `distill.lock`, never `drain.lock`. A drain does not look into
+  `distill/`. Routing needs the store and no model, so the drain does that.
+- **Off by default, and a plan before a write.** Nobody chose these facts, so
+  `"plan"` leaves them for `houkai distill list`, `show`, `apply` and `discard`.
+  A plan of nothing but `noop` is not kept.
+- **Each part of a session once.** `distilled.json` records how many turns of a
+  session were read; a resumed one continues there.
+- **Whose fault a failure is.** No model set, no consent for an outside one, or
+  nothing answering at its address leaves the queue as it was. Anything else
+  counts against that session, which is given up on after three attempts like
+  any job.
+- **What the model sees** has been through the transcript parser, which redacts
+  credentials, and through `redact_pii` in the `redact` tier (§38).
+- **Limits.** No judge: routing is by rule. The last six pieces of 8,000
+  characters are read (§29), so the start of a very long session is not. Plans
+  are not encrypted. Left alone, sessions and plans go after 30 days.
 
 ### Wake-up
 
@@ -3851,7 +3897,7 @@ hook finds it without knowing the store.
 |---|---|---|
 | `embedder.<key>.json` | the embedding model | adopted again on next use |
 | `sources.<key>/` | ingest manifests | rows stay; the next ingest matches them by text |
-| `spool/<key>/` | queued hook jobs | those checkpoints |
+| `spool/<key>/` | queued hook jobs, plans from finished sessions, how far each session was read | those checkpoints and plans |
 | `wakeup.<key>.md` | the session-start block | rebuilt by the next drain |
 | `entities.<key>.json` | your registry | your corrections |
 | `autolinks.<key>.json` | which links were automatic | they count as yours |
@@ -3998,13 +4044,12 @@ was about.
 - **Not undoable**, and a reader of `changes` is told to start over (`reset`).
 - **Run by the operator:** it needs a store that is not itself bound to a
   scope, and is refused on a read-only one.
-- **It does not reach:** backups and archives made earlier; the spool of
-  pending hook jobs; files it does not own (a `*.rebuild.ahkai` or `*.corrupt-*`
+- **It does not reach:** backups and archives made earlier; the spool
+  (pending hook jobs, plans waiting for a review); files it does not own (a `*.rebuild.ahkai` or `*.corrupt-*`
   left for a person shows up as residue); and the vectors of erased rows, which
   the index file keeps, without their text, until `rebuild_vectors`.
-- **A process that stays up** can write what its memory still holds into the
-  index's unused room again. Erase from the command line, or restart the
-  server afterwards.
+- **A process on 0.45 or older that stays up** can write what its memory still
+  holds into the index's unused room again (§19). Restart it afterwards.
 - It reaches into Chroma's database by table name and into its index files by
   their header. Where the layout is not
   what it expects it changes nothing there and says so in the receipt.

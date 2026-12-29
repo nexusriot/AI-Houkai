@@ -16,6 +16,9 @@ too, holds a lock for just that call, and learns from a counter in the lock's
 file, and from the files' own times, whether another process has been there
 since. Nothing is embedded under the lock.
 
+What Chroma saves holds pieces of the process's memory in its unused room, so
+that is cleared under the same lock (:mod:`.index_slack`).
+
 The engine is also loaded again after a write it failed. Chroma does not end
 the transaction of a write that ran out of disk space, and every later call
 would wait for it for ever, long after there is room again.
@@ -37,6 +40,7 @@ from chromadb.errors import InternalError
 
 from ai_houkai.sidecar import exclusive_lock, store_key, store_parent
 
+from .index_slack import Saves, index_saves, scrub_index_slack
 from .journal import Journal
 from .models import _ScopedCollection
 
@@ -113,6 +117,9 @@ _watches_guard = threading.Lock()
 
 # What the index of a store looked like when this process last used it.
 _index_states: dict[str, "IndexState"] = {}
+
+# The saves of an index whose unused room is known to be clear.
+_cleared: dict[str, Saves] = {}
 
 _holding = threading.local()  # .index: this thread holds the lock of an index
 
@@ -213,6 +220,10 @@ class FreshnessMixin:
                 _holding.index = False
                 if changes:
                     _write_count(path, now[0] + 1)
+                saves = index_saves(self.path)
+                if saves != _cleared.get(key):
+                    scrub_index_slack(Path(self.path))
+                    _cleared[key] = saves
                 _index_states[key] = self._index_state(path)
 
     def _may_lock(self, path: Path) -> bool:

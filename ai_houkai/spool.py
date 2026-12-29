@@ -11,6 +11,10 @@ their holder dies, so nothing is ever left locked:
 * ``drain.lock``: exclusive, held for one drain pass.
 * ``presence.lock``: shared, held by every long-lived server for its lifetime.
 
+Sessions waiting for a language model (``distill`` jobs) have a directory of
+their own, which no drain looks at: reading one takes minutes
+(:mod:`ai_houkai.memory_system.session_distill`).
+
 Standard library only.
 """
 
@@ -35,9 +39,9 @@ except ImportError:  # pragma: no cover — Windows
     fcntl = None  # type: ignore[assignment]
 
 SPOOL_ENV = "AI_HOUKAI_SPOOL"
-KINDS = ("checkpoint", "transcript", "wakeup_refresh")
+KINDS = ("checkpoint", "transcript", "wakeup_refresh", "distill", "facts")
 MAX_ATTEMPTS = 3
-FAILED_TTL_DAYS = 30.0
+FAILED_TTL_DAYS = 30.0      # and of what waits for a model or a review
 _NO_KEY = "0" * 16
 _WAKEUP_HEAD = re.compile(r"<!-- ai-houkai wake-up, generated_at=(\d+) -->\n")
 
@@ -78,6 +82,10 @@ def _job_files(directory: Path) -> list[str]:
     return sorted(n for n in names if n.endswith(".json") and not n.startswith("."))
 
 
+def _lane(kind: str) -> str:
+    return "distill" if kind == "distill" else "pending"
+
+
 def has_pending(store_path: str | Path, collection: str) -> bool:
     return bool(_job_files(spool_dir(store_path, collection) / "pending"))
 
@@ -88,7 +96,7 @@ def enqueue(store_path: str | Path, collection: str, kind: str, payload: dict[st
     which is read off the file names without opening any job."""
     if kind not in KINDS:
         raise ValueError(f"kind must be one of: {', '.join(KINDS)} — got {kind!r}")
-    directory = spool_dir(store_path, collection) / "pending"
+    directory = spool_dir(store_path, collection) / _lane(kind)
     digest = _digest(dedupe_key)
     if dedupe_key and any(n.endswith(f"-{digest}.json") for n in _job_files(directory)):
         return None
@@ -125,6 +133,21 @@ def pending(store_path: str | Path, collection: str) -> list[SpoolJob]:
     return _jobs(store_path, collection, "pending")
 
 
+def waiting_sessions(store_path: str | Path, collection: str) -> list[SpoolJob]:
+    """Finished sessions no model has read yet, oldest first."""
+    return _jobs(store_path, collection, "distill")
+
+
+def plans_dir(store_path: str | Path, collection: str) -> Path:
+    """Where plans made from finished sessions wait for a review."""
+    return spool_dir(store_path, collection) / "plans"
+
+
+def plan_files(store_path: str | Path, collection: str) -> list[Path]:
+    directory = plans_dir(store_path, collection)
+    return [directory / name for name in _job_files(directory)]
+
+
 def failed(store_path: str | Path, collection: str) -> list[SpoolJob]:
     """Jobs given up on, oldest first."""
     return _jobs(store_path, collection, "failed")
@@ -146,7 +169,7 @@ def retry_failed(store_path: str | Path, collection: str) -> int:
     """Queue every failed job again with a fresh count of attempts."""
     jobs = failed(store_path, collection)
     for job in jobs:
-        write_json(job.path.parent.parent / "pending" / job.path.name,
+        write_json(job.path.parent.parent / _lane(job.kind) / job.path.name,
                    {**job.raw, "attempts": 0})
         job.path.unlink(missing_ok=True)
     return len(jobs)
@@ -154,17 +177,19 @@ def retry_failed(store_path: str | Path, collection: str) -> int:
 
 def prune_failed(store_path: str | Path, collection: str, *,
                  now: float | None = None) -> int:
-    """Drop failed jobs past their retention."""
+    """Drop failed jobs past their retention, and as old plans nobody reviewed
+    and sessions no model came to read."""
     cutoff = (time.time() if now is None else now) - FAILED_TTL_DAYS * 86400
     dropped = 0
-    directory = spool_dir(store_path, collection) / "failed"
-    for name in _job_files(directory):
-        try:
-            if (directory / name).stat().st_mtime < cutoff:
-                (directory / name).unlink()
-                dropped += 1
-        except FileNotFoundError:
-            continue
+    for state in ("failed", "plans", "distill"):
+        directory = spool_dir(store_path, collection) / state
+        for name in _job_files(directory):
+            try:
+                if (directory / name).stat().st_mtime < cutoff:
+                    (directory / name).unlink()
+                    dropped += 1
+            except FileNotFoundError:
+                continue
     return dropped
 
 
@@ -228,6 +253,8 @@ def status(store_path: str | Path, collection: str) -> dict[str, Any]:
     except FileNotFoundError:
         drained = None
     return {"pending": len(waiting), "failed": len(_job_files(base / "failed")),
+            "sessions_to_distill": len(_job_files(base / "distill")),
+            "plans_to_review": len(_job_files(base / "plans")),
             "server_present": server_present(store_path, collection),
             "last_drain_at": drained, "oldest_age_seconds": oldest}
 

@@ -20,12 +20,16 @@ else:  # 3.10 predates the stdlib parser; tomli is its published backport.
     import tomli as tomllib
 
 
+DISTILL_MODES = ("off", "plan", "apply")
+
+
 @dataclass(frozen=True)
 class HooksConfig:
     enabled: bool = True
     save_interval: int = 15           # user messages between checkpoints
     checkpoint: bool = True
     ingest_transcript: bool = False   # stores conversation text, so opt-in
+    distill: str = "off"              # a model reads each finished session, so opt-in
     wakeup: bool = True
     wakeup_token_budget: int = 400
     wakeup_max_age_days: float = 7.0
@@ -54,6 +58,9 @@ def _coerce(name: str, value: Any, default: Any) -> Any:
         raise ValueError(f"[hooks] {name} must be a {kind.__name__} — got {value!r}")
     if kind in (int, float) and value <= 0:
         raise ValueError(f"[hooks] {name} must be positive — got {value!r}")
+    if name == "distill" and value not in DISTILL_MODES:
+        raise ValueError(f"[hooks] distill must be one of: {', '.join(DISTILL_MODES)} "
+                         f"— got {value!r}")
     return kind(value)
 
 
