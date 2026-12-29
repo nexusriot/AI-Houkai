@@ -19,9 +19,9 @@ Routes (all JSON in / JSON out):
     GET    /memories/{id}/at?ts=           reconstruct one memory as of a past time
     GET    /state_at?ts=                   reconstruct all live memories as of a past time
     POST   /purge_expired  {dry_run?}      hard-delete memories whose TTL passed
-    GET    /recall?query=&k=&type=&tag=&min_importance=&source=&since=&until=&mode=&overfetch=&include_expired=&explain=&sanitize_query=
+    GET    /recall?query=&k=&type=&tag=&min_importance=&source=&since=&until=&mode=&overfetch=&include_expired=&explain=&sanitize_query=&confidence=&min_confidence=
     POST   /recall                         same, via JSON body
-    POST   /recall_pack                    token-budgeted context block (fence?, surface_conflicts?)
+    POST   /recall_pack                    token-budgeted context block (fence?, surface_conflicts?, min_confidence?)
     POST   /auto_context                   multi-angle context block (auto_context_pack; fence?)
     POST   /feedback     {ids,signal,weight?,query?} say whether recalled memories helped
     POST   /gaps         {question,tags?,importance?} record that something is not known
@@ -107,7 +107,7 @@ from ai_houkai.capabilities import (
     registry,
 )
 from ai_houkai import spool
-from ai_houkai.cli.config import (load_corecall, load_experimental, load_feedback, load_privacy,
+from ai_houkai.cli.config import (load_answer, load_corecall, load_experimental, load_feedback, load_privacy,
                                    load_quota)
 from ai_houkai import prometheus
 from ai_houkai.embed import EmbeddingError, EmbeddingRefused
@@ -727,6 +727,7 @@ def _recall_params(q, b):
             "entity": _opt_str(b, "entity"),
             "context": _body_int(b, "context", 0),
             "exclude_tags": _body_exclude(b) or (),
+            "min_confidence": _body_float(b, "min_confidence"),
         }
     query = _qs_one(q, "query")
     if not query:
@@ -755,6 +756,7 @@ def _recall_params(q, b):
         "entity": _qs_one(q, "entity"),
         "context": _as_int(_qs_one(q, "context"), 0),
         "exclude_tags": [t for t in (_qs_one(q, "exclude_tags") or "").split(",") if t],
+        "min_confidence": _as_float(_qs_one(q, "min_confidence")),
     }
 
 
@@ -764,11 +766,15 @@ def _recall(store: MemoryStore, m, q, b):
     # callable can't cross the JSON boundary, so it's a library/server-config
     # concern, not a per-request param.
     hits = store.recall(**p)
+    wanted = _body_bool(b, "confidence") if b else _as_bool(_qs_one(q, "confidence"))
+    verdict = {"confidence": store.answer_confidence(
+        p["query"], hits, sanitize_query=p["sanitize_query"]).to_dict()} if wanted else {}
     if p["touch"]:   # a read that leaves no trace is not an agent at work
         store.note_recall(p["query"], [hit[0].id for hit in hits], narrowed=narrowed(
             *(p.get(name) for name in _NARROWING)))
     if p["context"] and not p["explain"]:
-        return 200, {"results": [{**_hit_dict(mem, s), **extra} for mem, s, extra in hits]}
+        return 200, {"results": [{**_hit_dict(mem, s), **extra} for mem, s, extra in hits],
+                     **verdict}
     if p.get("explain"):
         payload: dict[str, Any] = {}
         if hits and "_query" in hits[0][2]:
@@ -777,8 +783,8 @@ def _recall(store: MemoryStore, m, q, b):
                   for _, _, expl in hits]
         payload["results"] = [{**_hit_dict(mem, s, expl), **near}
                               for (mem, s, expl), near in zip(hits, around)]
-        return 200, payload
-    return 200, {"results": [_hit_dict(mem, s) for mem, s in hits]}
+        return 200, {**payload, **verdict}
+    return 200, {"results": [_hit_dict(mem, s) for mem, s in hits], **verdict}
 
 
 def _compress_threshold(body: dict[str, Any]) -> float:
@@ -845,6 +851,7 @@ def _recall_pack(store: MemoryStore, m, q, b):
         context=_body_int(b, "context", 0),
         exclude_tags=_body_exclude(b),
         surface_conflicts=_body_bool(b, "surface_conflicts"),
+        min_confidence=_body_float(b, "min_confidence"),
     )
     if _body_bool(b, "touch", True):
         store.note_recall(b["query"], [item.memory.id for item in res.items], pack=True,
@@ -1842,7 +1849,7 @@ def make_server(
         store = MemoryStore(path=path, collection=collection, actor="http",
                             entity_fn=auto_entities(), scope=Scope.from_env(),
                             **load_quota(), **load_feedback(), **load_corecall(),
-                            **load_experimental(),
+                            **load_experimental(), **load_answer(),
                             **load_privacy())
     lock = threading.Lock()
     handler = build_handler(store, auth_token=auth_token, read_only=read_only,

@@ -56,6 +56,15 @@
       "ndcg_at_k": 0.757545,
       "hit_rate_at_k": 0.860577,
       "no_result_accuracy": 0.357143
+    },
+    "hybrid+confident": {
+      "recall_at_k": 0.786859,
+      "precision_at_k": 0.1875,
+      "mrr": 0.698397,
+      "map": 0.672396,
+      "ndcg_at_k": 0.718014,
+      "hit_rate_at_k": 0.802885,
+      "no_result_accuracy": 1.0
     }
   },
   "categories": {
@@ -405,6 +414,64 @@
         "mrr": null,
         "ndcg_at_k": null,
         "no_result_accuracy": 0.357143
+      }
+    },
+    "hybrid+confident": {
+      "paraphrase": {
+        "n": 40,
+        "hit_rate_at_k": 0.975,
+        "recall_at_k": 0.891667,
+        "mrr": 0.95,
+        "ndcg_at_k": 0.929003,
+        "no_result_accuracy": null
+      },
+      "entity": {
+        "n": 11,
+        "hit_rate_at_k": 0.909091,
+        "recall_at_k": 0.909091,
+        "mrr": 0.909091,
+        "ndcg_at_k": 0.877348,
+        "no_result_accuracy": null
+      },
+      "span": {
+        "n": 5,
+        "hit_rate_at_k": 0.2,
+        "recall_at_k": 0.2,
+        "mrr": 0.05,
+        "ndcg_at_k": 0.100253,
+        "no_result_accuracy": null
+      },
+      "lexical": {
+        "n": 62,
+        "hit_rate_at_k": 0.967742,
+        "recall_at_k": 0.967742,
+        "mrr": 0.927419,
+        "ndcg_at_k": 0.937978,
+        "no_result_accuracy": null
+      },
+      "multihop": {
+        "n": 45,
+        "hit_rate_at_k": 0.288889,
+        "recall_at_k": 0.288889,
+        "mrr": 0.125556,
+        "ndcg_at_k": 0.165745,
+        "no_result_accuracy": null
+      },
+      "temporal": {
+        "n": 45,
+        "hit_rate_at_k": 0.977778,
+        "recall_at_k": 0.977778,
+        "mrr": 0.752593,
+        "ndcg_at_k": 0.809367,
+        "no_result_accuracy": null
+      },
+      "noanswer": {
+        "n": 28,
+        "hit_rate_at_k": null,
+        "recall_at_k": null,
+        "mrr": null,
+        "ndcg_at_k": null,
+        "no_result_accuracy": 1.0
       }
     }
   }

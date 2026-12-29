@@ -104,6 +104,8 @@ READS = {
                                     s.recall_pack(BOB, token_budget=4000, compress=True)],
     "auto_context_pack": lambda s, a, b: s.auto_context_pack(
         "sort the parcels at the depot by region", token_budget=4000),
+    "answer_confidence": lambda s, a, b: s.answer_confidence(
+        f"{BOB} parcel depot", s.recall("parcel depot", k=50)),
     "wakeup_pack": lambda s, a, b: s.wakeup_pack(token_budget=4000),
     "list_recent": lambda s, a, b: s.list_recent(500, include_superseded=True,
                                                  include_expired=True),
@@ -234,7 +236,7 @@ EXEMPT = {
     "as_actor", "scoped", "scope", "enter_read_only", "entity_registry", "embedder_name",
     "embedder_status", "probe_embedding", "readiness", "metrics", "flush_touches",
     "pending_touches", "vector_index_ok", "links_status", "feedback_status", "quota_evicted",
-    "trash_path", "privacy", "implicit_status",
+    "trash_path", "privacy", "implicit_status", "answer_threshold",
     # Take a plan or a parsed document built by the caller or by a scoped call above.
     "apply_fact_normalize", "plan_fact_normalize", "ingest_transcript",
     # Need a language model; tests/test_distill.py runs them within a scope.

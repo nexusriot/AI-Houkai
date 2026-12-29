@@ -185,6 +185,7 @@ ai_houkai/                        pip package name: ai-houkai
 │   ├── privacy.py · erasure.py   the privacy tier; erasing a scope (§38)
 │   ├── gaps.py · implicit.py     known gaps; feedback drawn from use (§40, experimental)
 │   ├── distill.py                facts from a conversation: add / update / merge / noop (§29)
+│   ├── confidence.py             whether the results answer the question (§14)
 │   ├── context.py · cards.py     neighbour chunks and source cards (§32)
 │   ├── facts.py                  subject–predicate–object with history (§33)
 │   ├── sanitize.py · fence.py · identity.py    safety rails (§35)
@@ -1368,7 +1369,7 @@ LLM API  ──►  assistant reply to user
 
 ## 11. Test Architecture
 
-### 3369 tests across 98 files
+### 3413 tests across 99 files
 
 | File | Tests | What it covers |
 |---|---|---|
@@ -1424,11 +1425,12 @@ LLM API  ──►  assistant reply to user
 | `test_autolinks.py` | 18 | Automatic links: ubiquitous and generic names ignored, one shared name only when rare, per-memory budget, stale plans refused, `prune-auto` leaves the user's own links |
 | `test_call_budget.py` | 75 | Database and embedder calls per operation, at two sizes: batch writes, checkpoints, bulk removal, tag renames, graph walks and source removal do not go row by row; bulk removals stay undoable one by one and release what they superseded; batches cost one embedder request, one database write and one journal write |
 | `test_cards.py` | 30 | Source cards: made and kept current by ingest, linked to chunks, nominate but never answer for them, excluded by tag, removed with the source |
+| `test_confidence.py` | 41 | **Answer confidence**: the score and its parts, the same whatever the ranking; no verdict without a threshold for the embedder; `min_confidence` as all or nothing, with nothing touched or expanded; configuration, calibration, every surface; the default threshold chosen on dev and held on test |
 | `test_context.py` | 24 | Neighbour context: chunks either side by position, merged runs, no touch, trust of a run, superseded and expired neighbours left out |
 | `test_diary.py` | 11 | Diary and `checkpoint`: idempotency key, per-agent reads, near-duplicate skipping |
 | `test_embedder_identity.py` | 25 | Embedder record: written after the first write, mismatch refused before embedding, adoption of old stores, rebuild and moves |
 | `test_entities.py` | 57 | Entity extraction against recorded cases, generic-name filter, user registry, `recall(entity=)`, ranking channel, backfill, export/import |
-| `test_eval_gate.py` | 25 | The committed gold set: six configurations against `baseline.json`, each kind of question against its own baseline, fixture integrity (317 queries, one kind each), the set is hard enough to show a change; the feedback weight with agreeing and contradicting signals |
+| `test_eval_gate.py` | 27 | The committed gold set: seven configurations against `baseline.json`, each kind of question against its own baseline, fixture integrity (317 queries, one kind each), the set is hard enough to show a change; the feedback weight with agreeing and contradicting signals |
 | `test_facts.py` | 62 | Facts: single-valued replacement, retraction, `as_of`, no insertion into the past, normalisation, 10 000 random histories against a model, crash injection |
 | `test_hooks.py` | 55 | `ai-houkai-hook`: what each event queues, always exits 0, imports nothing heavy, `[hooks]` settings; Cursor and OpenCode against recorded and hand-written payloads, the plugin run under Node |
 | `test_kinds.py` | 22 | Decision / preference / milestone / problem markers against recorded cases |
@@ -1467,7 +1469,7 @@ LLM API  ──►  assistant reply to user
 | `test_erasure.py` | 45 | **Scope erasure**: **the gate** (plant, erase, search the directory; plain and encrypted journal); the receipt and what it does not say; dry run; narrower and other scopes, other collections; journal numbering, history, undo and the change feed afterwards; rows known only to the journal; records beside the store; residue reported; CLI, HTTP, MCP with their guards |
 | `test_journal_compact.py` | 30 | **Journal compaction**: verify passes and `state_at` answers the same for kept history; one snapshot per memory, numbers without a hole; readers reset or carry on; kept lines byte for byte; idempotent; an interrupted run finished by the next reader; several collections, scoped rows, an encrypted and a pre-numbering journal; refusals; CLI, HTTP, MCP |
 | `test_encryption.py` | 56 | **Encryption at rest**: files round-trip, wrong keys and every kind of damage refused; the journal sealed and still readable, rotated, verified and undone; a wrong or missing key writes nothing; sealing older lines and decrypting; sealed exports and their import, with the store's key or another; configuration and CLI |
-| `test_scope.py` | 121 | **Scopes**: every public `MemoryStore` method classified as read, write, whole-store or exempt, and every read path called as one owner looking for another's canary text; unscoped stores unchanged; nesting, validation, quota and counts per scope, journal, trash and undo; the scope over HTTP headers, CLI flags, MCP environment and the async store |
+| `test_scope.py` | 122 | **Scopes**: every public `MemoryStore` method classified as read, write, whole-store or exempt, and every read path called as one owner looking for another's canary text; unscoped stores unchanged; nesting, validation, quota and counts per scope, journal, trash and undo; the scope over HTTP headers, CLI flags, MCP environment and the async store |
 | `test_rough_input.py` | 71 | Input nobody should send: half surrogate pairs, NaN, huge `k`, unusable paths, settings with a typo, an embedding service that is slow or away; random operations against a dictionary |
 | `test_wakeup.py` | 8 | The session-start block: order, budget, trust floor, project filter |
 
@@ -1954,6 +1956,38 @@ and the new `score` / `rank`, so a promotion is auditable. A reranker is a live
 callable, so it is a **library / server-config** concern — it cannot cross the
 JSON boundary, and the servers simply honour whatever reranker their store was
 built with (no per-request reranker parameter).
+
+#### Answer confidence
+
+A nearest-neighbour search always finds something, and `min_cosine` alone
+cannot tell "about us, but unknown" from "about us" (§28).
+`answer_confidence(query, results)` (`memory_system/confidence.py`) judges the
+results together, from two signals:
+
+```
+confidence = (max cosine + 0.5 · max coverage) / 1.5
+coverage   = share of the query's words, stop words aside, found in one result
+```
+
+A question about something never recorded scores middling on the first and low
+on the second; a paraphrase scores high on the first, an exact identifier on the
+second. The similarity is read from the stored vectors, so the ranking that
+produced the results (hybrid, RRF, expansion) does not change the scale.
+
+- **`answerable`** compares it with a threshold that belongs to the embedding
+  model. Only the default model has a measured one (0.5); with another it is
+  `None`, not a guess, until `answer_threshold` is set. `houkai eval confidence`
+  finds it from a gold set.
+- **`min_confidence`** on `recall` and `recall_pack` returns nothing below it: all
+  results or none. Declined results are neither touched nor expanded, and pinned
+  memories stay in a pack. With `gap_on_miss` (§40) a declined question can open
+  a known gap.
+- **It says that the store seems to hold something on the question, not which
+  result is right.** A multi-hop question whose first hop is found counts as
+  answerable.
+
+Left out: `auto_context` (a task is not one question), and stemming, so "deploys"
+does not cover "deploy".
 
 #### The recall pipeline
 
@@ -3340,7 +3374,7 @@ set survives rechunking, or expect no result at all.
 ### The committed gate
 
 `tests/fixtures/eval/` holds a corpus with precomputed vectors, a gold set split
-into tune and test, and `baseline.json`. `tests/test_eval_gate.py` scores six
+into tune and test, and `baseline.json`. `tests/test_eval_gate.py` scores seven
 configurations against it and fails when one falls below the baseline, so a
 ranking regression now fails the ordinary test run.
 
@@ -3365,6 +3399,7 @@ What the test split (236 cases) shows:
 | hybrid + entity weight 0.15 | 0.827 | 0.804 | 0.732 |
 | hybrid + source cards | 0.827 | 0.806 | 0.735 |
 | hybrid + graph 0.15 (`GRAPH_WEIGHTS`) | 0.861 | 0.841 | 0.758 |
+| hybrid + `min_confidence` 0.5 | 0.803 | 0.787 | 0.718 |
 
 And by kind, for the default (`hybrid`), against plain semantic search:
 
@@ -3400,9 +3435,12 @@ What this says:
   questions returned together and linking those pairs (§31) left plain hybrid
   unchanged and took the graph profile from 0.758 to 0.749: such links join
   memories that were already found together. Experimental, no recommendation.
-- **Declining to answer is weak**: the ten off-topic questions are refused, the
-  near-domain ones mostly are not. A fixed `min_cosine` cannot tell "about us,
-  but unknown" from "about us".
+- **Declining to answer is weak by default**: the ten off-topic questions are
+  refused, the near-domain ones mostly are not. A `min_cosine` of 0.529, the best
+  on the dev split, declines 89% of the unanswerable questions and 16% of the
+  answerable ones. `min_confidence=0.5` (§14) declines 100% and 4%. Its shape and
+  threshold were chosen on the dev split, which has only ten such questions, and
+  held on the 28 of the test split.
 - **The entity weight and the source cards** were expected to help and still do
   not. They stay in the gate as regression guards, not as recommendations.
 
@@ -4254,6 +4292,7 @@ One line per shipped capability; the numbered sections above explain the interna
 | **Retrieval controls** | RRF fusion · MMR diversity · near-duplicate dedup · `min_cosine` relevance gate · read-only/`explain` recall |
 | **Graph-proximity fusion** | Opt-in `HybridWeights.graph` — PPR-lite spread over the link graph lifts candidates connected to strong hits; gated expansion (`ExpandSpec.rerank`) routes expanded nodes through the same dedup/MMR/top-k as primary hits |
 | **Reranking** | Pluggable second-stage `reranker` (e.g. a cross-encoder) rescores the candidate pool before the top-k cut |
+| **Answer confidence** | `answer_confidence` says whether the results answer the question at all; `min_confidence` returns nothing when they do not; threshold per embedder, found by `houkai eval confidence` (§14) |
 | **TTL / expiry** | Per-memory `ttl_seconds`/`expires_at` — expired memories hidden from recall, reclaimed by `purge_expired` |
 | **Validity window** | `valid_from`/`valid_until` on a memory + `recall(as_of=T)` — "what was true at T", separate from the journal's "what did we know at T" |
 | **History / point-in-time** | `history()` timeline per memory + `state_at()`/`get_at()` journal replay ("what did I know as of T?") |

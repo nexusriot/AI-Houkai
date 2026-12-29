@@ -40,6 +40,7 @@ from ai_houkai.embed import (
 from .autolinks import AutolinkMixin
 from .corecall import CorecallMixin
 from .gaps import GapsMixin
+from .confidence import ConfidenceMixin
 from .implicit import ImplicitMixin
 from .distill import DistillMixin
 from .erasure import ErasureMixin
@@ -107,7 +108,7 @@ _get_embed_fn = local_embedder
 class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMixin, LinksMixin, ConflictsMixin,
                   PortableMixin, BackupMixin, TimelineMixin, EmbedderGuardMixin, CurationMixin, SourcesMixin, DiaryMixin,
                   WakeupMixin, AutolinkMixin, CorecallMixin, DistillMixin, PrivacyMixin, ErasureMixin, ContextMixin, CardsMixin, FactsMixin,
-                  FeedbackMixin, GapsMixin, ImplicitMixin, FreshnessMixin):
+                  FeedbackMixin, ConfidenceMixin, GapsMixin, ImplicitMixin, FreshnessMixin):
     """Long-term memory backed by ChromaDB with linking, conflict detection,
     and hybrid retrieval.
 
@@ -155,7 +156,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         feedback_log_queries: bool = False,
         corecall: bool = False,
         gap_threshold: float | None = None, gap_on_miss: float | None = None,
-        implicit_feedback: bool = False,
+        implicit_feedback: bool = False, answer_threshold: float | None = None,
         scope: "Scope | Mapping[str, Any] | None" = None,
         privacy: Literal["off", "tag", "redact"] = "off",
         pii_kinds: Iterable[str] | None = None,
@@ -175,8 +176,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         self.collection_name = collection
         self.embedding_model = embedding_model
         self.client = chromadb.PersistentClient(
-            path=path, settings=Settings(anonymized_telemetry=False)
-        )
+            path=path, settings=Settings(anonymized_telemetry=False))
         # Embedder resolution, most explicit first:
         #   1. an injected callable  2. AI_HOUKAI_EMBEDDER=provider:model
         #   3. the local sentence-transformers default
@@ -185,8 +185,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         # is what tests and embedding services use.
         injected = embedding_function is not None
         if embedding_function is None:
-            embedding_function = build_embedder(
-                os.environ.get("AI_HOUKAI_EMBEDDER", ""))
+            embedding_function = build_embedder(os.environ.get("AI_HOUKAI_EMBEDDER", ""))
         # Whether the vectors come from the local default model, whose name
         # is `embedding_model`; any other backend is identified by its own
         # label (see _embedding_identity).
@@ -234,6 +233,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         self._init_corecall(corecall)
         self._init_gaps(gap_threshold, gap_on_miss)
         self._init_implicit(implicit_feedback)
+        self._init_confidence(answer_threshold)
         self._init_privacy(privacy, pii_kinds)
         self._registry: tuple[int, EntityRegistry] | None = None
 

@@ -9,6 +9,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any, Callable, Iterable, Literal
 
+from .confidence import check_confidence
 from .context import check_context
 from .entities import entity_key, idf_overlap
 from .models import (
@@ -122,6 +123,7 @@ class RecallMixin:
         entity: str | None = None,
         context: int = 0,
         exclude_tags: Iterable[str] = (),
+        min_confidence: float | None = None,
     ) -> list[tuple[Memory, float]] | list[tuple[Memory, float, dict[str, Any]]]:
         """Semantic (or hybrid) search with optional metadata filters.
 
@@ -198,6 +200,11 @@ class RecallMixin:
 
         ``exclude_tags`` drops memories with any of these tags, after they have
         served as a starting point for ``expand``.
+
+        ``min_confidence`` (0..1) returns nothing at all when the results
+        together are not that likely to answer the query, by
+        :meth:`answer_confidence`. Unlike ``min_cosine`` it never drops single
+        results: it is all of them or none.
         """
         cleaned: SanitizedQuery | None = None
         if sanitize_query:
@@ -222,6 +229,8 @@ class RecallMixin:
             raise ValueError("dedup_threshold must be in [0, 1]")
         if min_cosine is not None and not (-1.0 <= min_cosine <= 1.0):
             raise ValueError("min_cosine must be in [-1, 1]")
+        if min_confidence is not None:
+            check_confidence(min_confidence, "min_confidence")
 
         check_context(context)
         if expand is not None:
@@ -425,6 +434,12 @@ class RecallMixin:
         else:
             out = scored[:k]
         lap("select")
+
+        # Before the results are touched or expanded: declined ones were not used.
+        if min_confidence is not None and out:
+            if self.answer_confidence(query, out).confidence < min_confidence:
+                out, seeds = [], []
+            lap("confidence")
 
         if touch and out:
             self._touch_many([mem for mem, _ in out])

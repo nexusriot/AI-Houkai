@@ -138,6 +138,7 @@ EVAL_CONFIGS: dict[str, dict[str, Any]] = {
                       **_NO_CARDS},
     "hybrid+cards": {"default_mode": "hybrid", "expand": CARD_EXPANSION, **_NO_CARDS},
     "hybrid+graph": {"default_mode": "hybrid", "weights": GRAPH_WEIGHTS, **_NO_CARDS},
+    "hybrid+confident": {"default_mode": "hybrid", "min_confidence": 0.5, **_NO_CARDS},
 }
 
 _TIME_FIELDS = ("created_at", "last_accessed", "expires_at", "valid_from",

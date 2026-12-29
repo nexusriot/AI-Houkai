@@ -171,7 +171,7 @@ class TestRecallKnobParity:
         # recall_pack packs rather than paginates, so `k`/`overfetch`/`explain`
         # do not apply; everything that shapes *ranking* must be there.
         ranking = set(manifest["recall_knobs"]) - {"k", "overfetch", "explain",
-                                                   "include_expired"}
+                                                   "include_expired", "confidence"}
         expected = ranking | set(manifest["recall_expand_knobs"])
         assert expected <= params, \
             f"recall_pack is missing {sorted(expected - params)}"

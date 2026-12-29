@@ -11,7 +11,7 @@ from chromadb.errors import ChromaError
 
 from importlib.metadata import version, PackageNotFoundError
 
-from ai_houkai.cli.config import (load as load_config, load_corecall, load_experimental,
+from ai_houkai.cli.config import (load as load_config, load_answer, load_corecall, load_experimental,
                                    load_feedback, load_privacy,
                                   load_quota)
 from ai_houkai.memory_system import MemoryStore, Scope, ScopeError
@@ -110,7 +110,7 @@ class _CliContext(dict):
             unclean_exit="report",
             scope=self.get("scope"),
             **load_quota(), **load_feedback(), **load_corecall(), **load_privacy(),
-            **load_experimental(),
+            **load_experimental(), **load_answer(),
         )
         # A process per command: what one showed, the next may use.
         keep_recalls_on_disk(store)

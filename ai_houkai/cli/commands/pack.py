@@ -78,6 +78,9 @@ def pack(
     sanitize_query: bool = typer.Option(
         False, "--sanitize-query",
         help="Reduce a pasted prompt to the question it contains before searching"),
+    min_confidence: Optional[float] = typer.Option(
+        None, "--min-confidence",
+        help="Pack nothing when the memories are less likely than this to answer (try 0.5)"),
     fence: bool = typer.Option(
         False, "--fence",
         help="Enclose the block in a content-derived tag marking it as recorded data"),
@@ -124,6 +127,7 @@ def pack(
             context=context,
             as_of=out.moment(as_of, "--as-of"),
             surface_conflicts=surface_conflicts,
+            min_confidence=min_confidence,
         )
         store.note_recall(query, [item.memory.id for item in result.items], pack=True,
                           narrowed=narrowed(type, tag, min_importance, source, since, until,

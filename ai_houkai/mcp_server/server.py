@@ -9,8 +9,8 @@ Tools exposed (64):
     remember_many(items, batch_size?, on_conflict?, idempotent?)
     get(memory_id)
     edit(memory_id, text?, type?, tags?, importance?, polarity?, source?, clear_source?, expires_at?, pinned?, trust?)
-    recall(query, k?, type?, tag?, min_importance?, source?, since?, until?, mode?, overfetch?, include_superseded?, include_expired?, explain?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, expand_*?, sanitize_query?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?)
-    recall_pack(query, token_budget?, type?, tag?, min_importance?, source?, since?, until?, mode?, max_items?, compress?, compress_threshold?, compress_min_group?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, header?, expand_*?, sanitize_query?, fence?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, surface_conflicts?)
+    recall(query, k?, type?, tag?, min_importance?, source?, since?, until?, mode?, overfetch?, include_superseded?, include_expired?, explain?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, expand_*?, sanitize_query?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, confidence?, min_confidence?)
+    recall_pack(query, token_budget?, type?, tag?, min_importance?, source?, since?, until?, mode?, max_items?, compress?, compress_threshold?, compress_min_group?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, header?, expand_*?, sanitize_query?, fence?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, surface_conflicts?, min_confidence?)
     auto_context(task, token_budget?, max_phrases?, mode?, min_cosine?, touch?, header?, compress?, compress_threshold?, compress_min_group?, sanitize_query?, fence?, utility_weight?)
     feedback(ids, signal, weight?, query?)
     gap_open(question, tags?, importance?)
@@ -102,7 +102,7 @@ from ai_houkai import spool
 from ai_houkai.hooks.config import load_hooks
 from ai_houkai.maintenance.scheduler import MaintenanceScheduler
 from ai_houkai.maintenance.state import state_path_for
-from ai_houkai.cli.config import (load_corecall, load_experimental, load_feedback,
+from ai_houkai.cli.config import (load_answer, load_corecall, load_experimental, load_feedback,
                                    load_maintenance, load_privacy,
                                    load_quota)
 from ai_houkai.mcp_server import prompts, resources
@@ -179,7 +179,7 @@ def get_store() -> MemoryStore:
             read_only=read_only_from_env(),
             scope=Scope.from_env(),
             **load_quota(), **load_feedback(), **load_corecall(), **load_privacy(),
-            **load_experimental(),
+            **load_experimental(), **load_answer(),
         )
         if _serving:
             _start_service(_store)
@@ -440,6 +440,8 @@ def recall(
     utility_weight: float | None = None,
     context: int = 0,
     exclude_tags: list[str] | None = None,
+    confidence: bool = False,
+    min_confidence: float | None = None,
 ) -> list[dict[str, Any]]:
     """Semantic (or hybrid) search across stored memories.
     mode: "semantic" (default) | "hybrid" (cosine + BM25 + recency + importance).
@@ -486,6 +488,12 @@ def recall(
     filed with ingest, as context_before / context_after.
     exclude_tags: leave out memories with any of these tags.
 
+    confidence: true adds to every hit how likely the hits together answer the
+    query: "confidence" (0..1) and "answerable". On answerable=false say you do
+    not know rather than use the hits; null means not calibrated.
+
+    min_confidence: return nothing when that confidence is lower (try 0.5).
+
     sanitize_query: reduce a query longer than 200 characters to the question
     it contains before searching (default on; false searches the raw text).
     With explain=true the first hit's "explain" says what was searched for,
@@ -521,7 +529,13 @@ def recall(
         entity=entity,
         context=context,
         exclude_tags=exclude_tags or (),
+        min_confidence=min_confidence,
     )
+    verdict: dict[str, Any] = {}
+    if confidence and hits:
+        found = get_store().answer_confidence(
+            query, hits, sanitize_query=_sanitize_default(sanitize_query))
+        verdict = {"confidence": round(found.confidence, 4), "answerable": found.answerable}
 
     def _hit(m: Any, score: float) -> dict[str, Any]:
         return {
@@ -534,6 +548,7 @@ def recall(
             "created_at": m.created_at,
             "superseded_by": m.superseded_by or None,
             "expires_at": m.expires_at or None,
+            **verdict,
         }
 
     if touch:   # a read that leaves no trace is not an agent at work
@@ -593,6 +608,7 @@ def recall_pack(
     utility_weight: float | None = None,
     context: int = 0,
     exclude_tags: list[str] | None = None,
+    min_confidence: float | None = None,
 ) -> dict[str, Any]:
     """Assemble the most relevant memories into a token-budgeted context block.
 
@@ -629,6 +645,9 @@ def recall_pack(
     memories that contradict each other, saying which is newer, and returns
     them as `conflicts`. It packs the same memories in the same order and takes
     the notes out of the same budget; do not read both sides as agreeing.
+
+    min_confidence: pack no ranked memory when together they are not that likely
+    to answer the query (try 0.5); pinned ones stay.
     """
     pack = get_store().recall_pack(
         query=query,
@@ -665,6 +684,7 @@ def recall_pack(
         context=context,
         exclude_tags=exclude_tags,
         surface_conflicts=surface_conflicts,
+        min_confidence=min_confidence,
     )
     if touch:
         get_store().note_recall(

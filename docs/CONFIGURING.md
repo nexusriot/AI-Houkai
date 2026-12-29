@@ -150,6 +150,7 @@ editor              = "nvim"
 auto_entities       = false      # record the names each new memory mentions
 feedback_log_queries = false     # true: keep the question with each feedback
 corecall            = false      # true: count which memories are recalled together
+# answer_threshold  = 0.5        # confidence from which a question counts as answered; unset: known for the default model only
 gap_resolve         = false      # experimental. true: close a known gap when its answer is stored (or the similarity: 0.65)
 gap_on_miss         = false      # experimental. true: open a known gap when a recall shows nothing close (or the similarity: 0.3)
 implicit_feedback   = false      # experimental. true: weak feedback from what an agent does with what it recalled
@@ -210,6 +211,7 @@ short text about you that opens every wake-up block.
 | `AI_HOUKAI_NOTIFY_INTERVAL` | MCP | seconds between looks at the change feed while a client is subscribed to a resource (default `1`); `0` switches the notifications off |
 | `AI_HOUKAI_CORECALL` | CLI, MCP, HTTP | `1` → count which memories recalls return together, for `houkai links suggest --corecall` |
 | `AI_HOUKAI_GAP_RESOLVE` | CLI, MCP, HTTP | experimental. `1` → close a known gap when a memory that close to its question is stored; a number sets the similarity (default `0.65`) |
+| `AI_HOUKAI_ANSWER_THRESHOLD` | CLI, MCP, HTTP | confidence (0 to 1) from which a question counts as answered. Unset: `0.5` with the default model, none with another (see [Does the store know?](#does-the-store-know)) |
 | `AI_HOUKAI_GAP_ON_MISS` | CLI, MCP, HTTP | experimental. `1` → open a known gap when a recall shows nothing that close to what was asked; a number sets the similarity (default `0.3`) |
 | `AI_HOUKAI_IMPLICIT_FEEDBACK` | CLI, MCP, HTTP | experimental. `1` → draw weak feedback from what an agent does with recalled memories |
 | `AI_HOUKAI_FEEDBACK_LOG_QUERIES` | CLI, MCP, HTTP | `1` → keep the question with each feedback, for `houkai eval harvest` |
@@ -268,7 +270,7 @@ a ready-made request that tells the agent which tools to call.
 
 `recall` and `recall_pack` expose the full ranking surface — `fusion`,
 `diversity`, `dedup_threshold`, `min_cosine`, `graph`, `lexical_index`,
-`min_trust`, `touch` and the flat `expand_*` graph-walk knobs. (These were
+`min_confidence`, `min_trust`, `touch` and the flat `expand_*` graph-walk knobs. (These were
 library- and HTTP-only until recently: an MCP client could not reach RRF, MMR,
 dedup, the relevance gate or graph fusion at all, which is the drift
 `parity.json` now guards against.)
@@ -1075,6 +1077,8 @@ hits = store.recall("deploy", k=5, mode="hybrid", fusion="rrf")
 hits = store.recall("deploy", k=5, diversity=0.7, dedup_threshold=0.92)
 # Absolute relevance gate — return nothing rather than weak hits
 hits = store.recall("off-topic", k=5, min_cosine=0.2)
+# Nothing at all unless the results look like an answer (see below)
+hits = store.recall("who waters the plants", k=5, min_confidence=0.5)
 # Read-only recall (no access-count bump) + score breakdowns
 for mem, score, why in store.recall("deploy", k=3, touch=False, explain=True):
     print(score, why)   # why: {'mode':'hybrid','fusion':'weighted','cosine':…,'weights':{…}}
@@ -1091,6 +1095,34 @@ hits = store.recall("deploy", k=5, overfetch=10, reranker=rerank)
 (else `ValueError`). `recall_pack(...)` accepts the same
 `fusion`/`diversity`/`dedup_threshold`/`min_cosine`/`touch` and forwards them to
 `recall`.
+
+### Does the store know?
+
+A search always returns the nearest memories, even when none of them answers the
+question. `answer_confidence` says how likely it is that they do:
+
+```python
+hits = store.recall("who waters the plants", k=5)
+found = store.answer_confidence("who waters the plants", hits)
+found.confidence    # 0..1, from the closest match and the question's words in it
+found.answerable    # True / False, or None when no threshold is known
+```
+
+| Surface | Ask for the verdict | Return nothing below a confidence |
+|---|---|---|
+| Library | `answer_confidence(query, hits)` | `recall(min_confidence=0.5)`, `recall_pack(min_confidence=0.5)` |
+| MCP | `recall(confidence=true)`: `confidence` and `answerable` on every hit | `min_confidence` on `recall` and `recall_pack` |
+| HTTP | `"confidence": true` on `/recall`: a `confidence` object beside `results` | `min_confidence` on `/recall` and `/recall_pack` |
+| CLI | `houkai recall … --confidence` (on stderr) | `--min-confidence` on `recall` and `pack` |
+
+Both are off by default. The verdict is about the results as a whole: it does
+not say which one is right. The threshold depends on the embedding model and is
+known for the default one only (0.5). For another, let a gold set with some
+`expect_no_results` questions find it, and put the result in `answer_threshold`:
+
+```bash
+houkai eval confidence gold.jsonl
+```
 
 ### Expiry, history & metrics
 
@@ -1195,6 +1227,7 @@ git log --oneline -20 | houkai ingest --tag git --auto-importance --yes
 # Semantic search
 houkai recall "parallel execution" -k 5
 houkai recall "deploy" --mode hybrid --format json
+houkai recall "who waters the plants" --confidence     # is that known here at all?
 houkai recall "token" --include-expired          # also return TTL-expired hits
 
 # Filter by provenance and creation time (ISO date, epoch, or a relative span)
@@ -1685,6 +1718,7 @@ houkai eval gold.jsonl
 houkai eval gold.jsonl --mode hybrid --fusion rrf --graph 0.15 --per-case
 houkai eval gold.jsonl --json          # for CI / A/B scripting
 houkai eval gold.jsonl --by-tag        # the metrics per tag: which kind of question is weak
+houkai eval confidence gold.jsonl      # the answer_threshold that suits your embedder
 houkai eval harvest --since 30d --out mine.jsonl   # a gold set from your feedback
 houkai eval harvest --gaps --out mine.jsonl        # ...and from the gaps you closed by hand
 houkai eval signals                    # experimental: feedback drawn from use, against what was said
@@ -1740,6 +1774,11 @@ question):
   contradicts them, it lowers it to 0.717. The feedback was simulated, so this
   shows the size of the effect and not what your own feedback would do.
   Experimental.
+
+- **`min_confidence`**: declines all 28 questions of the test split that have no
+  answer, where plain hybrid declines 36%. It also declines a few that have one:
+  the hit rate goes from 0.827 to 0.803. Worth it where a wrong answer costs
+  more than none.
 
 One setting did move the number: **link expansion**. Questions whose answer is
 one link away from the memory they match are found 29% of the time by default

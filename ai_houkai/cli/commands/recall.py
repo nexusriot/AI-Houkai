@@ -35,6 +35,12 @@ def recall(
         help="Reduce a pasted prompt to the question it contains before searching"),
     entity: Optional[str] = typer.Option(
         None, "--entity", help="Only memories that mention this name"),
+    confidence: bool = typer.Option(
+        False, "--confidence",
+        help="Also say on stderr how likely the results answer the query"),
+    min_confidence: Optional[float] = typer.Option(
+        None, "--min-confidence",
+        help="Show nothing when the results are less likely than this to answer (try 0.5)"),
     fmt: str = typer.Option("auto", "--format", "-f", help="auto|rich|tsv|json"),
 ) -> None:
     """Semantic search across memories."""
@@ -61,10 +67,17 @@ def recall(
             sanitize_query=sanitize_query,
             entity=entity,
             as_of=out.moment(as_of, "--as-of"),
+            min_confidence=min_confidence,
         )
+        verdict = (store.answer_confidence(query, results, sanitize_query=sanitize_query)
+                   if confidence else None)
         store.note_recall(query, [hit[0].id for hit in results], narrowed=narrowed(
             type, tag, min_importance, source, since, until, entity, as_of, include_superseded,
             include_expired))
+    if verdict is not None:
+        said = {True: "likely answered", False: "probably not answered here",
+                None: "no threshold known for this embedder; see `houkai eval confidence`"}
+        typer.echo(f"confidence {verdict.confidence:.2f}: {said[verdict.answerable]}", err=True)
     if not results:
         typer.echo("No memories found.", err=True)
         if not out.is_machine_format(fmt):

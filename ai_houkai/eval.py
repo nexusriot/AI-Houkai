@@ -32,7 +32,7 @@ __all__ = [
     "recall_at_k", "precision_at_k", "reciprocal_rank", "average_precision",
     "dcg_at_k", "ndcg_at_k", "graded_ndcg_at_k", "EvalCase", "EvalResult",
     "evaluate", "check_baseline", "cases_from_feedback", "GATED_METRICS", "MAX_GRADE",
-    "metrics_by_tag",
+    "metrics_by_tag", "calibrate_confidence",
 ]
 
 MAX_GRADE = 3
@@ -42,7 +42,7 @@ MAX_GRADE = 3
 GATED_METRICS = ("recall_at_k", "ndcg_at_k", "no_result_accuracy")
 
 # Per-case recall arguments a gold set may carry.
-_CASE_FILTERS = ("min_cosine", "type", "tag", "source")
+_CASE_FILTERS = ("min_cosine", "min_confidence", "type", "tag", "source")
 
 
 def recall_at_k(retrieved: Sequence[str], relevant: Iterable[str], k: int) -> float:
@@ -266,6 +266,45 @@ def _embed_queries(store, cases: Sequence[EvalCase], recall_kwargs: Mapping) -> 
     if texts:
         embed(texts)
     return (time.perf_counter() - started) * 1000.0 / len(cases)
+
+
+def calibrate_confidence(store, cases: Sequence[EvalCase], *, default_k: int = 5,
+                         default_mode: str = "hybrid") -> dict[str, Any]:
+    """The ``answer_threshold`` that best tells the *cases* with an answer from
+    those that expect none, and what it does to each kind.
+
+    ``kept`` is the share of answerable questions at or above it, ``declined``
+    the share of the others below it; the best threshold has the largest sum,
+    and lies midway between the two scores it separates. ValueError without
+    cases of both kinds.
+    """
+    scores: dict[bool, list[float]] = {True: [], False: []}
+    for start in range(0, len(cases), _QUERY_BATCH):
+        batch = cases[start:start + _QUERY_BATCH]
+        _embed_queries(store, batch, {})
+        for c in batch:
+            # A floor would hide the very results that are to be judged.
+            kwargs = {n: v for n, v in c.recall_kwargs.items()
+                      if n not in ("min_cosine", "min_confidence")}
+            hits = store.recall(c.query, k=c.k or default_k, mode=c.mode or default_mode,
+                                touch=False, **kwargs)
+            scores[not c.expect_no_results].append(
+                store.answer_confidence(c.query, hits).confidence)
+    known, unknown = scores[True], scores[False]
+    if not known or not unknown:
+        raise ValueError("needs cases with an answer and cases with expect_no_results")
+
+    def at(threshold: float) -> dict[str, float]:
+        return {"threshold": round(threshold, 3),
+                "kept": sum(s >= round(threshold, 3) for s in known) / len(known),
+                "declined": sum(s < round(threshold, 3) for s in unknown) / len(unknown)}
+
+    seen = sorted({*known, *unknown})
+    best = max((at((a + b) / 2) for a, b in zip([seen[0], *seen], seen)),
+               key=lambda row: row["kept"] + row["declined"])
+    current = store.answer_threshold
+    return {"answerable": len(known), "unanswerable": len(unknown), "best": best,
+            "current": None if current is None else at(current)}
 
 
 def evaluate(

@@ -28,7 +28,7 @@ operations that have not yet been wrapped (pass-through via ``run()``)::
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Iterable, Literal, TypeVar
@@ -57,6 +57,7 @@ from .corecall import MIN_COUNT
 from .journal import CompactSummary
 from .distill import MAX_FACTS
 from .cards import TopicsFn
+from .confidence import AnswerConfidence
 from .diary import CheckpointResult
 from .entities import EntityRegistry
 from .facts import TIMELINE_LIMIT, FactQuery, FactResult
@@ -117,6 +118,7 @@ class AsyncMemoryStore:
         gap_threshold: float | None = None,
         gap_on_miss: float | None = None,
         implicit_feedback: bool = False,
+        answer_threshold: float | None = None,
         privacy: Literal["off", "tag", "redact"] = "off",
         pii_kinds: Iterable[str] | None = None,
         encryption_key: str | None = None,
@@ -155,6 +157,7 @@ class AsyncMemoryStore:
             gap_threshold=gap_threshold,
             gap_on_miss=gap_on_miss,
             implicit_feedback=implicit_feedback,
+            answer_threshold=answer_threshold,
             privacy=privacy,
             pii_kinds=pii_kinds,
             encryption_key=encryption_key,
@@ -322,6 +325,7 @@ class AsyncMemoryStore:
         entity: str | None = None,
         context: int = 0,
         exclude_tags: Iterable[str] = (),
+        min_confidence: float | None = None,
     ) -> list[tuple[Memory, float]] | list[tuple[Memory, float, dict[str, Any]]]:
         return await self.run(
             self.sync.recall,
@@ -352,8 +356,16 @@ class AsyncMemoryStore:
             entity=entity,
             context=context,
             exclude_tags=exclude_tags,
+            min_confidence=min_confidence,
             explain=explain,
         )
+
+    async def answer_confidence(
+        self, query: str, results: Iterable[Memory | Sequence[Any]], *,
+        sanitize_query: bool = False,
+    ) -> AnswerConfidence:
+        return await self.run(self.sync.answer_confidence, query, results,
+                              sanitize_query=sanitize_query)
 
     async def recall_pack(
         self,
@@ -391,6 +403,7 @@ class AsyncMemoryStore:
         context: int = 0,
         exclude_tags: Iterable[str] | None = None,
         surface_conflicts: bool = False,
+        min_confidence: float | None = None,
     ) -> PackResult:
         return await self.run(
             self.sync.recall_pack,
@@ -427,6 +440,7 @@ class AsyncMemoryStore:
             context=context,
             exclude_tags=exclude_tags,
             surface_conflicts=surface_conflicts,
+            min_confidence=min_confidence,
         )
 
     async def auto_context_pack(

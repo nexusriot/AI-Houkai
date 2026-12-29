@@ -77,6 +77,7 @@ class PackMixin:
         context: int = 0,
         exclude_tags: Iterable[str] | None = None,
         surface_conflicts: bool = False,
+        min_confidence: float | None = None,
     ) -> PackResult:
         """Assemble the highest-ranked memories that fit a token budget into a
         ready-to-inject context block.
@@ -124,6 +125,9 @@ class PackMixin:
         same order, and each note is paid for from what is left of
         ``token_budget``. A note that does not fit is left out, and
         ``PackResult.conflicts`` lists every pair found either way.
+
+        ``min_confidence`` packs no ranked memory when they are not that likely
+        to answer the query (see :meth:`recall`); pinned ones stay.
         """
         count_fn = token_counter or _estimate_tokens
 
@@ -155,6 +159,7 @@ class PackMixin:
             entity=entity,
             context=context,
             exclude_tags=exclude_tags,
+            min_confidence=min_confidence,
         )
         extras = {row[0].id: row[2] for row in ranked} if context else None
         if context:

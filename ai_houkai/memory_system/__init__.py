@@ -36,6 +36,7 @@ from .store import (
     fanout_queries,
 )
 from .async_store import AsyncMemoryStore
+from .confidence import AnswerConfidence
 from .decay import DecayEngine
 from .reflection import ReflectionEngine
 from .summarizers import build_summarizer
@@ -46,6 +47,7 @@ from .quota import QuotaExceededError
 from .timeline import Change, ChangePage
 
 __all__ = [
+    "AnswerConfidence",
     "AsyncMemoryStore",
     "CONFLICT_POLICIES",
     "Change",

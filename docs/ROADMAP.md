@@ -218,7 +218,8 @@ Left out, and named so:
   polarity; anything subtler needs `judge`.
 - Multi-hop is still mostly unsolved by default (hit rate 0.29, 0.44 with the
   graph profile, 0.84 with link expansion): expansion defaults are the open
-  question for a later tier, and so is declining near-domain questions.
+  question for a later tier. Declining near-domain questions was the other one:
+  see *declining to answer* below.
 
 ---
 
@@ -327,6 +328,18 @@ Where the gate stands:
   experimental until someone runs the two commands on one.
 
 What Tier 5 left out is Tier 6.
+
+## After Tier 5 — declining to answer · S
+
+In the working tree, not yet committed.
+
+| Item | State |
+|---|---|
+| **Answer confidence** | Built ([DESIGN.md](DESIGN.md) §14). On the test split `min_confidence=0.5` declines all 28 questions without an answer (36% before) and 4% of those with one. Off by default. `tests/test_confidence.py` |
+
+Left out: a threshold for any embedder but the default one (`houkai eval
+confidence` finds it), and using the confidence instead of the similarity in
+`gap_on_miss`.
 
 ## Tier 6 — the rest of the bets · M
 

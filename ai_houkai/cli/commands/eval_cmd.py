@@ -33,8 +33,8 @@ from rich.table import Table
 from typer.core import TyperGroup
 
 from ai_houkai.cli import output as out
-from ai_houkai.eval import (EvalCase, cases_from_feedback, cases_from_gaps, check_baseline,
-                            evaluate, metrics_by_tag, signal_agreement)
+from ai_houkai.eval import (EvalCase, calibrate_confidence, cases_from_feedback, cases_from_gaps,
+                            check_baseline, evaluate, metrics_by_tag, signal_agreement)
 from ai_houkai.memory_system import ExpandSpec, HybridWeights
 from ai_houkai.memory_system.gaps import is_gap
 from ai_houkai.sidecar import write_json
@@ -94,7 +94,7 @@ def _config_name(mode: str, fusion: str, k: int, graph: float | None,
                  entity: float | None, utility: float | None,
                  diversity: float | None, dedup: float | None,
                  min_cosine: float | None, expand_rerank: bool,
-                 tag: str | None) -> str:
+                 tag: str | None, min_confidence: float | None = None) -> str:
     """Name a ranking configuration, so a baseline is only ever compared with
     a run of the same one. Defaults are left out: `semantic`, `hybrid+rrf`."""
     parts = [mode]
@@ -103,7 +103,7 @@ def _config_name(mode: str, fusion: str, k: int, graph: float | None,
     for name, value in (("k", k if k != 5 else None), ("graph", graph),
                         ("entity", entity), ("utility", utility),
                         ("diversity", diversity), ("dedup", dedup),
-                        ("min_cosine", min_cosine)):
+                        ("min_cosine", min_cosine), ("min_confidence", min_confidence)):
         if value is not None:
             parts.append(f"{name}={value:g}")
     if expand_rerank:
@@ -139,6 +139,9 @@ def eval_cmd(
         None, "--dedup", help="Drop near-duplicates above this cosine"),
     min_cosine: Optional[float] = typer.Option(
         None, "--min-cosine", help="Absolute relevance floor"),
+    min_confidence: Optional[float] = typer.Option(
+        None, "--min-confidence",
+        help="Return nothing when the results are less likely than this to answer"),
     expand_rerank: bool = typer.Option(
         False, "--expand-rerank",
         help="Merge graph-expanded nodes into the pool before top-k"),
@@ -196,6 +199,8 @@ def eval_cmd(
         kwargs["dedup_threshold"] = dedup_threshold
     if min_cosine is not None:
         kwargs["min_cosine"] = min_cosine
+    if min_confidence is not None:
+        kwargs["min_confidence"] = min_confidence
     if expand_rerank:
         kwargs["expand"] = ExpandSpec(rerank=True)
 
@@ -206,7 +211,7 @@ def eval_cmd(
         raise typer.Exit(1)
 
     config = _config_name(mode, fusion, k, graph, entity_weight, utility_weight, diversity,
-                          dedup_threshold, min_cosine, expand_rerank, tag)
+                          dedup_threshold, min_cosine, expand_rerank, tag, min_confidence)
     failures: list[str] = []
     if check_against is not None:
         try:
@@ -244,7 +249,8 @@ def eval_cmd(
             "config": {"mode": mode, "fusion": fusion, "graph": graph,
                        "entity_weight": entity_weight, "utility_weight": utility_weight,
                        "diversity": diversity, "dedup_threshold": dedup_threshold,
-                       "min_cosine": min_cosine, "expand_rerank": expand_rerank},
+                       "min_cosine": min_cosine, "min_confidence": min_confidence,
+                       "expand_rerank": expand_rerank},
             "per_case": result.per_case,
         }, indent=2))
         if failures:
@@ -308,6 +314,39 @@ def eval_cmd(
             raise typer.Exit(1)
         typer.echo(f"Baseline check passed ({config}, tolerance {tolerance:g}).",
                    err=True)
+
+
+@eval_app.command("confidence")
+def confidence_cmd(
+    ctx: typer.Context,
+    goldset: Path = typer.Argument(..., help="JSONL gold set with some expect_no_results cases"),
+    k: int = typer.Option(5, "-k", help="Default top-k when a case omits it"),
+    mode: str = typer.Option("hybrid", "--mode", help="semantic | hybrid"),
+    tag: Optional[str] = typer.Option(None, "--tag", help="Only the cases carrying this tag"),
+    json: bool = typer.Option(False, "--json", help="Emit raw JSON"),
+) -> None:
+    """Find the answer_threshold that suits this store's embedding model.
+
+    Compares questions the gold set has an answer for with those it expects
+    nothing for. Changes nothing.
+    """
+    store = ctx.obj["store"]
+    try:
+        cases = [c for c in load_goldset(goldset, store) if tag is None or tag in c.tags]
+        found = calibrate_confidence(store, cases, default_k=k, default_mode=mode)
+    except (OSError, ValueError) as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
+    if json:
+        typer.echo(jsonlib.dumps(found, indent=2))
+        return
+    typer.echo(f"{found['answerable']} questions with an answer, "
+               f"{found['unanswerable']} without")
+    for name in ("current", "best"):
+        row = found[name]
+        typer.echo(f"{name:8} not set" if row is None else
+                   f"{name:8} answer_threshold = {row['threshold']:.3f}: keeps {row['kept']:.0%}, "
+                   f"declines {row['declined']:.0%}")
 
 
 @eval_app.command("harvest")

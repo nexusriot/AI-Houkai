@@ -252,6 +252,25 @@ def load_experimental() -> dict[str, Any]:
     return {"gap_threshold": threshold, "gap_on_miss": floor, "implicit_feedback": implicit}
 
 
+def load_answer() -> dict[str, float | None]:
+    """The confidence from which a question counts as answered, as an argument
+    for ``MemoryStore``; None leaves it to what is known of the embedder."""
+    value: Any = os.environ.get("AI_HOUKAI_ANSWER_THRESHOLD") or None
+    if value is None and _CONFIG_FILE.exists():
+        with open(_CONFIG_FILE, "rb") as f:
+            value = tomllib.load(f).get("answer_threshold")
+    if value is None:
+        return {"answer_threshold": None}
+    try:
+        number = -1.0 if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError):
+        number = -1.0
+    if not 0 <= number <= 1:
+        raise ValueError("answer_threshold (AI_HOUKAI_ANSWER_THRESHOLD) must be a number "
+                         f"from 0 to 1, got {value!r}")
+    return {"answer_threshold": number}
+
+
 def load_privacy() -> dict[str, Any]:
     """The privacy tier and the encryption key, as arguments for
     ``MemoryStore``. ``AI_HOUKAI_PRIVACY`` and ``AI_HOUKAI_PII_KINDS`` (comma
