@@ -9,8 +9,8 @@ Tools exposed (64):
     remember_many(items, batch_size?, on_conflict?, idempotent?)
     get(memory_id)
     edit(memory_id, text?, type?, tags?, importance?, polarity?, source?, clear_source?, expires_at?, pinned?, trust?)
-    recall(query, k?, type?, tag?, min_importance?, source?, since?, until?, mode?, overfetch?, include_superseded?, include_expired?, explain?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, expand_*?, sanitize_query?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, confidence?, min_confidence?)
-    recall_pack(query, token_budget?, type?, tag?, min_importance?, source?, since?, until?, mode?, max_items?, compress?, compress_threshold?, compress_min_group?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, header?, expand_*?, sanitize_query?, fence?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, surface_conflicts?, min_confidence?)
+    recall(query, k?, type?, tag?, min_importance?, source?, since?, until?, mode?, overfetch?, include_superseded?, include_expired?, explain?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, expand_*?, sanitize_query?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, confidence?, min_confidence?, preset?)
+    recall_pack(query, token_budget?, type?, tag?, min_importance?, source?, since?, until?, mode?, max_items?, compress?, compress_threshold?, compress_min_group?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, header?, expand_*?, sanitize_query?, fence?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, surface_conflicts?, min_confidence?, preset?)
     auto_context(task, token_budget?, max_phrases?, mode?, min_cosine?, touch?, header?, compress?, compress_threshold?, compress_min_group?, sanitize_query?, fence?, utility_weight?)
     feedback(ids, signal, weight?, query?)
     gap_open(question, tags?, importance?)
@@ -36,7 +36,7 @@ Tools exposed (64):
     erase_scope(owner_id?, agent_id?, session_id?, apply?, confirm?)
     pii_scan(limit?)
     compact_journal(keep_days?)
-    eval_recall(cases, k?, mode?, fusion?, graph?, diversity?, dedup_threshold?, min_cosine?)
+    eval_recall(cases, k?, mode?, fusion?, graph?, diversity?, dedup_threshold?, min_cosine?, preset?)
     merge(target_id, other_id, separator?)
     versions(memory_id)
     list_tags(include_superseded?)
@@ -110,6 +110,7 @@ from ai_houkai.mcp_server.gated import GatedMCP
 from ai_houkai.memory_system import MemoryStore, Scope
 from ai_houkai.memory_system.importance import score_importance
 from ai_houkai.memory_system.curation import MergeError
+from ai_houkai.memory_system.presets import preset_expand
 from ai_houkai.memory_system.sanitize import remote_default
 from ai_houkai.memory_system.autolinks import MAX_LINKS, MAX_PER_MEMORY
 from ai_houkai.memory_system.corecall import MIN_COUNT
@@ -375,14 +376,17 @@ def _expand(
     expand_decay: float | None,
     expand_rerank: bool | None,
     expand_score_by: str | None = None,
+    preset: str | None = None,
+    expand_lift: bool | None = None,
 ) -> "ExpandSpec | None":
     """Build an ExpandSpec from flat ``expand_*`` params, or None for no
     expansion. MCP tool schemas are flat, so the HTTP body's nested ``expand``
     object is spelled here as one param per field; unset fields fall back to
-    ExpandSpec defaults. Expansion is off unless at least one is supplied.
+    those of *preset*, or to ExpandSpec defaults. Without a preset, expansion is
+    off unless at least one is supplied.
     """
     parts = (expand_rels, expand_depth, expand_cap, expand_score,
-             expand_decay, expand_rerank, expand_score_by)
+             expand_decay, expand_rerank, expand_score_by, expand_lift)
     if all(p is None for p in parts):
         return None
     kwargs: dict[str, Any] = {}
@@ -400,7 +404,9 @@ def _expand(
         kwargs["rerank"] = expand_rerank
     if expand_score_by is not None:
         kwargs["score_by"] = expand_score_by
-    return ExpandSpec(**kwargs)
+    if expand_lift is not None:
+        kwargs["lift"] = expand_lift
+    return preset_expand(preset, kwargs)
 
 
 @mcp.tool()
@@ -413,7 +419,7 @@ def recall(
     source: str | None = None,
     since: str | None = None,
     until: str | None = None,
-    mode: str = "semantic",
+    mode: str | None = None,
     overfetch: int = 4,
     include_superseded: bool = False,
     include_expired: bool = False,
@@ -431,6 +437,7 @@ def recall(
     expand_decay: float | None = None,
     expand_rerank: bool | None = None,
     expand_score_by: str | None = None,
+    expand_lift: bool | None = None,
     lexical_index: str = "pool",
     min_trust: str | None = None,
     as_of: float | None = None,
@@ -442,8 +449,13 @@ def recall(
     exclude_tags: list[str] | None = None,
     confidence: bool = False,
     min_confidence: float | None = None,
+    preset: str | None = None,
 ) -> list[dict[str, Any]]:
     """Semantic (or hybrid) search across stored memories.
+    preset: a tested set of options by name; any option you also pass wins.
+    "linked" also finds answers one link away from what the query matches: use
+    it for questions that join two facts. "confident" returns nothing unless
+    the hits are likely to answer the query. Both rank with mode "hybrid".
     mode: "semantic" (default) | "hybrid" (cosine + BM25 + recency + importance).
     source: keep only memories with this exact provenance string.
     since/until: bound created_at — epoch seconds, an ISO-8601 date/datetime,
@@ -521,7 +533,7 @@ def recall(
         touch=touch,
         expand=_expand(expand_rels, expand_depth, expand_cap,
                        expand_score, expand_decay, expand_rerank,
-                       expand_score_by),
+                       expand_score_by, preset, expand_lift),
         lexical_index=lexical_index,  # type: ignore[arg-type]
         min_trust=min_trust,          # type: ignore[arg-type]
         as_of=as_of,
@@ -530,6 +542,7 @@ def recall(
         context=context,
         exclude_tags=exclude_tags or (),
         min_confidence=min_confidence,
+        preset=preset,
     )
     verdict: dict[str, Any] = {}
     if confidence and hits:
@@ -576,7 +589,7 @@ def recall_pack(
     source: str | None = None,
     since: str | None = None,
     until: str | None = None,
-    mode: str = "hybrid",
+    mode: str | None = None,
     max_items: int = 50,
     include_superseded: bool = False,
     compress: bool = False,
@@ -596,6 +609,7 @@ def recall_pack(
     expand_decay: float | None = None,
     expand_rerank: bool | None = None,
     expand_score_by: str | None = None,
+    expand_lift: bool | None = None,
     lexical_index: str = "pool",
     min_trust: str | None = None,
     include_pinned: bool = False,
@@ -609,6 +623,7 @@ def recall_pack(
     context: int = 0,
     exclude_tags: list[str] | None = None,
     min_confidence: float | None = None,
+    preset: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the most relevant memories into a token-budgeted context block.
 
@@ -648,6 +663,8 @@ def recall_pack(
 
     min_confidence: pack no ranked memory when together they are not that likely
     to answer the query (try 0.5); pinned ones stay.
+
+    preset: "linked" | "confident", a named set of options as on `recall`.
     """
     pack = get_store().recall_pack(
         query=query,
@@ -673,7 +690,7 @@ def recall_pack(
         header=header,
         expand=_expand(expand_rels, expand_depth, expand_cap,
                        expand_score, expand_decay, expand_rerank,
-                       expand_score_by),
+                       expand_score_by, preset, expand_lift),
         lexical_index=lexical_index,  # type: ignore[arg-type]
         min_trust=min_trust,          # type: ignore[arg-type]
         as_of=as_of,
@@ -685,6 +702,7 @@ def recall_pack(
         exclude_tags=exclude_tags,
         surface_conflicts=surface_conflicts,
         min_confidence=min_confidence,
+        preset=preset,
     )
     if touch:
         get_store().note_recall(
@@ -1342,6 +1360,7 @@ def eval_recall(
     diversity: float | None = None,
     dedup_threshold: float | None = None,
     min_cosine: float | None = None,
+    preset: str | None = None,
 ) -> dict[str, Any]:
     """Score retrieval quality against a gold set. Read-only.
 
@@ -1354,8 +1373,8 @@ def eval_recall(
     per-case breakdown.
 
     Recall runs with touch=false, so evaluating never perturbs access counts or
-    recency. Pass the ranking knobs to A/B a configuration — this is the only
-    way to tell whether a weight change actually helped.
+    recency. Pass the ranking knobs or a preset to A/B a configuration — this
+    is the only way to tell whether a weight change actually helped.
     """
     parsed: list[EvalCase] = []
     for i, raw in enumerate(cases):
@@ -1375,6 +1394,8 @@ def eval_recall(
         kwargs["dedup_threshold"] = dedup_threshold
     if min_cosine is not None:
         kwargs["min_cosine"] = min_cosine
+    if preset is not None:
+        kwargs["preset"] = preset
 
     try:
         result = evaluate(get_store(), parsed, default_k=k, default_mode=mode,

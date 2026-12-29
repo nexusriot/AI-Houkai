@@ -19,9 +19,9 @@ Routes (all JSON in / JSON out):
     GET    /memories/{id}/at?ts=           reconstruct one memory as of a past time
     GET    /state_at?ts=                   reconstruct all live memories as of a past time
     POST   /purge_expired  {dry_run?}      hard-delete memories whose TTL passed
-    GET    /recall?query=&k=&type=&tag=&min_importance=&source=&since=&until=&mode=&overfetch=&include_expired=&explain=&sanitize_query=&confidence=&min_confidence=
+    GET    /recall?query=&k=&type=&tag=&min_importance=&source=&since=&until=&mode=&overfetch=&include_expired=&explain=&sanitize_query=&confidence=&min_confidence=&preset=
     POST   /recall                         same, via JSON body
-    POST   /recall_pack                    token-budgeted context block (fence?, surface_conflicts?, min_confidence?)
+    POST   /recall_pack                    token-budgeted context block (fence?, surface_conflicts?, min_confidence?, preset?)
     POST   /auto_context                   multi-angle context block (auto_context_pack; fence?)
     POST   /feedback     {ids,signal,weight?,query?} say whether recalled memories helped
     POST   /gaps         {question,tags?,importance?} record that something is not known
@@ -115,6 +115,7 @@ from ai_houkai.hooks.config import load_hooks
 from ai_houkai.memory_system import ExpandSpec, HybridWeights, MemoryStore, RememberItem, Scope
 from ai_houkai.memory_system.curation import MergeError
 from ai_houkai.memory_system.models import SCOPE_FIELDS, ReadOnlyError
+from ai_houkai.memory_system.presets import preset_expand
 from ai_houkai.memory_system.sanitize import remote_default, sanitize_query
 from ai_houkai.memory_system.textmath import fanout_queries
 from ai_houkai.memory_system.autolinks import (MAX_LINKS, MAX_PER_MEMORY,
@@ -652,7 +653,8 @@ def _weights_from_body(b: dict[str, Any]) -> "HybridWeights | None":
 
 def _expand_from_body(b: dict[str, Any]) -> "ExpandSpec | None":
     """Build ExpandSpec from a body ``expand`` object, or None for no
-    expansion. Unspecified fields fall back to ExpandSpec defaults."""
+    expansion. Unspecified fields fall back to those of the ``preset``, or
+    to ExpandSpec defaults."""
     exp = b.get("expand")
     if exp is None:
         return None
@@ -674,7 +676,9 @@ def _expand_from_body(b: dict[str, Any]) -> "ExpandSpec | None":
         kwargs["rerank"] = _body_bool(exp, "rerank")
     if exp.get("score_by") is not None:
         kwargs["score_by"] = str(exp["score_by"])
-    return ExpandSpec(**kwargs)
+    if exp.get("lift") is not None:
+        kwargs["lift"] = _body_bool(exp, "lift")
+    return preset_expand(_opt_str(b, "preset"), kwargs)
 
 
 def _body_exclude(b: dict[str, Any]) -> Optional[list[str]]:
@@ -702,7 +706,7 @@ def _recall_params(q, b):
             "source": _body_text(b, "source"),
             "since": _time(get("since")),
             "until": _time(get("until")),
-            "mode": get("mode") or "semantic",
+            "mode": get("mode") or None,
             "overfetch": _body_int(b, "overfetch", 4),
             "include_superseded": _body_bool(b, "include_superseded"),
             "include_expired": _body_bool(b, "include_expired"),
@@ -728,6 +732,7 @@ def _recall_params(q, b):
             "context": _body_int(b, "context", 0),
             "exclude_tags": _body_exclude(b) or (),
             "min_confidence": _body_float(b, "min_confidence"),
+            "preset": _opt_str(b, "preset"),
         }
     query = _qs_one(q, "query")
     if not query:
@@ -741,7 +746,7 @@ def _recall_params(q, b):
         "source": _qs_one(q, "source"),
         "since": _time(_qs_one(q, "since")),
         "until": _time(_qs_one(q, "until")),
-        "mode": _qs_one(q, "mode") or "semantic",
+        "mode": _qs_one(q, "mode") or None,
         "overfetch": _as_int(_qs_one(q, "overfetch"), 4),
         "include_superseded": _as_bool(_qs_one(q, "include_superseded")),
         "include_expired": _as_bool(_qs_one(q, "include_expired")),
@@ -757,6 +762,7 @@ def _recall_params(q, b):
         "context": _as_int(_qs_one(q, "context"), 0),
         "exclude_tags": [t for t in (_qs_one(q, "exclude_tags") or "").split(",") if t],
         "min_confidence": _as_float(_qs_one(q, "min_confidence")),
+        "preset": _qs_one(q, "preset"),
     }
 
 
@@ -827,7 +833,7 @@ def _recall_pack(store: MemoryStore, m, q, b):
         source=_body_text(b, "source"),
         since=_time(b.get("since")),
         until=_time(b.get("until")),
-        mode=b.get("mode") or "hybrid",
+        mode=b.get("mode") or None,
         fusion=b.get("fusion") or "weighted",
         weights=_weights_from_body(b),
         diversity=_body_float(b, "diversity"),
@@ -852,6 +858,7 @@ def _recall_pack(store: MemoryStore, m, q, b):
         exclude_tags=_body_exclude(b),
         surface_conflicts=_body_bool(b, "surface_conflicts"),
         min_confidence=_body_float(b, "min_confidence"),
+        preset=_opt_str(b, "preset"),
     )
     if _body_bool(b, "touch", True):
         store.note_recall(b["query"], [item.memory.id for item in res.items], pack=True,

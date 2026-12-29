@@ -14,13 +14,14 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from ai_houkai.eval import check_baseline, evaluate, metrics_by_tag
 from ai_houkai.cli.commands.eval_cmd import load_goldset
-from ai_houkai.memory_system import HybridWeights
+from ai_houkai.memory_system import HybridWeights, RECALL_PRESETS
 from ai_houkai.testing import EVAL_CONFIGS, load_eval_fixture
 
 FIXTURE = Path(__file__).parent / "fixtures" / "eval"
@@ -204,6 +205,33 @@ def test_the_graph_profile_earns_its_recommendation(scores):
         for metric in ("ndcg_at_k", "no_result_accuracy"):
             if plain[kind][metric] is not None:
                 assert graph[kind][metric] >= plain[kind][metric] - 0.01, (kind, metric)
+
+
+def test_the_linked_preset_earns_its_name(scores):
+    """It must find far more of the linked answers, beat the graph profile, and
+    cost the plain questions nothing. "span" may drop: answers
+    spread over chunks of one source lose places to linked memories, a cost
+    the docs state."""
+    plain, linked = scores["hybrid"]["_by_category"], scores["linked"]["_by_category"]
+    assert linked["multihop"]["hit_rate_at_k"] >= plain["multihop"]["hit_rate_at_k"] + 0.5
+    assert scores["linked"]["ndcg_at_k"] >= scores["hybrid+graph"]["ndcg_at_k"] + 0.03
+    for kind in ("paraphrase", "entity", "lexical", "temporal"):
+        assert linked[kind]["ndcg_at_k"] >= plain[kind]["ndcg_at_k"] - 0.01, kind
+
+
+def test_the_linked_preset_works_when_the_search_sees_the_whole_store(fixture_store):
+    """As in any small store. Without ``lift``, expansion does nothing there."""
+    cases = [c for c in _cases("test") if "multihop" in c.tags]
+    options = {**EVAL_CONFIGS["linked"], "overfetch": 100}
+    spec = replace(RECALL_PRESETS["linked"].expand, lift=False)
+    assert evaluate(fixture_store, cases, **options).hit_rate_at_k >= 0.9
+    assert evaluate(fixture_store, cases, **options, expand=spec).hit_rate_at_k <= 0.35
+
+
+def test_the_confident_preset_is_the_measured_configuration(fixture_store):
+    cases = _cases("test")[::4]
+    named = evaluate(fixture_store, cases, preset="confident")
+    assert named.metrics() == evaluate(fixture_store, cases, min_confidence=0.5).metrics()
 
 
 def test_metrics_by_tag_cover_the_cases(fixture_store):

@@ -38,6 +38,7 @@ from .store import (
 from .async_store import AsyncMemoryStore
 from .confidence import AnswerConfidence
 from .decay import DecayEngine
+from .presets import RECALL_PRESETS, RecallPreset
 from .reflection import ReflectionEngine
 from .summarizers import build_summarizer
 from .importance import score_importance
@@ -84,7 +85,9 @@ __all__ = [
     "PackedMemory",
     "QuotaExceededError",
     "RECALL_MODES",
+    "RECALL_PRESETS",
     "RebuildSummary",
+    "RecallPreset",
     "ReflectionEngine",
     "RememberItem",
     "Reranker",

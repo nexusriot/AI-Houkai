@@ -65,7 +65,11 @@ def pack(
     as_of: Optional[str] = typer.Option(
         None, "--as-of",
         help="Only memories that were true at this moment, by their validity window"),
-    mode: str = typer.Option("hybrid", "--mode", help="semantic|hybrid"),
+    mode: Optional[str] = typer.Option(None, "--mode", help="semantic|hybrid (default: hybrid)"),
+    preset: Optional[str] = typer.Option(
+        None, "--preset",
+        help="linked (also answers one link away) | confident (nothing rather than a guess); "
+             "other options win over it"),
     max_items: int = typer.Option(50, "--max-items", help="Ranked candidates to consider"),
     include_superseded: bool = typer.Option(False, "--include-superseded"),
     header: str = typer.Option("## Relevant memory", "--header", help="Block header (empty string to omit)"),
@@ -128,6 +132,7 @@ def pack(
             as_of=out.moment(as_of, "--as-of"),
             surface_conflicts=surface_conflicts,
             min_confidence=min_confidence,
+            preset=preset,
         )
         store.note_recall(query, [item.memory.id for item in result.items], pack=True,
                           narrowed=narrowed(type, tag, min_importance, source, since, until,

@@ -305,7 +305,7 @@ class AsyncMemoryStore:
         source: str | None = None,
         since: float | None = None,
         until: float | None = None,
-        mode: Literal["semantic", "hybrid"] = "semantic",
+        mode: Literal["semantic", "hybrid"] | None = None,
         weights: HybridWeights | None = None,
         fusion: Literal["weighted", "rrf"] = "weighted",
         diversity: float | None = None,
@@ -326,6 +326,7 @@ class AsyncMemoryStore:
         context: int = 0,
         exclude_tags: Iterable[str] = (),
         min_confidence: float | None = None,
+        preset: str | None = None,
     ) -> list[tuple[Memory, float]] | list[tuple[Memory, float, dict[str, Any]]]:
         return await self.run(
             self.sync.recall,
@@ -357,6 +358,7 @@ class AsyncMemoryStore:
             context=context,
             exclude_tags=exclude_tags,
             min_confidence=min_confidence,
+            preset=preset,
             explain=explain,
         )
 
@@ -378,7 +380,7 @@ class AsyncMemoryStore:
         source: str | None = None,
         since: float | None = None,
         until: float | None = None,
-        mode: Literal["semantic", "hybrid"] = "hybrid",
+        mode: Literal["semantic", "hybrid"] | None = None,
         weights: HybridWeights | None = None,
         fusion: Literal["weighted", "rrf"] = "weighted",
         diversity: float | None = None,
@@ -404,6 +406,7 @@ class AsyncMemoryStore:
         exclude_tags: Iterable[str] | None = None,
         surface_conflicts: bool = False,
         min_confidence: float | None = None,
+        preset: str | None = None,
     ) -> PackResult:
         return await self.run(
             self.sync.recall_pack,
@@ -441,6 +444,7 @@ class AsyncMemoryStore:
             exclude_tags=exclude_tags,
             surface_conflicts=surface_conflicts,
             min_confidence=min_confidence,
+            preset=preset,
         )
 
     async def auto_context_pack(

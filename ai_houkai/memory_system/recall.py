@@ -16,6 +16,7 @@ from .models import (
     ExpandSpec, FUSIONS, HybridWeights, LEXICAL_INDEXES, MEMORY_TYPES, Memory, MemoryType,
     RECALL_MODES, Reranker, VectorIndexError, _is_valid_at,
 )
+from .presets import apply_preset
 from .sanitize import SanitizedQuery, sanitize_query as _sanitize
 from .textmath import _bm25_score_pool, _build_where, _cosine_sim, _similar_to, _tokenize
 from .trust import TRUST_LEVELS, TrustLevel, trust_rank
@@ -103,7 +104,7 @@ class RecallMixin:
         source: str | None = None,
         since: float | None = None,
         until: float | None = None,
-        mode: Literal["semantic", "hybrid"] = "semantic",
+        mode: Literal["semantic", "hybrid"] | None = None,
         weights: HybridWeights | None = None,
         fusion: Literal["weighted", "rrf"] = "weighted",
         diversity: float | None = None,
@@ -124,8 +125,15 @@ class RecallMixin:
         context: int = 0,
         exclude_tags: Iterable[str] = (),
         min_confidence: float | None = None,
+        preset: str | None = None,
     ) -> list[tuple[Memory, float]] | list[tuple[Memory, float, dict[str, Any]]]:
         """Semantic (or hybrid) search with optional metadata filters.
+
+        ``preset`` names a set of the options below (:data:`RECALL_PRESETS`):
+        ``"linked"`` also finds answers one link away from what the query
+        matches, ``"confident"`` returns nothing unless the results are likely
+        to answer it. It fills in only what is left out, so an option passed
+        beside it wins. ``mode`` is ``"semantic"`` without either.
 
         ``type``/``min_importance``/``source`` match exactly (``source`` is the
         provenance string set at :meth:`remember` time); ``since``/``until`` are
@@ -206,6 +214,11 @@ class RecallMixin:
         :meth:`answer_confidence`. Unlike ``min_cosine`` it never drops single
         results: it is all of them or none.
         """
+        if preset is not None:
+            mode, expand, min_confidence = apply_preset(
+                preset, mode=mode, expand=expand, min_confidence=min_confidence,
+                answer_threshold=self.answer_threshold)
+        mode = "semantic" if mode is None else mode
         cleaned: SanitizedQuery | None = None
         if sanitize_query:
             cleaned = _sanitize(query)
@@ -400,10 +413,13 @@ class RecallMixin:
             # Pre-seed the visited set with the WHOLE scored pool (not just the
             # top-k frontier) so expansion never re-reaches — and clobbers the
             # explain entry of — a candidate that is already scored below k.
-            pool_ids = {mem.id for mem, _ in scored}
+            # With ``lift`` only the frontier is shielded, and a pool row that is
+            # reached competes with the better of its two scores.
+            pool = {mem.id: score for mem, score in scored}
+            reached: dict[str, dict] | None = {} if explain else None
             extra = self._collect_expansion(
-                scored[:k], expand, pool_superseded, expl, seen_ids=pool_ids,
-                eligible=eligible)
+                scored[:k], expand, pool_superseded, reached,
+                seen_ids=None if expand.lift else set(pool), eligible=eligible)
             if extra:
                 # Expanded nodes carry an absolute hop score (~spec.score) tuned
                 # to the weighted [0,1] scale; RRF scores live near 1/rrf_k, so
@@ -412,6 +428,11 @@ class RecallMixin:
                 # pool's own scale regardless of fusion mode.
                 top = max((s for _, s in scored), default=1.0)
                 extra = [(m, min(1.0, max(0.0, hs)) * top) for m, hs in extra]
+                extra = [(m, s) for m, s in extra if m.id not in pool or s > pool[m.id]]
+                raised = {m.id for m, _ in extra}
+                scored = [(m, s) for m, s in scored if m.id not in raised]
+                if expl is not None and reached is not None:
+                    expl.update((i, {**expl.get(i, {}), **reached[i]}) for i in raised)
                 if need_emb:
                     # MMR/dedup need embeddings; fetch the expanded nodes' stored
                     # vectors and drop any we can't resolve so they cannot slip

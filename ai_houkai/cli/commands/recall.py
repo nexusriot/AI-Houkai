@@ -23,7 +23,11 @@ def recall(
         None, "--as-of",
         help="Only memories that were true at this moment, by their validity "
              "window (ISO date, epoch, or '7d' ago)"),
-    mode: str = typer.Option("semantic", "--mode", help="semantic|hybrid"),
+    mode: Optional[str] = typer.Option(None, "--mode", help="semantic|hybrid (default: semantic)"),
+    preset: Optional[str] = typer.Option(
+        None, "--preset",
+        help="linked (also answers one link away) | confident (nothing rather than a guess); "
+             "other options win over it"),
     min_trust: Optional[str] = typer.Option(
         None, "--min-trust",
         help="trusted|reported|untrusted — keep only memories at least this trusted"),
@@ -68,6 +72,7 @@ def recall(
             entity=entity,
             as_of=out.moment(as_of, "--as-of"),
             min_confidence=min_confidence,
+            preset=preset,
         )
         verdict = (store.answer_confidence(query, results, sanitize_query=sanitize_query)
                    if confidence else None)

@@ -270,7 +270,8 @@ a ready-made request that tells the agent which tools to call.
 
 `recall` and `recall_pack` expose the full ranking surface — `fusion`,
 `diversity`, `dedup_threshold`, `min_cosine`, `graph`, `lexical_index`,
-`min_confidence`, `min_trust`, `touch` and the flat `expand_*` graph-walk knobs. (These were
+`min_confidence`, `min_trust`, `touch` and the flat `expand_*` graph-walk knobs, and
+`preset` for a tested set of them by name (see *Presets*). (The knobs were
 library- and HTTP-only until recently: an MCP client could not reach RRF, MMR,
 dedup, the relevance gate or graph fusion at all, which is the drift
 `parity.json` now guards against.)
@@ -1096,6 +1097,32 @@ hits = store.recall("deploy", k=5, overfetch=10, reranker=rerank)
 `fusion`/`diversity`/`dedup_threshold`/`min_cosine`/`touch` and forwards them to
 `recall`.
 
+### Presets
+
+A preset is a tested set of these options under one name:
+
+```python
+store.recall("who is on call for the gateway", preset="linked")
+store.recall("who waters the plants", preset="confident")
+```
+
+| Preset | Use it for | What it costs |
+|---|---|---|
+| `linked` | Questions that join two memories: one matches, the answer is linked to it. Needs a store with links | Up to 5 places can go to linked memories |
+| `confident` | When a wrong answer is worse than none: returns nothing unless the results are likely to answer | About 4% of answerable questions are declined too |
+
+Both use hybrid ranking. Anything you pass yourself wins, so they combine with
+other options: `preset="linked", min_confidence=0.5` does both. `confident` uses the
+store's `answer_threshold`; with an embedder that has none it is an error until you
+set one (see below).
+
+| Surface | How |
+|---|---|
+| Library | `recall(…, preset="linked")`, `recall_pack(…, preset="linked")` |
+| MCP | `preset` on `recall` and `recall_pack`, in the `core` profile too |
+| HTTP | `preset` on `/recall` (GET and POST) and `/recall_pack` |
+| CLI | `houkai recall … --preset linked`, also on `pack` and `eval` |
+
 ### Does the store know?
 
 A search always returns the nearest memories, even when none of them answers the
@@ -1228,6 +1255,7 @@ git log --oneline -20 | houkai ingest --tag git --auto-importance --yes
 houkai recall "parallel execution" -k 5
 houkai recall "deploy" --mode hybrid --format json
 houkai recall "who waters the plants" --confidence     # is that known here at all?
+houkai recall "who owns the gateway" --preset linked      # also answers one link away
 houkai recall "token" --include-expired          # also return TTL-expired hits
 
 # Filter by provenance and creation time (ISO date, epoch, or a relative span)
@@ -1780,12 +1808,12 @@ question):
   the hit rate goes from 0.827 to 0.803. Worth it where a wrong answer costs
   more than none.
 
-One setting did move the number: **link expansion**. Questions whose answer is
-one link away from the memory they match are found 29% of the time by default
-and 84% with `ExpandSpec(rels=("related", "derived_from", "refines",
-"example_of"), rerank=True)`, which takes the whole set from 0.733 to 0.806.
-Every link in that corpus is a good one, so treat this as a reason to try it on
-your own gold set (`houkai eval --expand-rerank` covers the default relations).
+One setting did move the number: **link expansion**, as `preset="linked"`. Questions
+whose answer is one link away from the memory they match are found 29% of the
+time by default and every time with it, which takes the whole set from 0.733 to
+0.829. Every link in that corpus is a good one; with three random links added for
+each, it still scores about 0.81. Try it on your own gold set:
+`houkai eval gold.jsonl --preset linked`.
 
 All of these are off by default. Measure on your own gold set before enabling one.
 

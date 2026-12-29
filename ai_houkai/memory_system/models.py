@@ -235,6 +235,11 @@ class ExpandSpec:
     # query like any other candidate, then keeps the best ``cap``: a link only
     # nominates, and what it points at has to be relevant itself.
     score_by: Literal["hop", "query"] = "hop"
+    # With ``rerank``: a linked row the search had already found, but ranked
+    # lower than its hop score, rises to that score. When False (default) such a
+    # row is left where it is, so expansion does nothing in a store small enough
+    # for the search to look at all of it.
+    lift: bool = False
 
 
 # The graph term at the weight measured to help where answers sit one link from

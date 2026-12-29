@@ -13,6 +13,7 @@ from .models import (
     PackedMemory,
     _is_standing, _is_valid_at,
 )
+from .presets import apply_preset
 from .sanitize import sanitize_query as _sanitize
 from .textmath import _cluster_by_jaccard, _compress_group, _estimate_tokens, fanout_queries
 from .trust import TRUST_LEVELS, TrustLevel, trust_rank, worst_trust
@@ -52,7 +53,7 @@ class PackMixin:
         source: str | None = None,
         since: float | None = None,
         until: float | None = None,
-        mode: Literal["semantic", "hybrid"] = "hybrid",
+        mode: Literal["semantic", "hybrid"] | None = None,
         weights: HybridWeights | None = None,
         fusion: Literal["weighted", "rrf"] = "weighted",
         diversity: float | None = None,
@@ -78,6 +79,7 @@ class PackMixin:
         exclude_tags: Iterable[str] | None = None,
         surface_conflicts: bool = False,
         min_confidence: float | None = None,
+        preset: str | None = None,
     ) -> PackResult:
         """Assemble the highest-ranked memories that fit a token budget into a
         ready-to-inject context block.
@@ -128,8 +130,15 @@ class PackMixin:
 
         ``min_confidence`` packs no ranked memory when they are not that likely
         to answer the query (see :meth:`recall`); pinned ones stay.
+
+        ``preset`` names a set of ranking options, as in :meth:`recall`.
         """
         count_fn = token_counter or _estimate_tokens
+        if preset is not None:
+            mode, expand, min_confidence = apply_preset(
+                preset, mode=mode, expand=expand, min_confidence=min_confidence,
+                answer_threshold=self.answer_threshold)
+        mode = "hybrid" if mode is None else mode
 
         if exclude_tags is None:
             follows = expand is not None and "derived_from" in expand.rels

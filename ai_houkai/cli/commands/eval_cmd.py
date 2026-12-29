@@ -94,10 +94,11 @@ def _config_name(mode: str, fusion: str, k: int, graph: float | None,
                  entity: float | None, utility: float | None,
                  diversity: float | None, dedup: float | None,
                  min_cosine: float | None, expand_rerank: bool,
-                 tag: str | None, min_confidence: float | None = None) -> str:
+                 tag: str | None, min_confidence: float | None = None,
+                 preset: str | None = None) -> str:
     """Name a ranking configuration, so a baseline is only ever compared with
     a run of the same one. Defaults are left out: `semantic`, `hybrid+rrf`."""
-    parts = [mode]
+    parts = [mode] if preset is None else [mode, preset]
     if fusion != "weighted":
         parts.append(fusion)
     for name, value in (("k", k if k != 5 else None), ("graph", graph),
@@ -142,6 +143,8 @@ def eval_cmd(
     min_confidence: Optional[float] = typer.Option(
         None, "--min-confidence",
         help="Return nothing when the results are less likely than this to answer"),
+    preset: Optional[str] = typer.Option(
+        None, "--preset", help="linked | confident; other options win over it"),
     expand_rerank: bool = typer.Option(
         False, "--expand-rerank",
         help="Merge graph-expanded nodes into the pool before top-k"),
@@ -170,6 +173,7 @@ def eval_cmd(
 
         houkai eval gold.jsonl --mode hybrid --fusion rrf
         houkai eval gold.jsonl --graph 0.15 --expand-rerank
+        houkai eval gold.jsonl --preset linked
     """
     # The metrics slice retrieved[:k]; a negative k would score against
     # all-but-the-last hit and report a plausible number for it.
@@ -201,6 +205,8 @@ def eval_cmd(
         kwargs["min_cosine"] = min_cosine
     if min_confidence is not None:
         kwargs["min_confidence"] = min_confidence
+    if preset is not None:
+        kwargs["preset"] = preset
     if expand_rerank:
         kwargs["expand"] = ExpandSpec(rerank=True)
 
@@ -211,7 +217,7 @@ def eval_cmd(
         raise typer.Exit(1)
 
     config = _config_name(mode, fusion, k, graph, entity_weight, utility_weight, diversity,
-                          dedup_threshold, min_cosine, expand_rerank, tag, min_confidence)
+                          dedup_threshold, min_cosine, expand_rerank, tag, min_confidence, preset)
     failures: list[str] = []
     if check_against is not None:
         try:
@@ -250,7 +256,7 @@ def eval_cmd(
                        "entity_weight": entity_weight, "utility_weight": utility_weight,
                        "diversity": diversity, "dedup_threshold": dedup_threshold,
                        "min_cosine": min_cosine, "min_confidence": min_confidence,
-                       "expand_rerank": expand_rerank},
+                       "preset": preset, "expand_rerank": expand_rerank},
             "per_case": result.per_case,
         }, indent=2))
         if failures:

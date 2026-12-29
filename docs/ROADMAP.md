@@ -329,13 +329,12 @@ Where the gate stands:
 
 What Tier 5 left out is Tier 6.
 
-## After Tier 5 — declining to answer · S
-
-In the working tree, not yet committed.
+## After Tier 5 — declining to answer, and presets · S
 
 | Item | State |
 |---|---|
 | **Answer confidence** | Built ([DESIGN.md](DESIGN.md) §14). On the test split `min_confidence=0.5` declines all 28 questions without an answer (36% before) and 4% of those with one. Off by default. `tests/test_confidence.py` |
+| **Recall presets** | Built (§14). `preset="linked"` takes the multi-hop hit rate of the test split from 0.289 to 1.0 and nDCG overall from 0.733 to 0.829; `preset="confident"` is the row above by name. `tests/test_presets.py` |
 
 Left out: a threshold for any embedder but the default one (`houkai eval
 confidence` finds it), and using the confidence instead of the similarity in

@@ -186,6 +186,7 @@ ai_houkai/                        pip package name: ai-houkai
 │   ├── gaps.py · implicit.py     known gaps; feedback drawn from use (§40, experimental)
 │   ├── distill.py                facts from a conversation: add / update / merge / noop (§29)
 │   ├── confidence.py             whether the results answer the question (§14)
+│   ├── presets.py                named sets of recall options (§14)
 │   ├── context.py · cards.py     neighbour chunks and source cards (§32)
 │   ├── facts.py                  subject–predicate–object with history (§33)
 │   ├── sanitize.py · fence.py · identity.py    safety rails (§35)
@@ -916,8 +917,8 @@ lists below are the live tool schemas.
 | `remember_many` | `items`, `batch_size?`, `on_conflict?`, `idempotent?` | Batched bulk write (`ceil(N/batch)` encodes) → `{stored, ids}`; `on_conflict=raise` unsupported |
 | `get` | `memory_id` | Fetch one memory by exact id |
 | `edit` | `memory_id`, `text?`, `type?`, `tags?`, `importance?`, `polarity?`, `source?`, `clear_source?`, `expires_at?`, `pinned?`, `trust?`, `valid_from?`, `valid_until?`, `entities?` | Update fields in place, keeping the id; journaled and undoable |
-| `recall` | `query`, `k?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `overfetch?`, `include_superseded?`, `include_expired?`, `explain?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `lexical_index?`, `min_trust?`, `as_of?`, `sanitize_query?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?` | Semantic or hybrid search → list of memories with `score` (and `explain` when asked) |
-| `recall_pack` | `query`, `token_budget?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `max_items?`, `include_superseded?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `header?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `lexical_index?`, `min_trust?`, `include_pinned?`, `as_of?`, `sanitize_query?`, `fence?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?`, `surface_conflicts?` | Token-budgeted context block → `{text, used_tokens, budget, truncated, items, compressed_groups}` |
+| `recall` | `query`, `k?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `overfetch?`, `include_superseded?`, `include_expired?`, `explain?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `expand_lift?`, `preset?`, `lexical_index?`, `min_trust?`, `as_of?`, `sanitize_query?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?` | Semantic or hybrid search → list of memories with `score` (and `explain` when asked) |
+| `recall_pack` | `query`, `token_budget?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `max_items?`, `include_superseded?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `header?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `expand_lift?`, `preset?`, `lexical_index?`, `min_trust?`, `include_pinned?`, `as_of?`, `sanitize_query?`, `fence?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?`, `surface_conflicts?` | Token-budgeted context block → `{text, used_tokens, budget, truncated, items, compressed_groups}` |
 | `auto_context` | `task`, `token_budget?`, `max_phrases?`, `mode?`, `min_cosine?`, `touch?`, `header?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `lexical_index?`, `min_trust?`, `sanitize_query?`, `fence?`, `utility_weight?` | Context block from a task description, fanned out over several recall angles |
 | `forget` | `memory_id` | Permanently delete one memory |
 | `list_recent` | `limit?`, `include_superseded?`, `include_expired?` | Most recently created memories |
@@ -1369,7 +1370,7 @@ LLM API  ──►  assistant reply to user
 
 ## 11. Test Architecture
 
-### 3413 tests across 99 files
+### 3449 tests across 100 files
 
 | File | Tests | What it covers |
 |---|---|---|
@@ -1430,7 +1431,7 @@ LLM API  ──►  assistant reply to user
 | `test_diary.py` | 11 | Diary and `checkpoint`: idempotency key, per-agent reads, near-duplicate skipping |
 | `test_embedder_identity.py` | 25 | Embedder record: written after the first write, mismatch refused before embedding, adoption of old stores, rebuild and moves |
 | `test_entities.py` | 57 | Entity extraction against recorded cases, generic-name filter, user registry, `recall(entity=)`, ranking channel, backfill, export/import |
-| `test_eval_gate.py` | 27 | The committed gold set: seven configurations against `baseline.json`, each kind of question against its own baseline, fixture integrity (317 queries, one kind each), the set is hard enough to show a change; the feedback weight with agreeing and contradicting signals |
+| `test_eval_gate.py` | 32 | The committed gold set: eight configurations against `baseline.json`, each kind of question against its own baseline, fixture integrity (317 queries, one kind each), the set is hard enough to show a change; the feedback weight with agreeing and contradicting signals; the bar the `linked` preset has to clear |
 | `test_facts.py` | 62 | Facts: single-valued replacement, retraction, `as_of`, no insertion into the past, normalisation, 10 000 random histories against a model, crash injection |
 | `test_hooks.py` | 55 | `ai-houkai-hook`: what each event queues, always exits 0, imports nothing heavy, `[hooks]` settings; Cursor and OpenCode against recorded and hand-written payloads, the plugin run under Node |
 | `test_kinds.py` | 22 | Decision / preference / milestone / problem markers against recorded cases |
@@ -1465,6 +1466,7 @@ LLM API  ──►  assistant reply to user
 | `test_write_gateway.py` | 10 | Every write goes through the gateway; writers and a backup exclude each other, across threads and processes |
 | `test_distill.py` | 64 | **Distillation** with a fake model: turns in several shapes, long talks read in pieces, unusable replies dropped; add / update / merge / noop by rule and by `judge`; update through `supersede`, merge keeps the id and lowers trust; a second run and a second apply write nothing; stale targets, edited plans, plans that are not plans; scope, read-only, async, CLI |
 | `test_corecall.py` | 36 | **Co-recall links**: off by default and then nothing written; pairs counted per touching recall, bounded, kept across restarts; plan by count with caps, applied once, recorded with their origin; `prune-auto --corecall` removes exactly these and leaves hand-made links; CLI, HTTP, MCP |
+| `test_presets.py` | 31 | **Recall presets**: what each name stands for, an option passed beside one wins, single `expand` fields merge into it, unknown names refused; `ExpandSpec.lift`; every surface |
 | `test_privacy.py` | 83 | **Privacy tier**: each kind found and its near misses left alone (Luhn, mod 97, lengths); `off` / `tag` / `redact`; idempotency and facts still match; imported rows; `pii_scan` without values; **the canary gate**: six kinds of value through every way in, then export, backup, rotation and compaction, and a search of every file; hooks, configuration, CLI, MCP, HTTP |
 | `test_erasure.py` | 45 | **Scope erasure**: **the gate** (plant, erase, search the directory; plain and encrypted journal); the receipt and what it does not say; dry run; narrower and other scopes, other collections; journal numbering, history, undo and the change feed afterwards; rows known only to the journal; records beside the store; residue reported; CLI, HTTP, MCP with their guards |
 | `test_journal_compact.py` | 30 | **Journal compaction**: verify passes and `state_at` answers the same for kept history; one snapshot per memory, numbers without a hole; readers reset or carry on; kept lines byte for byte; idempotent; an interrupted run finished by the next reader; several collections, scoped rows, an encrypted and a pre-numbering journal; refusals; CLI, HTTP, MCP |
@@ -1839,6 +1841,12 @@ so they are re-fetched/re-embedded for MMR/dedup; `min_cosine` (a query-relevanc
 gate) does not apply to them since they are graph-justified, not cosine-justified.
 `rerank=False` (default) preserves the original append-after behaviour.
 
+`ExpandSpec.lift=True` (with `rerank`) lets a link raise a memory the search had
+already found. Without it such a row keeps its own low score, and since the
+search looks at `k * overfetch` rows, expansion does nothing at all in a store no
+larger than that. A lifted row takes the better of its own and its hop score, so
+nothing is ever lowered. `explain` then shows both. Off by default.
+
 #### Fusion modes
 
 | `fusion` | Blend |
@@ -2005,6 +2013,29 @@ produced the results (hybrid, RRF, expansion) does not change the scale.
 
 Left out: `auto_context` (a task is not one question), and stemming, so "deploys"
 does not cover "deploy".
+
+#### Recall presets
+
+The options that work best together are many and easy to get wrong, and an agent
+on the `core` MCP profile cannot reach most of them. `preset="…"` on `recall` and
+`recall_pack` names a set of them (`memory_system/presets.py`):
+
+| Preset | Stands for |
+|---|---|
+| `linked` | `mode="hybrid"`, `expand=ExpandSpec(rels=("related", "derived_from", "refines", "example_of"), rerank=True, lift=True)` |
+| `confident` | `mode="hybrid"`, `min_confidence` at the store's `answer_threshold` |
+
+- **It fills gaps only.** An option passed beside a preset wins, so
+  `preset="linked", min_confidence=0.5` is both. To tell "left out" from "asked
+  for", `mode` is now `None` by default, which reads as before: `semantic` for
+  `recall`, `hybrid` for `recall_pack`.
+- **Over MCP and HTTP single `expand` fields merge into it**: `expand_cap=2` keeps
+  the relations of `linked`. In the library an `ExpandSpec` is passed whole.
+- **`confident` refuses to guess.** With an embedder that has no known threshold it
+  is an error, unless `answer_threshold` or `min_confidence` is given.
+
+Left out: `auto_context` (as with `min_confidence`, a task is not one question),
+and presets defined in the configuration.
 
 #### The recall pipeline
 
@@ -3391,7 +3422,7 @@ set survives rechunking, or expect no result at all.
 ### The committed gate
 
 `tests/fixtures/eval/` holds a corpus with precomputed vectors, a gold set split
-into tune and test, and `baseline.json`. `tests/test_eval_gate.py` scores seven
+into tune and test, and `baseline.json`. `tests/test_eval_gate.py` scores eight
 configurations against it and fails when one falls below the baseline, so a
 ranking regression now fails the ordinary test run.
 
@@ -3416,7 +3447,8 @@ What the test split (236 cases) shows:
 | hybrid + entity weight 0.15 | 0.827 | 0.804 | 0.732 |
 | hybrid + source cards | 0.827 | 0.806 | 0.735 |
 | hybrid + graph 0.15 (`GRAPH_WEIGHTS`) | 0.861 | 0.841 | 0.758 |
-| hybrid + `min_confidence` 0.5 | 0.803 | 0.787 | 0.718 |
+| hybrid + `min_confidence` 0.5 (`preset="confident"`) | 0.803 | 0.787 | 0.718 |
+| `preset="linked"` | 0.976 | 0.956 | 0.829 |
 
 And by kind, for the default (`hybrid`), against plain semantic search:
 
@@ -3443,6 +3475,14 @@ What this says:
   the question, which is the point of a link. This is one measurement on an
   invented corpus where every link is a good one; it is the case for trying
   expansion on your own gold set, not for a new default.
+- **`preset="linked"` is that expansion with `lift`** (§14): multi-hop hit rate 1.000
+  and nDCG 0.613, the whole set 0.829. Paraphrase, entity, lexical and temporal
+  questions stay within 0.004 nDCG; the five span questions fall from 0.348 to
+  0.300, as chunks of one source lose places to linked memories. With a pool that
+  covers the whole store, as in any small one, plain expansion falls back to
+  0.289 and `lift` holds. Three random links added for every real one take it to
+  0.806–0.813 over three seeds, multi-hop hit rate 0.84–0.91. Adding `GRAPH_WEIGHTS`
+  gained nothing overall and was worse with junk links, so it is not part of it.
 - **The graph term helps a little, expansion a lot.** `GRAPH_WEIGHTS` lifts
   multi-hop nDCG from 0.166 to 0.271 with no kind down, which passes the bar
   for a recommendation (two points on its target, none down by more than one;
@@ -4310,6 +4350,7 @@ One line per shipped capability; the numbered sections above explain the interna
 | **Graph-proximity fusion** | Opt-in `HybridWeights.graph` — PPR-lite spread over the link graph lifts candidates connected to strong hits; gated expansion (`ExpandSpec.rerank`) routes expanded nodes through the same dedup/MMR/top-k as primary hits |
 | **Reranking** | Pluggable second-stage `reranker` (e.g. a cross-encoder) rescores the candidate pool before the top-k cut |
 | **Answer confidence** | `answer_confidence` says whether the results answer the question at all; `min_confidence` returns nothing when they do not; threshold per embedder, found by `houkai eval confidence` (§14) |
+| **Recall presets** | `preset="linked"` also finds answers one link away, `preset="confident"` returns nothing rather than a guess; options passed beside one win (§14) |
 | **TTL / expiry** | Per-memory `ttl_seconds`/`expires_at` — expired memories hidden from recall, reclaimed by `purge_expired` |
 | **Validity window** | `valid_from`/`valid_until` on a memory + `recall(as_of=T)` — "what was true at T", separate from the journal's "what did we know at T" |
 | **History / point-in-time** | `history()` timeline per memory + `state_at()`/`get_at()` journal replay ("what did I know as of T?") |

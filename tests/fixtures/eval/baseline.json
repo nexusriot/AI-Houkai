@@ -65,6 +65,15 @@
       "ndcg_at_k": 0.718014,
       "hit_rate_at_k": 0.802885,
       "no_result_accuracy": 1.0
+    },
+    "linked": {
+      "recall_at_k": 0.955929,
+      "precision_at_k": 0.224038,
+      "mrr": 0.789103,
+      "map": 0.759135,
+      "ndcg_at_k": 0.82853,
+      "hit_rate_at_k": 0.975962,
+      "no_result_accuracy": 0.357143
     }
   },
   "categories": {
@@ -472,6 +481,64 @@
         "mrr": null,
         "ndcg_at_k": null,
         "no_result_accuracy": 1.0
+      }
+    },
+    "linked": {
+      "paraphrase": {
+        "n": 40,
+        "hit_rate_at_k": 1.0,
+        "recall_at_k": 0.904167,
+        "mrr": 0.9625,
+        "ndcg_at_k": 0.942121,
+        "no_result_accuracy": null
+      },
+      "entity": {
+        "n": 11,
+        "hit_rate_at_k": 1.0,
+        "recall_at_k": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_k": 0.964241,
+        "no_result_accuracy": null
+      },
+      "span": {
+        "n": 5,
+        "hit_rate_at_k": 0.4,
+        "recall_at_k": 0.333333,
+        "mrr": 0.3,
+        "ndcg_at_k": 0.300165,
+        "no_result_accuracy": null
+      },
+      "lexical": {
+        "n": 62,
+        "hit_rate_at_k": 0.983871,
+        "recall_at_k": 0.983871,
+        "mrr": 0.930645,
+        "ndcg_at_k": 0.944218,
+        "no_result_accuracy": null
+      },
+      "multihop": {
+        "n": 45,
+        "hit_rate_at_k": 1.0,
+        "recall_at_k": 1.0,
+        "mrr": 0.479259,
+        "ndcg_at_k": 0.612866,
+        "no_result_accuracy": null
+      },
+      "temporal": {
+        "n": 45,
+        "hit_rate_at_k": 0.977778,
+        "recall_at_k": 0.977778,
+        "mrr": 0.752593,
+        "ndcg_at_k": 0.809367,
+        "no_result_accuracy": null
+      },
+      "noanswer": {
+        "n": 28,
+        "hit_rate_at_k": null,
+        "recall_at_k": null,
+        "mrr": null,
+        "ndcg_at_k": null,
+        "no_result_accuracy": 0.357143
       }
     }
   }
