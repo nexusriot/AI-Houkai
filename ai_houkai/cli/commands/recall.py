@@ -39,6 +39,8 @@ def recall(
         help="Reduce a pasted prompt to the question it contains before searching"),
     entity: Optional[str] = typer.Option(
         None, "--entity", help="Only memories that mention this name"),
+    project: Optional[str] = typer.Option(
+        None, "--project", help="Leave out memories tagged for other projects only"),
     confidence: bool = typer.Option(
         False, "--confidence",
         help="Also say on stderr how likely the results answer the query"),
@@ -73,12 +75,13 @@ def recall(
             as_of=out.moment(as_of, "--as-of"),
             min_confidence=min_confidence,
             preset=preset,
+            project=project,
         )
         verdict = (store.answer_confidence(query, results, sanitize_query=sanitize_query)
                    if confidence else None)
         store.note_recall(query, [hit[0].id for hit in results], narrowed=narrowed(
             type, tag, min_importance, source, since, until, entity, as_of, include_superseded,
-            include_expired))
+            include_expired, project))
     if verdict is not None:
         said = {True: "likely answered", False: "probably not answered here",
                 None: "no threshold known for this embedder; see `houkai eval confidence`"}

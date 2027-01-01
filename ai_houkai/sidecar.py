@@ -103,7 +103,7 @@ SIDECARS = (
     SidecarSpec("recalls", ("recalls.{key}.json",)),
     # Made again from the collection.
     SidecarSpec("links", ("links.{key}.json",)),
-    SidecarSpec("wakeup", ("wakeup.{key}.md",)),
+    SidecarSpec("wakeup", ("wakeup.{key}.md", "wakeup.{key}.projects.json")),
     # About running processes, or left over from them.
     SidecarSpec("in-flight", (".write-in-flight.{key}.*",)),
     SidecarSpec("lock", ("*.lock", "sources.*/*.lock")),

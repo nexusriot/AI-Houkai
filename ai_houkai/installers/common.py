@@ -319,6 +319,11 @@ _GUIDE = textwrap.dedent("""
     a guess that contradicts the store is worse than a lookup. Skip it for a
     self-contained edit that needs no history.
 
+    The store may be shared by several projects. Tag what holds for one of them
+    only `project:<name>`, the name being the repository directory's in lower
+    case, and pass `project=<name>` when you recall: other projects' memories are
+    then left out. Leave the tag off what holds everywhere.
+
     ### When to use memory
 
     | Situation | Action |

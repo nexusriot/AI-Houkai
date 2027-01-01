@@ -221,7 +221,8 @@ def _on_session_start(ctx: Context) -> dict[str, Any]:
     answer = {}
     if ctx.cfg.wakeup:
         text = read_snapshot(ctx.store_path, ctx.collection,
-                             max_age=ctx.cfg.wakeup_max_age_days * 86400)
+                             max_age=ctx.cfg.wakeup_max_age_days * 86400,
+                             project=project_from_cwd(ctx.hook.cwd))
         if text:
             answer["context"] = text
     waiting = len(plan_files(ctx.store_path, ctx.collection)) if ctx.cfg.toast else 0

@@ -377,6 +377,18 @@ Left out, and named so:
 
 ---
 
+## Project-aware memory · S–M
+
+| Item | State |
+|---|---|
+| **Per-project wake-up** | Built ([DESIGN.md](DESIGN.md) §30). A session starts with its own project's block. `tests/test_wakeup.py` |
+| **`project` on recall and packs** | Built (§14), on every surface. Off unless given. `tests/test_projects.py` |
+
+Left out: tagging a memory with its project by itself (the agent guide asks for
+the tag), a default project for a server, and `project` on facts and lists.
+
+---
+
 ## Known limits, not scheduled
 
 - **Corpus-lexical recall is a linear scan** — about 4.5 ms at 25k rows, growing

@@ -264,18 +264,52 @@ def wakeup_path(store_path: str | Path, collection: str) -> Path:
     return store_parent(store_path) / f"wakeup.{store_key(store_path, collection)}.md"
 
 
-def write_snapshot(store_path: str | Path, collection: str, text: str) -> None:
-    """Replace the snapshot; an empty *text* removes it."""
-    path = wakeup_path(store_path, collection)
+def project_wakeups_path(store_path: str | Path, collection: str) -> Path:
+    """Where the same is kept for each project."""
+    return store_parent(store_path) / f"wakeup.{store_key(store_path, collection)}.projects.json"
+
+
+def write_snapshot(store_path: str | Path, collection: str, text: str, *,
+                   projects: dict[str, str] | None = None, other: str = "") -> None:
+    """Replace the snapshot; an empty *text* removes it.
+
+    *projects* are the blocks of single projects and *other* is the one for a
+    project not among them. Left out, nothing is kept per project.
+    """
+    path, each = wakeup_path(store_path, collection), project_wakeups_path(store_path, collection)
+    now = int(time.time())
+    if text and projects is not None:
+        write_text(each, json.dumps({"generated_at": now, "projects": projects, "other": other},
+                                    ensure_ascii=False))
+    else:
+        each.unlink(missing_ok=True)
     if text:
-        write_text(path, f"<!-- ai-houkai wake-up, generated_at={int(time.time())} -->\n{text}")
+        write_text(path, f"<!-- ai-houkai wake-up, generated_at={now} -->\n{text}")
     else:
         path.unlink(missing_ok=True)
 
 
+def remove_snapshot(store_path: str | Path, collection: str) -> None:
+    """Forget the snapshots, which quote memories, until they are made again."""
+    write_snapshot(store_path, collection, "")
+
+
 def read_snapshot(store_path: str | Path, collection: str, *,
-                  max_age: float) -> str:
-    """The snapshot text, or ``""`` when absent, unmarked or too old."""
+                  max_age: float, project: str | None = None) -> str:
+    """The snapshot text, or ``""`` when absent, unmarked or too old.
+
+    With *project*, the one made for it. Only when there are none per project,
+    as after an upgrade, is it the one of everything.
+    """
+    if project is not None:
+        try:
+            kept = json.loads(project_wakeups_path(store_path, collection)
+                              .read_text(encoding="utf-8"))
+            if time.time() - kept["generated_at"] > max_age:
+                return ""
+            return str(kept["projects"].get(project.casefold(), kept["other"]))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
     try:
         raw = wakeup_path(store_path, collection).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):

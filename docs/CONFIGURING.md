@@ -378,8 +378,8 @@ or `python examples/06_claude_code.py --claudemd` to generate it):
 ```markdown
 ## Memory (AI-Houkai MCP)
 
-- **remember** — store conventions, decisions, preferences
-- **recall** — search before starting any task
+- **remember** — store conventions, decisions, preferences; tag `project:<directory name>` what holds only here
+- **recall** — search before starting any task; pass `project="<directory name>"`
 - **edit** — update a memory in place (keeps id, links, history)
 - **forget** — remove outdated facts
 
@@ -577,7 +577,11 @@ What differs between them:
 | Moment | Effect |
 |---|---|
 | Every 15 of your messages, before compaction, at session end | A checkpoint in the diary: project, session, your latest requests |
-| Session start | A short block with your identity, standing instructions, strongest knowledge and the last session |
+| Session start | A short block with your identity, standing instructions, strongest knowledge and the last session of this project |
+
+The project is the name of the directory the session runs in, in lower case
+(`/work/My App` is `my-app`). Memories tagged `project:<name>` for other projects
+only are left out; those tagged for none are shown everywhere.
 
 For Cursor and OpenCode, your latest requests are kept, with known credential
 shapes redacted, in `~/.ai_houkai/` until the next checkpoint.
@@ -610,7 +614,7 @@ spool_interval      = 30      # seconds between a server's passes
 houkai spool status          # waiting, failed, and who will file them
 houkai spool drain
 houkai spool retry-failed
-houkai wakeup                # what the next session will be shown
+houkai wakeup --project my-app   # what the next session there will be shown
 houkai diary read claude-code -n 5
 ```
 
@@ -1136,6 +1140,21 @@ hits = store.recall("deploy", k=5, overfetch=10, reranker=rerank)
 (else `ValueError`). `recall_pack(...)` accepts the same
 `fusion`/`diversity`/`dedup_threshold`/`min_cosine`/`touch` and forwards them to
 `recall`.
+
+### Projects
+
+When one store serves several projects, tag what holds for one of them only and
+name the project when you ask:
+
+```python
+store.remember("run make lint before a commit", type="procedural", tags=["project:alpha"])
+store.recall("before a commit", project="alpha")    # alpha's memories and untagged ones
+```
+
+Only memories tagged for *other* projects are left out. Case does not count. It is
+`project` on `recall`, `recall_pack` and `auto_context` in the library, MCP and
+HTTP, and `--project` on `houkai recall`, `pack` and `auto-context`. To keep
+tenants apart, use scopes instead.
 
 ### Presets
 

@@ -90,6 +90,8 @@ def pack(
         help="Enclose the block in a content-derived tag marking it as recorded data"),
     entity: Optional[str] = typer.Option(
         None, "--entity", help="Only memories that mention this name"),
+    project: Optional[str] = typer.Option(
+        None, "--project", help="Leave out memories tagged for other projects only"),
     context: int = typer.Option(
         0, "--context", min=0, help="Neighbouring chunks to show around an ingested hit"),
     surface_conflicts: bool = typer.Option(
@@ -133,10 +135,12 @@ def pack(
             surface_conflicts=surface_conflicts,
             min_confidence=min_confidence,
             preset=preset,
+            project=project,
         )
         store.note_recall(query, [item.memory.id for item in result.items], pack=True,
                           narrowed=narrowed(type, tag, min_importance, source, since, until,
-                                            entity, as_of, include_superseded))
+                                            entity, as_of, include_superseded,
+                                            project))
 
     _print_pack(result, fmt)
 
@@ -158,6 +162,8 @@ def auto_context(
     fence: bool = typer.Option(
         False, "--fence",
         help="Enclose the block in a content-derived tag marking it as recorded data"),
+    project: Optional[str] = typer.Option(
+        None, "--project", help="Leave out memories tagged for other projects only"),
     fmt: str = typer.Option("text", "--format", "-f", help="text|json"),
 ) -> None:
     """Build a context block by fanning recall out over multiple task angles.
@@ -179,6 +185,7 @@ def auto_context(
             header=header,
             sanitize_query=sanitize_query,
             fence=fence,
+            project=project,
         )
         # A task is not a question: what it lacks is no gap.
         store.note_recall(task, [item.memory.id for item in result.items], pack=True,

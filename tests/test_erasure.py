@@ -28,7 +28,7 @@ from ai_houkai.memory_system.erasure import (NOTES, RECEIPT_PREFIX, find_residue
 from ai_houkai.memory_system.models import ReadOnlyError, ScopeError
 from ai_houkai.memory_system.sources import ledger_dir
 from ai_houkai.sidecar import SIDECARS, sidecar_spec
-from ai_houkai.spool import wakeup_path, write_snapshot
+from ai_houkai.spool import project_wakeups_path, wakeup_path, write_snapshot
 from ai_houkai.testing import make_store
 
 CANARY = "ZEBRAQUARTZ"
@@ -322,7 +322,8 @@ class TestRecords:
         key_path.write_text(json.dumps({"v": 1, "edges": [
             {"src": ids[3], "dst": ids[4], "shared": ["harbour"]},
             {"src": bob, "dst": bob, "shared": ["lamp"]}]}))
-        write_snapshot(store.path, store.collection_name, "- pinned\n")
+        write_snapshot(store.path, store.collection_name, "- pinned\n",
+                       projects={"a": "- pinned\n"})
         receipt = store.erase_scope(ALICE, apply=True)
         assert receipt["sources"] == 1 and receipt["auto_links"] == 1
         assert receipt["corecall_pairs"] > 0
@@ -334,6 +335,7 @@ class TestRecords:
         left = list(ledger_dir(store.path, store.collection_name).rglob("*.json"))
         assert len(left) == 1 and "text:lamp" in left[0].read_text()
         assert not wakeup_path(store.path, store.collection_name).exists()
+        assert not project_wakeups_path(store.path, store.collection_name).exists()
         assert store.pinned_changed
         with store.scoped(owner_id="bob"):
             assert [s.source for s in store.list_sources()] == ["text:lamp"]

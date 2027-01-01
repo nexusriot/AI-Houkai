@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -108,3 +109,65 @@ def test_a_snapshot_must_carry_its_mark(store):
     assert spool.read_snapshot(store.path, "docs", max_age=-1) == ""
     spool.wakeup_path(store.path, "docs").write_text("no mark")
     assert spool.read_snapshot(store.path, "docs", max_age=60) == ""
+
+
+def test_a_pinned_rule_of_another_project_is_left_out(store):
+    store.remember("alpha: run make lint", pinned=True, tags=["project:alpha"])
+    store.remember("beta: never use pip", pinned=True, tags=["project:beta"])
+    store.remember("never push to main", pinned=True)
+    text = store.wakeup_pack(project="Alpha").text
+    assert "make lint" in text and "push to main" in text and "pip" not in text
+    assert "pip" in store.wakeup_pack().text
+
+
+class TestOneSnapshotPerProject:
+    @pytest.fixture
+    def kept(self, store):
+        store.remember("alpha uses go", type="semantic", tags=["project:Alpha"])
+        store.remember("beta uses rust", type="semantic", tags=["project:beta"])
+        store.remember("both build images", type="semantic", tags=["project:alpha", "project:beta"])
+        store.remember("everyone uses git", type="semantic")
+        store.diary_write("a", "worked on the parser", project="beta")
+        refresh_snapshot(store)
+        return lambda **kw: spool.read_snapshot(store.path, "docs", **{"max_age": 60, **kw})
+
+    def test_each_has_its_own_and_what_is_common(self, kept):
+        alpha, beta = kept(project="alpha"), kept(project="beta")
+        assert "go" in alpha and "images" in alpha and "git" in alpha
+        assert "uses rust" not in alpha and "parser" not in alpha
+        assert "uses rust" in beta and "images" in beta and "git" in beta and "parser" in beta
+        assert "uses go" not in beta
+
+    def test_it_is_what_wakeup_pack_says(self, store, kept):
+        for name in ("alpha", "beta"):
+            assert kept(project=name) == store.wakeup_pack(project=name).text
+        assert kept() == store.wakeup_pack().text
+
+    def test_an_unknown_project_gets_only_what_is_common(self, kept):
+        text = kept(project="gamma")
+        assert "git" in text
+        assert not [w for w in ("uses go", "uses rust", "images", "parser") if w in text]
+
+    def test_too_old_is_nothing_and_damage_falls_back(self, store, kept):
+        assert kept(project="alpha", max_age=-1) == ""
+        path = spool.project_wakeups_path(store.path, "docs")
+        for text in ("{", "[]", "{}", '{"generated_at": 9e9, "projects": 1, "other": ""}'):
+            path.write_text(text)
+            assert kept(project="alpha") == kept()
+        path.unlink()
+        assert kept(project="alpha") == kept()
+
+    def test_an_emptied_store_leaves_no_file(self, store, kept):
+        store.nuke()
+        refresh_snapshot(store)
+        assert not spool.project_wakeups_path(store.path, "docs").exists()
+        assert kept(project="alpha") == ""
+
+    def test_the_number_of_them_is_limited(self, store, monkeypatch):
+        monkeypatch.setattr("ai_houkai.memory_system.wakeup.PROJECT_LIMIT", 2)
+        for i in range(4):
+            store.remember(f"fact {i}", type="semantic", tags=[f"project:p{i}"])
+            time.sleep(0.002)
+        refresh_snapshot(store)
+        kept = json.loads(spool.project_wakeups_path(store.path, "docs").read_text())
+        assert sorted(kept["projects"]) == ["p2", "p3"]

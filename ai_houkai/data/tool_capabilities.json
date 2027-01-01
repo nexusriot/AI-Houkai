@@ -1,6 +1,6 @@
 {
   "apply_links": {"class": "write", "profile": ["standard", "full"], "routes": ["POST /links/apply"], "additive": true, "idempotent": true},
-  "auto_context": {"class": "read", "profile": ["core", "standard", "full"], "routes": ["POST /auto_context"], "core_params": ["task", "token_budget", "min_trust", "fence"]},
+  "auto_context": {"class": "read", "profile": ["core", "standard", "full"], "routes": ["POST /auto_context"], "core_params": ["task", "token_budget", "min_trust", "fence", "project"]},
   "backup": {"class": "maintenance", "profile": ["full"], "routes": ["POST /backup"], "filesystem": true},
   "changes": {"class": "read", "profile": ["standard", "full"], "routes": ["GET /changes"]},
   "checkpoint": {"class": "write", "profile": ["core", "standard", "full"], "routes": ["POST /checkpoint"], "additive": true},
@@ -43,8 +43,8 @@
   "pii_scan": {"class": "read", "profile": ["full"], "routes": ["GET /privacy/scan"]},
   "purge_expired": {"class": "maintenance", "profile": ["full"], "routes": ["POST /purge_expired"], "destructive": true, "idempotent": true},
   "ready": {"class": "read", "profile": ["full"], "routes": ["GET /ready"]},
-  "recall": {"class": "read", "profile": ["core", "standard", "full"], "routes": ["GET /recall", "POST /recall"], "core_params": ["query", "k", "type", "tag", "source", "since", "until", "mode", "min_trust", "entity", "as_of", "context", "confidence", "preset"]},
-  "recall_pack": {"class": "read", "profile": ["core", "standard", "full"], "routes": ["POST /recall_pack"], "core_params": ["query", "token_budget", "type", "tag", "source", "since", "until", "mode", "min_trust", "entity", "context", "fence", "preset"]},
+  "recall": {"class": "read", "profile": ["core", "standard", "full"], "routes": ["GET /recall", "POST /recall"], "core_params": ["query", "k", "type", "tag", "source", "since", "until", "mode", "min_trust", "entity", "as_of", "context", "confidence", "preset", "project"]},
+  "recall_pack": {"class": "read", "profile": ["core", "standard", "full"], "routes": ["POST /recall_pack"], "core_params": ["query", "token_budget", "type", "tag", "source", "since", "until", "mode", "min_trust", "entity", "context", "fence", "preset", "project"]},
   "remember": {"class": "write", "profile": ["core", "standard", "full"], "routes": ["POST /memories"], "additive": true, "core_params": ["text", "type", "tags", "importance", "source", "trust", "pinned", "ttl_seconds", "idempotent"]},
   "remember_many": {"class": "write", "profile": ["standard", "full"], "routes": ["POST /memories/batch"], "additive": true},
   "rename_tag": {"class": "write", "profile": ["standard", "full"], "routes": ["POST /tags/rename"], "idempotent": true},

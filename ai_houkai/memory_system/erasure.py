@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ai_houkai.sidecar import DAMAGED, read_json, store_parent, write_json
-from ai_houkai.spool import wakeup_path
+from ai_houkai.spool import remove_snapshot
 
 from .autolinks import autolinks_path
 from .corecall import corecall_path
@@ -269,9 +269,9 @@ class ErasureMixin:
             if done["corecall_pairs"]:
                 seen = {k: v for k, v in (record.get("seen") or {}).items() if k not in ids}
                 write_json(path, {**record, "pairs": pairs, "seen": seen})
-        # The start-of-session snapshot quotes pinned memories; a server writes
-        # it again.
+        # The start-of-session snapshots quote memories; a server writes them
+        # again.
         with suppress(OSError):
-            wakeup_path(self.path, self.collection_name).unlink()
+            remove_snapshot(self.path, self.collection_name)
         self.pinned_changed = True
         return done

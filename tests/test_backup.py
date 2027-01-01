@@ -114,7 +114,7 @@ def test_the_backup_says_nothing_about_where_it_was_made(full, tmp_path):
 
 
 def test_every_file_beside_a_store_is_accounted_for(full, tmp_path):
-    spool.write_snapshot(full.path, full.collection_name, "hello")
+    spool.write_snapshot(full.path, full.collection_name, "hello", projects={"a": "hi"})
     MaintenanceScheduler(full, state_path=str(
         Path(full.path).parent / f"maintenance.state.{store_key(full.path, 'main')}.json")).tick()
     full.journal._rotate()

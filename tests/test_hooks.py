@@ -165,6 +165,18 @@ def test_session_start_offers_the_snapshot(env, capsys):
     assert env.fire("session-start", capsys) == {}
 
 
+def test_session_start_offers_the_snapshot_of_its_project(env, capsys):
+    spool.write_snapshot(env.db, "docs", "everything",
+                         projects={"my-app": "about my app"}, other="common")
+
+    def told(cwd):
+        return env.fire("session-start", capsys, cwd=cwd)["hookSpecificOutput"]["additionalContext"]
+
+    assert told("/work/My App") == "about my app"
+    assert told("/work/other") == "common"
+    assert told("") == "everything"
+
+
 def test_settings(env, capsys):
     env.config("save_interval = 2\ntoast = true\nagent = \"me\"\n")
     env.say(2)

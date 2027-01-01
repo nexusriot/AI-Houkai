@@ -9,9 +9,9 @@ Tools exposed (64):
     remember_many(items, batch_size?, on_conflict?, idempotent?)
     get(memory_id)
     edit(memory_id, text?, type?, tags?, importance?, polarity?, source?, clear_source?, expires_at?, pinned?, trust?)
-    recall(query, k?, type?, tag?, min_importance?, source?, since?, until?, mode?, overfetch?, include_superseded?, include_expired?, explain?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, expand_*?, sanitize_query?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, confidence?, min_confidence?, preset?)
-    recall_pack(query, token_budget?, type?, tag?, min_importance?, source?, since?, until?, mode?, max_items?, compress?, compress_threshold?, compress_min_group?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, header?, expand_*?, sanitize_query?, fence?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, surface_conflicts?, min_confidence?, preset?)
-    auto_context(task, token_budget?, max_phrases?, mode?, min_cosine?, touch?, header?, compress?, compress_threshold?, compress_min_group?, sanitize_query?, fence?, utility_weight?)
+    recall(query, k?, type?, tag?, min_importance?, source?, since?, until?, mode?, overfetch?, include_superseded?, include_expired?, explain?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, expand_*?, sanitize_query?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, confidence?, min_confidence?, preset?, project?)
+    recall_pack(query, token_budget?, type?, tag?, min_importance?, source?, since?, until?, mode?, max_items?, compress?, compress_threshold?, compress_min_group?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, header?, expand_*?, sanitize_query?, fence?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, surface_conflicts?, min_confidence?, preset?, project?)
+    auto_context(task, token_budget?, max_phrases?, mode?, min_cosine?, touch?, header?, compress?, compress_threshold?, compress_min_group?, sanitize_query?, fence?, utility_weight?, project?)
     feedback(ids, signal, weight?, query?)
     gap_open(question, tags?, importance?)
     gap_list(status?, limit?)
@@ -450,6 +450,7 @@ def recall(
     confidence: bool = False,
     min_confidence: float | None = None,
     preset: str | None = None,
+    project: str | None = None,
 ) -> list[dict[str, Any]]:
     """Semantic (or hybrid) search across stored memories.
     preset: a tested set of options by name; any option you also pass wins.
@@ -499,6 +500,8 @@ def recall(
     context: attach up to this many neighbouring chunks on each side of a hit
     filed with ingest, as context_before / context_after.
     exclude_tags: leave out memories with any of these tags.
+    project: leave out memories tagged "project:<name>" for other projects only;
+    untagged ones stay. Use the repository directory's name.
 
     confidence: true adds to every hit how likely the hits together answer the
     query: "confidence" (0..1) and "answerable". On answerable=false say you do
@@ -543,6 +546,7 @@ def recall(
         exclude_tags=exclude_tags or (),
         min_confidence=min_confidence,
         preset=preset,
+        project=project,
     )
     verdict: dict[str, Any] = {}
     if confidence and hits:
@@ -568,7 +572,7 @@ def recall(
         get_store().note_recall(
             query, [hit[0].id for hit in hits],
             narrowed=narrowed(type, tag, min_importance, source, since, until, entity, as_of,
-                              exclude_tags, include_superseded, include_expired))
+                              exclude_tags, include_superseded, include_expired, project))
     if explain or context:
         rows = []
         for m, score, extra in hits:
@@ -624,6 +628,7 @@ def recall_pack(
     exclude_tags: list[str] | None = None,
     min_confidence: float | None = None,
     preset: str | None = None,
+    project: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the most relevant memories into a token-budgeted context block.
 
@@ -655,6 +660,7 @@ def recall_pack(
     both pinned and trusted are rendered above it. Recommended whenever the
     text goes straight into a prompt. sanitize_query, entity, entity_weight and
     utility_weight behave as on `recall`. context renders each hit with its neighbouring chunks.
+    project behaves as on `recall`, for pinned memories too.
 
     surface_conflicts=true adds a line to the block for each pair of packed
     memories that contradict each other, saying which is newer, and returns
@@ -703,12 +709,13 @@ def recall_pack(
         surface_conflicts=surface_conflicts,
         min_confidence=min_confidence,
         preset=preset,
+        project=project,
     )
     if touch:
         get_store().note_recall(
             query, [item.memory.id for item in pack.items], pack=True,
             narrowed=narrowed(type, tag, min_importance, source, since, until, entity, as_of,
-                              exclude_tags, include_superseded))
+                              exclude_tags, include_superseded, project))
     return {
         "text": pack.text,
         "used_tokens": pack.used_tokens,
@@ -757,6 +764,7 @@ def auto_context(
     sanitize_query: bool | None = None,
     fence: bool = False,
     utility_weight: float | None = None,
+    project: str | None = None,
 ) -> dict[str, Any]:
     """Build a ready-to-inject context block by fanning out over multiple recall angles.
 
@@ -780,7 +788,8 @@ def auto_context(
     material into a context block unattended.
 
     sanitize_query (default on) reduces a pasted prompt to its question before
-    phrases are extracted; fence and utility_weight behave as on recall_pack.
+    phrases are extracted; fence, utility_weight and project
+    behave as on recall_pack.
     """
     pack = get_store().auto_context_pack(
         task=task,
@@ -798,6 +807,7 @@ def auto_context(
         sanitize_query=_sanitize_default(sanitize_query),
         fence=fence,
         weights=_weights(None, utility=utility_weight),
+        project=project,
     )
     if touch:   # a task is not a question: what it lacks is no gap
         get_store().note_recall(task, [item.memory.id for item in pack.items], pack=True,

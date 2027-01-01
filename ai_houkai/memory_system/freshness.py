@@ -53,6 +53,18 @@ State = tuple[int, int]  # inode and size of the journal
 IndexState = tuple[int, frozenset[tuple[str, int]]]  # changes made, times of the files
 
 
+def without_deleted(res: Any) -> Any:
+    """A query result without the rows another process deleted while it ran:
+    the vector index still names them, but their metadata is gone."""
+    for q, metadatas in enumerate(res.get("metadatas") or ()):
+        if None in metadatas:
+            kept = [i for i, meta in enumerate(metadatas) if meta is not None]
+            for name in ("ids", "documents", "metadatas", "distances", "embeddings"):
+                if res.get(name) is not None:
+                    res[name][q] = [res[name][q][i] for i in kept]
+    return res
+
+
 class IndexWatch:
     """How much of a store's journal the index loaded in this process covers.
 

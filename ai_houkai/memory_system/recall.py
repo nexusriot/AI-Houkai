@@ -12,11 +12,13 @@ from typing import Any, Callable, Iterable, Literal
 from .confidence import check_confidence
 from .context import check_context
 from .entities import entity_key, idf_overlap
+from .freshness import without_deleted
 from .models import (
     ExpandSpec, FUSIONS, HybridWeights, LEXICAL_INDEXES, MEMORY_TYPES, Memory, MemoryType,
     RECALL_MODES, Reranker, VectorIndexError, _is_valid_at,
 )
 from .presets import apply_preset
+from .projects import in_project, wider_page
 from .sanitize import SanitizedQuery, sanitize_query as _sanitize
 from .textmath import _bm25_score_pool, _build_where, _cosine_sim, _similar_to, _tokenize
 from .trust import TRUST_LEVELS, TrustLevel, trust_rank
@@ -78,18 +80,6 @@ def _cached_query_embedding(embed_fn: Any, chroma_ef: Any, text: str) -> list[fl
     return _cached_query_embeddings(embed_fn, chroma_ef, [text])[0]
 
 
-def _without_deleted(res: Any) -> Any:
-    """A query result without the rows another process deleted while it ran:
-    the vector index still names them, but their metadata is gone."""
-    for q, metadatas in enumerate(res.get("metadatas") or ()):
-        if None in metadatas:
-            kept = [i for i, meta in enumerate(metadatas) if meta is not None]
-            for name in ("ids", "documents", "metadatas", "distances", "embeddings"):
-                if res.get(name) is not None:
-                    res[name][q] = [res[name][q][i] for i in kept]
-    return res
-
-
 class RecallMixin:
     """Ranking and search, mixed into :class:`MemoryStore`."""
 
@@ -126,6 +116,7 @@ class RecallMixin:
         exclude_tags: Iterable[str] = (),
         min_confidence: float | None = None,
         preset: str | None = None,
+        project: str | None = None,
     ) -> list[tuple[Memory, float]] | list[tuple[Memory, float, dict[str, Any]]]:
         """Semantic (or hybrid) search with optional metadata filters.
 
@@ -213,6 +204,8 @@ class RecallMixin:
         together are not that likely to answer the query, by
         :meth:`answer_confidence`. Unlike ``min_cosine`` it never drops single
         results: it is all of them or none.
+
+        ``project`` leaves out memories tagged ``project:<name>`` for others only.
         """
         if preset is not None:
             mode, expand, min_confidence = apply_preset(
@@ -225,6 +218,7 @@ class RecallMixin:
             query = cleaned.clean
         encodable(query, "query")
         encodable(source or "", "source")
+        project = encodable(project or "", "project") or None
         if min_importance is not None:
             finite(min_importance, "min_importance")
         _validate_choice(mode, RECALL_MODES, "mode")
@@ -288,7 +282,7 @@ class RecallMixin:
             and tag is None and not need_emb and min_cosine is None
             and reranker is None and min_trust is None
             and lexical_index == "pool" and as_of is None and entity is None
-            and not excluded
+            and not excluded and project is None
         )
         n_fetch = min(k if no_post_filter else max(k * overfetch, k), _MOST_ROWS)
 
@@ -316,6 +310,7 @@ class RecallMixin:
                 and (min_trust is None
                      or trust_rank(mem.trust) <= TRUST_LEVELS.index(min_trust))
                 and _is_valid_at(mem, validity_ts)
+                and in_project(mem.tags, project)
                 and (include_expired or not mem.expires_at or mem.expires_at > now_ts)
             )
 
@@ -388,6 +383,9 @@ class RecallMixin:
                     and len((res.get("ids") or [[]])[0]) >= n_fetch):
                 no_post_filter = False
                 n_fetch = min(max(k * overfetch, k), _MOST_ROWS)
+                continue
+            if len(scored) < k and (wider := wider_page(res, n_fetch, project, min_cosine)):
+                n_fetch = wider
                 continue
             break
 
@@ -646,7 +644,7 @@ class RecallMixin:
         self._refresh_index()
         try:
             with self._index_in_use():
-                return _without_deleted(self.collection.query(**kwargs))
+                return without_deleted(self.collection.query(**kwargs))
         except Exception as e:  # noqa: BLE001 — re-raised unless it is the index
             if any(m in str(e) for m in self._INDEX_FAILURE_MARKERS):
                 raise VectorIndexError(

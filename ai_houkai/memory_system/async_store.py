@@ -327,6 +327,7 @@ class AsyncMemoryStore:
         exclude_tags: Iterable[str] = (),
         min_confidence: float | None = None,
         preset: str | None = None,
+        project: str | None = None,
     ) -> list[tuple[Memory, float]] | list[tuple[Memory, float, dict[str, Any]]]:
         return await self.run(
             self.sync.recall,
@@ -359,6 +360,7 @@ class AsyncMemoryStore:
             exclude_tags=exclude_tags,
             min_confidence=min_confidence,
             preset=preset,
+            project=project,
             explain=explain,
         )
 
@@ -407,6 +409,7 @@ class AsyncMemoryStore:
         surface_conflicts: bool = False,
         min_confidence: float | None = None,
         preset: str | None = None,
+        project: str | None = None,
     ) -> PackResult:
         return await self.run(
             self.sync.recall_pack,
@@ -445,6 +448,7 @@ class AsyncMemoryStore:
             surface_conflicts=surface_conflicts,
             min_confidence=min_confidence,
             preset=preset,
+            project=project,
         )
 
     async def auto_context_pack(
@@ -466,6 +470,7 @@ class AsyncMemoryStore:
         sanitize_query: bool = False,
         fence: bool = False,
         weights: HybridWeights | None = None,
+        project: str | None = None,
     ) -> PackResult:
         return await self.run(
             self.sync.auto_context_pack,
@@ -485,6 +490,7 @@ class AsyncMemoryStore:
             sanitize_query=sanitize_query,
             fence=fence,
             weights=weights,
+            project=project,
         )
 
     async def feedback(self, memory_ids: Iterable[str], signal: FeedbackSignal, *,

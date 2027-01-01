@@ -14,6 +14,7 @@ from .models import (
     _is_standing, _is_valid_at,
 )
 from .presets import apply_preset
+from .projects import in_project
 from .sanitize import sanitize_query as _sanitize
 from .textmath import _cluster_by_jaccard, _compress_group, _estimate_tokens, fanout_queries
 from .trust import TRUST_LEVELS, TrustLevel, trust_rank, worst_trust
@@ -80,6 +81,7 @@ class PackMixin:
         surface_conflicts: bool = False,
         min_confidence: float | None = None,
         preset: str | None = None,
+        project: str | None = None,
     ) -> PackResult:
         """Assemble the highest-ranked memories that fit a token budget into a
         ready-to-inject context block.
@@ -132,6 +134,9 @@ class PackMixin:
         to answer the query (see :meth:`recall`); pinned ones stay.
 
         ``preset`` names a set of ranking options, as in :meth:`recall`.
+
+        ``project`` leaves out what is tagged for other projects only, pinned
+        memories included (see :meth:`recall`).
         """
         count_fn = token_counter or _estimate_tokens
         if preset is not None:
@@ -169,12 +174,14 @@ class PackMixin:
             context=context,
             exclude_tags=exclude_tags,
             min_confidence=min_confidence,
+            project=project,
         )
         extras = {row[0].id: row[2] for row in ranked} if context else None
         if context:
             ranked = [(mem, score) for mem, score, _ in ranked]
         if include_pinned:
-            ranked = self._prepend_pinned(ranked, min_trust=min_trust, as_of=as_of)
+            ranked = self._prepend_pinned(ranked, min_trust=min_trust, as_of=as_of,
+                                          project=project or None)
         return self._pack_ranked(
             ranked, token_budget=token_budget, count_fn=count_fn, header=header,
             compress=compress, compress_threshold=compress_threshold,
@@ -216,6 +223,7 @@ class PackMixin:
         *,
         min_trust: TrustLevel | None = None,
         as_of: float | None = None,
+        project: str | None = None,
     ) -> list[tuple[Memory, float]]:
         """Put pinned memories at the front of a ranked list.
 
@@ -223,7 +231,7 @@ class PackMixin:
         instruction is included *because* it is pinned, not because it matched.
         Already-ranked pinned memories are moved rather than duplicated.
         """
-        pinned = self._pinned_memories(as_of)
+        pinned = [m for m in self._pinned_memories(as_of) if in_project(m.tags, project)]
         if min_trust is not None:
             floor = TRUST_LEVELS.index(min_trust)
             pinned = [m for m in pinned if trust_rank(m.trust) <= floor]
@@ -407,6 +415,7 @@ class PackMixin:
         sanitize_query: bool = False,
         fence: bool = False,
         weights: HybridWeights | None = None,
+        project: str | None = None,
     ) -> PackResult:
         """Fan-out recall over *task* and extracted key phrases, deduplicate, and pack.
 
@@ -421,7 +430,7 @@ class PackMixin:
         with weak hits. ``touch=False`` skips the access-count bump on every
         fan-out recall (read-only packing).
 
-        ``min_trust``, ``lexical_index`` and ``weights`` apply to every fan-out query, exactly
+        ``project``, ``min_trust``, ``lexical_index`` and ``weights`` apply to every fan-out query, exactly
         as they do in :meth:`recall_pack`. The trust floor matters more here than
         anywhere else: this is the entry point an agent calls *without* choosing
         a query, so it is the one most likely to pull scraped material into a
@@ -448,7 +457,7 @@ class PackMixin:
         for q in queries:
             for mem, score in self.recall(
                 query=q, k=10, mode=mode, min_cosine=min_cosine, touch=False, weights=weights,
-                lexical_index=lexical_index, min_trust=min_trust,
+                lexical_index=lexical_index, min_trust=min_trust, project=project,
             ):
                 if mem.id not in best or score > best[mem.id][1]:
                     best[mem.id] = (mem, score)

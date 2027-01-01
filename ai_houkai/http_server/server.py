@@ -690,7 +690,7 @@ def _body_exclude(b: dict[str, Any]) -> Optional[list[str]]:
 
 
 _NARROWING = ("type", "tag", "min_importance", "source", "since", "until", "entity", "as_of",
-              "exclude_tags", "include_superseded", "include_expired")
+              "exclude_tags", "include_superseded", "include_expired", "project")
 
 
 def _recall_params(q, b):
@@ -733,6 +733,7 @@ def _recall_params(q, b):
             "exclude_tags": _body_exclude(b) or (),
             "min_confidence": _body_float(b, "min_confidence"),
             "preset": _opt_str(b, "preset"),
+            "project": _opt_str(b, "project"),
         }
     query = _qs_one(q, "query")
     if not query:
@@ -763,6 +764,7 @@ def _recall_params(q, b):
         "exclude_tags": [t for t in (_qs_one(q, "exclude_tags") or "").split(",") if t],
         "min_confidence": _as_float(_qs_one(q, "min_confidence")),
         "preset": _qs_one(q, "preset"),
+        "project": _qs_one(q, "project"),
     }
 
 
@@ -859,6 +861,7 @@ def _recall_pack(store: MemoryStore, m, q, b):
         surface_conflicts=_body_bool(b, "surface_conflicts"),
         min_confidence=_body_float(b, "min_confidence"),
         preset=_opt_str(b, "preset"),
+        project=_opt_str(b, "project"),
     )
     if _body_bool(b, "touch", True):
         store.note_recall(b["query"], [item.memory.id for item in res.items], pack=True,
@@ -884,6 +887,7 @@ def _auto_context(store: MemoryStore, m, q, b):
         sanitize_query=_body_bool(b, "sanitize_query", remote_default()),
         fence=_body_bool(b, "fence"),
         weights=_weights_from_body(b),
+        project=_opt_str(b, "project"),
     )
     if _body_bool(b, "touch", True):   # a task is not a question: what it lacks is no gap
         store.note_recall(task, [item.memory.id for item in res.items], pack=True, narrowed=True)

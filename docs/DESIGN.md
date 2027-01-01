@@ -189,6 +189,7 @@ ai_houkai/                        pip package name: ai-houkai
 │   ├── session_distill.py        the same after each session, by itself (§30)
 │   ├── confidence.py             whether the results answer the question (§14)
 │   ├── presets.py                named sets of recall options (§14)
+│   ├── projects.py               `project:` tags, and what fits a project (§14)
 │   ├── context.py · cards.py     neighbour chunks and source cards (§32)
 │   ├── facts.py                  subject–predicate–object with history (§33)
 │   ├── sanitize.py · fence.py · identity.py    safety rails (§35)
@@ -919,9 +920,9 @@ lists below are the live tool schemas.
 | `remember_many` | `items`, `batch_size?`, `on_conflict?`, `idempotent?` | Batched bulk write (`ceil(N/batch)` encodes) → `{stored, ids}`; `on_conflict=raise` unsupported |
 | `get` | `memory_id` | Fetch one memory by exact id |
 | `edit` | `memory_id`, `text?`, `type?`, `tags?`, `importance?`, `polarity?`, `source?`, `clear_source?`, `expires_at?`, `pinned?`, `trust?`, `valid_from?`, `valid_until?`, `entities?` | Update fields in place, keeping the id; journaled and undoable |
-| `recall` | `query`, `k?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `overfetch?`, `include_superseded?`, `include_expired?`, `explain?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `expand_lift?`, `preset?`, `lexical_index?`, `min_trust?`, `as_of?`, `sanitize_query?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?` | Semantic or hybrid search → list of memories with `score` (and `explain` when asked) |
-| `recall_pack` | `query`, `token_budget?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `max_items?`, `include_superseded?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `header?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `expand_lift?`, `preset?`, `lexical_index?`, `min_trust?`, `include_pinned?`, `as_of?`, `sanitize_query?`, `fence?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?`, `surface_conflicts?` | Token-budgeted context block → `{text, used_tokens, budget, truncated, items, compressed_groups}` |
-| `auto_context` | `task`, `token_budget?`, `max_phrases?`, `mode?`, `min_cosine?`, `touch?`, `header?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `lexical_index?`, `min_trust?`, `sanitize_query?`, `fence?`, `utility_weight?` | Context block from a task description, fanned out over several recall angles |
+| `recall` | `query`, `k?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `overfetch?`, `include_superseded?`, `include_expired?`, `explain?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `expand_lift?`, `preset?`, `project?`, `lexical_index?`, `min_trust?`, `as_of?`, `sanitize_query?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?` | Semantic or hybrid search → list of memories with `score` (and `explain` when asked) |
+| `recall_pack` | `query`, `token_budget?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `max_items?`, `include_superseded?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `header?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `expand_lift?`, `preset?`, `project?`, `lexical_index?`, `min_trust?`, `include_pinned?`, `as_of?`, `sanitize_query?`, `fence?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?`, `surface_conflicts?` | Token-budgeted context block → `{text, used_tokens, budget, truncated, items, compressed_groups}` |
+| `auto_context` | `task`, `token_budget?`, `max_phrases?`, `mode?`, `min_cosine?`, `touch?`, `header?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `lexical_index?`, `min_trust?`, `sanitize_query?`, `fence?`, `utility_weight?`, `project?` | Context block from a task description, fanned out over several recall angles |
 | `forget` | `memory_id` | Permanently delete one memory |
 | `list_recent` | `limit?`, `include_superseded?`, `include_expired?` | Most recently created memories |
 | `stats` | — | `{count, path, collection}` |
@@ -1372,7 +1373,7 @@ LLM API  ──►  assistant reply to user
 
 ## 11. Test Architecture
 
-### 3479 tests across 102 files
+### 3514 tests across 103 files
 
 | File | Tests | What it covers |
 |---|---|---|
@@ -1435,7 +1436,7 @@ LLM API  ──►  assistant reply to user
 | `test_entities.py` | 57 | Entity extraction against recorded cases, generic-name filter, user registry, `recall(entity=)`, ranking channel, backfill, export/import |
 | `test_eval_gate.py` | 32 | The committed gold set: eight configurations against `baseline.json`, each kind of question against its own baseline, fixture integrity (317 queries, one kind each), the set is hard enough to show a change; the feedback weight with agreeing and contradicting signals; the bar the `linked` preset has to clear |
 | `test_facts.py` | 62 | Facts: single-valued replacement, retraction, `as_of`, no insertion into the past, normalisation, 10 000 random histories against a model, crash injection |
-| `test_hooks.py` | 55 | `ai-houkai-hook`: what each event queues, always exits 0, imports nothing heavy, `[hooks]` settings; Cursor and OpenCode against recorded and hand-written payloads, the plugin run under Node |
+| `test_hooks.py` | 56 | `ai-houkai-hook`: what each event queues, always exits 0, imports nothing heavy, `[hooks]` settings; Cursor and OpenCode against recorded and hand-written payloads, the plugin run under Node |
 | `test_kinds.py` | 22 | Decision / preference / milestone / problem markers against recorded cases |
 | `test_llm.py` | 31 | `build_llm` specs, local-endpoint detection, external consent, JSON reply parsing |
 | `test_profiles.py` | 8 | MCP profiles: what each offers, `core` at most 35 % of the full listing, hidden parameters still accepted |
@@ -1477,7 +1478,8 @@ LLM API  ──►  assistant reply to user
 | `test_encryption.py` | 56 | **Encryption at rest**: files round-trip, wrong keys and every kind of damage refused; the journal sealed and still readable, rotated, verified and undone; a wrong or missing key writes nothing; sealing older lines and decrypting; sealed exports and their import, with the store's key or another; configuration and CLI |
 | `test_scope.py` | 122 | **Scopes**: every public `MemoryStore` method classified as read, write, whole-store or exempt, and every read path called as one owner looking for another's canary text; unscoped stores unchanged; nesting, validation, quota and counts per scope, journal, trash and undo; the scope over HTTP headers, CLI flags, MCP environment and the async store |
 | `test_rough_input.py` | 71 | Input nobody should send: half surrogate pairs, NaN, huge `k`, unusable paths, settings with a typo, an embedding service that is slow or away; random operations against a dictionary |
-| `test_wakeup.py` | 8 | The session-start block: order, budget, trust floor, project filter |
+| `test_wakeup.py` | 15 | The session-start block: order, budget, trust floor, project filter, one snapshot per project |
+| `test_projects.py` | 27 | `project=` on recall and packs: what fits, links, pinned memories, a crowd of other projects, every surface |
 
 ### The embedder seam and the fast suite
 
@@ -2040,6 +2042,25 @@ on the `core` MCP profile cannot reach most of them. `preset="…"` on `recall` 
 
 Left out: `auto_context` (as with `min_confidence`, a task is not one question),
 and presets defined in the configuration.
+
+**Projects.** One store usually serves several repositories, and what is true in
+one is noise in another. `project="alpha"` leaves out the memories tagged
+`project:<name>` for other projects only (`memory_system/projects.py`).
+
+- **Untagged means everywhere.** A memory tagged for no project is always kept,
+  and one tagged for several is kept for each. That is the difference from a
+  scope (§15), which is strict and never shows a row that does not name it. A
+  project is a matter of relevance, not isolation: nothing stops a caller
+  from leaving it out.
+- **Case does not count**, since the hooks write a directory's name in lower case.
+- **It holds on every way in**: linked memories, neighbouring chunks, and
+  pinned memories in a pack.
+- **A crowd of other projects does not hide ours.** Tags cannot be filtered
+  inside Chroma's search, so the filter comes after it. When a full page held
+  other projects' rows and fewer than `k` are left, the page is made four times
+  larger and asked again, up to 5,000 rows, and not past `min_cosine`.
+- **Not a gap.** A recall that names a project counts as narrowed, so
+  `gap_on_miss` (§40) opens nothing for it.
 
 #### The recall pipeline
 
@@ -3621,7 +3642,7 @@ user's session. So it does no memory work at all.
         MCP / HTTP server · maintenance tick · houkai spool drain
                                            │ files the jobs
                                            ▼
-                       store + wakeup.<key>.md ──► next session-start hook
+                       store + wakeup.<key>.* ──► next session-start hook
 ```
 
 | Event | What the hook does |
@@ -3709,6 +3730,15 @@ searching: `~/.ai_houkai/identity.md`, pinned trusted memories, other pinned
 memories, the strongest non-episodic memories by decay score, then the latest
 diary entry. The first two are the user's own words and are not charged to the
 budget. The rest is fenced (§35).
+
+With `project=` it leaves out what is tagged for other projects only (§14),
+pinned memories and diary entries included. The hook opens no store, so the
+blocks are made ahead: `wakeup.<key>.md` holds the one of everything, and
+`wakeup.<key>.projects.json` one for each project named in a tag (the 100 last
+written to) and one, of untagged memories alone, for a project not among them.
+The collection is read once for all of them. At session start the hook takes the
+project from the working directory; without one, or before the file was first
+made, it shows the block of everything.
 
 ### Diary and `checkpoint`
 
@@ -3898,7 +3928,7 @@ hook finds it without knowing the store.
 | `embedder.<key>.json` | the embedding model | adopted again on next use |
 | `sources.<key>/` | ingest manifests | rows stay; the next ingest matches them by text |
 | `spool/<key>/` | queued hook jobs, plans from finished sessions, how far each session was read | those checkpoints and plans |
-| `wakeup.<key>.md` | the session-start block | rebuilt by the next drain |
+| `wakeup.<key>.md`, `wakeup.<key>.projects.json` | the session-start block, of everything and per project | rebuilt by the next drain |
 | `entities.<key>.json` | your registry | your corrections |
 | `autolinks.<key>.json` | which links were automatic | they count as yours |
 | `links.<key>.json` | that incoming links are indexed (§12) | reads scan until the next tick rebuilds it |
@@ -4396,6 +4426,7 @@ One line per shipped capability; the numbered sections above explain the interna
 | **Reranking** | Pluggable second-stage `reranker` (e.g. a cross-encoder) rescores the candidate pool before the top-k cut |
 | **Answer confidence** | `answer_confidence` says whether the results answer the question at all; `min_confidence` returns nothing when they do not; threshold per embedder, found by `houkai eval confidence` (§14) |
 | **Recall presets** | `preset="linked"` also finds answers one link away, `preset="confident"` returns nothing rather than a guess; options passed beside one win (§14) |
+| **Projects** | `recall(project=…)` and packs leave out what is tagged for other projects; each session starts with its own project's wake-up block (§14, §30) |
 | **TTL / expiry** | Per-memory `ttl_seconds`/`expires_at` — expired memories hidden from recall, reclaimed by `purge_expired` |
 | **Validity window** | `valid_from`/`valid_until` on a memory + `recall(as_of=T)` — "what was true at T", separate from the journal's "what did we know at T" |
 | **History / point-in-time** | `history()` timeline per memory + `state_at()`/`get_at()` journal replay ("what did I know as of T?") |
