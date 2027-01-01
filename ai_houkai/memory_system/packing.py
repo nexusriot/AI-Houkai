@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any, Callable, Iterable, Literal
 
+from .anchors import MARKS
 from .cards import CARD_TAG
 from .context import group_runs, run_lines
 from .fence import STANDING_HEADER, fence_block
@@ -282,7 +283,7 @@ class PackMixin:
                 # fence: pinning alone must not promote text of doubtful origin
                 # to an instruction.
                 stands = fence and _is_standing(mem)
-                line = self._pack_line(mem, standing=stands)
+                line = self._pack_line(mem, standing=stands, code=True)
                 cost = count_fn(line)
                 if used + cost > token_budget:
                     truncated = True
@@ -493,18 +494,20 @@ class PackMixin:
                           for hit, text in lines)
         return f"- ({first.type}){mark} {body}"
 
-    @staticmethod
-    def _pack_line(mem: Memory, *, standing: bool = False) -> str:
+    def _pack_line(self, mem: Memory, *, standing: bool = False, code: bool = False) -> str:
         """Render one packed memory.
 
         An untrusted origin is marked inline: the packed block goes straight
         into a model's context, and a fact scraped from a page should not be
-        indistinguishable there from one the user stated.
+        indistinguishable there from one the user stated. With *code* so is a
+        memory about code that has changed since.
         """
         marks = []
         if mem.pinned and not standing:  # the section header already says so
             marks.append("pinned")
         if mem.trust != "trusted":
             marks.append(mem.trust)
+        if code and (status := self.code_status(mem)) in MARKS:
+            marks.append(MARKS[status])
         suffix = f" [{', '.join(marks)}]" if marks else ""
         return f"- ({mem.type}){suffix} {mem.text}"

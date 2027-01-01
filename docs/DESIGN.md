@@ -1,6 +1,6 @@
 # AI-Houkai — Architecture & Design
 
-> The remote surface (64 MCP tools, 64 HTTP routes, 4 MCP resources,
+> The remote surface (67 MCP tools, 67 HTTP routes, 4 MCP resources,
 > 3 resource templates and 6 prompts) is not a claim, it is
 > asserted: [`parity.json`](../parity.json) is the single source of truth and
 > the test suite checks the servers against it (§23).
@@ -47,7 +47,9 @@
 38. [Privacy: Redaction, Erasure, Compaction, Encryption](#38-privacy-redaction-erasure-compaction-encryption)
 39. [Clients, Adapters and Change Notifications](#39-clients-adapters-and-change-notifications)
 40. [Experimental: Known Gaps and Learning From Use](#40-experimental-known-gaps-and-learning-from-use)
-41. [Feature Matrix](#41-feature-matrix)
+41. [Memories Tied to Code](#41-memories-tied-to-code)
+42. [Sync Between Machines](#42-sync-between-machines)
+43. [Feature Matrix](#43-feature-matrix)
 
 ---
 
@@ -190,6 +192,8 @@ ai_houkai/                        pip package name: ai-houkai
 │   ├── confidence.py             whether the results answer the question (§14)
 │   ├── presets.py                named sets of recall options (§14)
 │   ├── projects.py               `project:` tags, and what fits a project (§14)
+│   ├── anchors.py                memories tied to code, and whether it changed (§41)
+│   ├── replica.py · sync.py      merging copies of a collection; through a folder (§42)
 │   ├── context.py · cards.py     neighbour chunks and source cards (§32)
 │   ├── facts.py                  subject–predicate–object with history (§33)
 │   ├── sanitize.py · fence.py · identity.py    safety rails (§35)
@@ -208,7 +212,7 @@ ai_houkai/                        pip package name: ai-houkai
 │   ├── gated.py                  offers only what the active mode allows
 │   ├── resources.py · prompts.py what a client can attach or start with (§8)
 │   ├── notify.py                 tells subscribed clients a resource changed (§39)
-│   └── server.py                 MCP server (mcp 2.x) — 64 tools
+│   └── server.py                 MCP server (mcp 2.x) — 67 tools
 ├── http_server/
 │   ├── __init__.py
 │   └── server.py                 stdlib JSON HTTP/REST server (houkai serve)
@@ -235,6 +239,7 @@ ai_houkai/                        pip package name: ai-houkai
 │       ├── journal.py            houkai journal tail/show/undo/undo-last/verify
 │       ├── io.py                 houkai export / import / rebuild-vectors / info
 │       ├── backup.py             houkai backup create / list / verify / restore
+│       ├── sync.py · verify.py   houkai sync (§42), houkai verify (§41)
 │       ├── quota.py              houkai quota status / plan / evict
 │       ├── feedback.py           houkai feedback
 │       ├── ingest.py             houkai ingest
@@ -311,6 +316,8 @@ class Memory:
     chunk_index:   int          # position within an ingested source; -1 = none
     idem_key:      str          # caller's retry key, or ""
     entities:      list[str]    # names the text mentions
+    # the code it is about (§41); empty on most
+    anchors:       list[dict]
     # structured fact (§33); all "" on an ordinary memory
     fact_subject:   str
     fact_predicate: str
@@ -909,17 +916,17 @@ embs = [] if raw is None else raw   # safe for numpy arrays
 
 ## 8. MCP Server
 
-`ai_houkai/mcp_server/server.py` uses the MCP SDK's server class (2.x, §39) to expose 64 tools. Parameters marked `?` are optional; the
+`ai_houkai/mcp_server/server.py` uses the MCP SDK's server class (2.x, §39) to expose 67 tools. Parameters marked `?` are optional; the
 lists below are the live tool schemas.
 
 **Core tools**
 
 | Tool | Parameters | Purpose |
 |---|---|---|
-| `remember` | `text`, `type?`, `tags?`, `importance?`, `source?`, `on_conflict?`, `polarity?`, `expires_at?`, `ttl_seconds?`, `pinned?`, `trust?`, `idempotent?`, `valid_from?`, `valid_until?`, `entities?` | Store a memory → `{id, stored, importance, expires_at}`, or `{stored:false, conflicts:[…]}`; an idempotent repeat returns the existing row with `stored:false` |
+| `remember` | `text`, `type?`, `tags?`, `importance?`, `source?`, `on_conflict?`, `polarity?`, `expires_at?`, `ttl_seconds?`, `pinned?`, `trust?`, `idempotent?`, `valid_from?`, `valid_until?`, `entities?`, `anchors?` | Store a memory → `{id, stored, importance, expires_at}`, or `{stored:false, conflicts:[…]}`; an idempotent repeat returns the existing row with `stored:false` |
 | `remember_many` | `items`, `batch_size?`, `on_conflict?`, `idempotent?` | Batched bulk write (`ceil(N/batch)` encodes) → `{stored, ids}`; `on_conflict=raise` unsupported |
 | `get` | `memory_id` | Fetch one memory by exact id |
-| `edit` | `memory_id`, `text?`, `type?`, `tags?`, `importance?`, `polarity?`, `source?`, `clear_source?`, `expires_at?`, `pinned?`, `trust?`, `valid_from?`, `valid_until?`, `entities?` | Update fields in place, keeping the id; journaled and undoable |
+| `edit` | `memory_id`, `text?`, `type?`, `tags?`, `importance?`, `polarity?`, `source?`, `clear_source?`, `expires_at?`, `pinned?`, `trust?`, `valid_from?`, `valid_until?`, `entities?`, `anchors?` | Update fields in place, keeping the id; journaled and undoable |
 | `recall` | `query`, `k?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `overfetch?`, `include_superseded?`, `include_expired?`, `explain?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `expand_lift?`, `preset?`, `project?`, `lexical_index?`, `min_trust?`, `as_of?`, `sanitize_query?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?` | Semantic or hybrid search → list of memories with `score` (and `explain` when asked) |
 | `recall_pack` | `query`, `token_budget?`, `type?`, `tag?`, `min_importance?`, `source?`, `since?`, `until?`, `mode?`, `max_items?`, `include_superseded?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `fusion?`, `diversity?`, `dedup_threshold?`, `min_cosine?`, `graph?`, `touch?`, `header?`, `expand_rels?`, `expand_depth?`, `expand_cap?`, `expand_score?`, `expand_decay?`, `expand_rerank?`, `expand_score_by?`, `expand_lift?`, `preset?`, `project?`, `lexical_index?`, `min_trust?`, `include_pinned?`, `as_of?`, `sanitize_query?`, `fence?`, `entity?`, `entity_weight?`, `utility_weight?`, `context?`, `exclude_tags?`, `surface_conflicts?` | Token-budgeted context block → `{text, used_tokens, budget, truncated, items, compressed_groups}` |
 | `auto_context` | `task`, `token_budget?`, `max_phrases?`, `mode?`, `min_cosine?`, `touch?`, `header?`, `compress?`, `compress_threshold?`, `compress_min_group?`, `lexical_index?`, `min_trust?`, `sanitize_query?`, `fence?`, `utility_weight?`, `project?` | Context block from a task description, fanned out over several recall angles |
@@ -1000,11 +1007,14 @@ lists below are the live tool schemas.
 | `nuke` | `confirm?` | Delete every memory in the collection; requires the confirm string |
 | `erase_scope` | `owner_id?`, `agent_id?`, `session_id?`, `apply?`, `confirm?` | Erase one scope from every file the store keeps; counts only without `apply`, which needs `confirm="ERASE"` (§38) |
 | `pii_scan` | `limit?` | Which memories hold personal data: ids and kinds, never a value (§38) |
+| `verify_code` | `memory_ids?` | Which memories are about code that has changed since (§41); changes nothing |
+| `reanchor` | `memory_ids?` | Follow code that only moved; for named memories, tie them to the code as it is now (§41) |
 | `compact_journal` | `keep_days?` | Fold journal history older than that into one snapshot per memory (§38) |
 | `eval_recall` | `cases`, `k?`, `mode?`, `fusion?`, `graph?`, `diversity?`, `dedup_threshold?`, `min_cosine?` | Score retrieval against a gold set, read-only (§28) |
 | `export` | `path`, `include_vectors?`, `include_superseded?`, `type?`, `tag?`, `since?` | Write a `.ahkai` archive |
 | `import` | `path`, `on_conflict?`, `regenerate_vectors?`, `dry_run?`, `evict?` | Read a `.ahkai` archive |
 | `backup` | `path?`, `tar?` | Back up the whole store on the server's machine (§19). There is no restore tool: restoring needs the server stopped |
+| `sync` | `dry_run?` | Take in and hand on changes through the folder set on the server (§42) |
 
 `maintenance_tick` honours the `[maintenance]` schedule from
 `~/.config/ai_houkai/config.toml` — jobs only run when their interval has
@@ -1023,6 +1033,8 @@ Configuration via environment variables:
 | `AI_HOUKAI_MCP_PROFILE` | `full` (also `standard`, `core`; §34) |
 | `AI_HOUKAI_READ_ONLY` | off (§34) |
 | `AI_HOUKAI_MAX_MEMORIES` / `AI_HOUKAI_QUOTA_POLICY` | no cap / `reject` (§36) |
+| `AI_HOUKAI_CODE_ROOT` | the repository the server was started in (§41) |
+| `AI_HOUKAI_SYNC_DIR` | none: `sync` is refused (§42) |
 
 ### Resources and prompts
 
@@ -1373,7 +1385,7 @@ LLM API  ──►  assistant reply to user
 
 ## 11. Test Architecture
 
-### 3514 tests across 103 files
+### 3773 tests across 106 files
 
 | File | Tests | What it covers |
 |---|---|---|
@@ -1440,7 +1452,7 @@ LLM API  ──►  assistant reply to user
 | `test_kinds.py` | 22 | Decision / preference / milestone / problem markers against recorded cases |
 | `test_llm.py` | 31 | `build_llm` specs, local-endpoint detection, external consent, JSON reply parsing |
 | `test_profiles.py` | 8 | MCP profiles: what each offers, `core` at most 35 % of the full listing, hidden parameters still accepted |
-| `test_read_only.py` | 41 | Read-only mode over MCP and HTTP: writes hidden and refused, recall leaves no trace |
+| `test_read_only.py` | 43 | Read-only mode over MCP and HTTP: writes hidden and refused, recall leaves no trace |
 | `test_sanitize.py` | 27 | Query sanitiser against recorded cases, and that the remote surfaces apply and report it |
 | `test_sources.py` | 43 | Tracked ingest: unchanged text does nothing, edits keep rows, `on_stale` policies, resume after a crash, removed chunks stay removed |
 | `test_session_distill.py` | 25 | **Distilling finished sessions** with a fake model: off by default, plan or apply, a resumed session read once, an absent model costs no attempt, a slow one holds up nothing, redaction and consent, reviewing plans |
@@ -1476,10 +1488,13 @@ LLM API  ──►  assistant reply to user
 | `test_erasure.py` | 45 | **Scope erasure**: **the gate** (plant, erase, search the directory; plain and encrypted journal); the receipt and what it does not say; dry run; narrower and other scopes, other collections; journal numbering, history, undo and the change feed afterwards; rows known only to the journal; records beside the store; residue reported; CLI, HTTP, MCP with their guards |
 | `test_journal_compact.py` | 30 | **Journal compaction**: verify passes and `state_at` answers the same for kept history; one snapshot per memory, numbers without a hole; readers reset or carry on; kept lines byte for byte; idempotent; an interrupted run finished by the next reader; several collections, scoped rows, an encrypted and a pre-numbering journal; refusals; CLI, HTTP, MCP |
 | `test_encryption.py` | 56 | **Encryption at rest**: files round-trip, wrong keys and every kind of damage refused; the journal sealed and still readable, rotated, verified and undone; a wrong or missing key writes nothing; sealing older lines and decrypting; sealed exports and their import, with the store's key or another; configuration and CLI |
-| `test_scope.py` | 122 | **Scopes**: every public `MemoryStore` method classified as read, write, whole-store or exempt, and every read path called as one owner looking for another's canary text; unscoped stores unchanged; nesting, validation, quota and counts per scope, journal, trash and undo; the scope over HTTP headers, CLI flags, MCP environment and the async store |
+| `test_scope.py` | 126 | **Scopes**: every public `MemoryStore` method classified as read, write, whole-store or exempt, and every read path called as one owner looking for another's canary text; unscoped stores unchanged; nesting, validation, quota and counts per scope, journal, trash and undo; the scope over HTTP headers, CLI flags, MCP environment and the async store |
 | `test_rough_input.py` | 71 | Input nobody should send: half surrogate pairs, NaN, huge `k`, unusable paths, settings with a typo, an embedding service that is slow or away; random operations against a dictionary |
 | `test_wakeup.py` | 15 | The session-start block: order, budget, trust floor, project filter, one snapshot per project |
 | `test_projects.py` | 27 | `project=` on recall and packs: what fits, links, pinned memories, a crowd of other projects, every surface |
+| `test_anchors.py` | 50 | **Memories tied to code**: what is recorded and refused, every status, following moved lines, repository names without credentials, pack marks, MCP and CLI |
+| `test_replica.py` | 172 | **Merge rules**: each kind of concurrent change, deletions, and 150 random histories of two to four replicas that must end the same |
+| `test_sync.py` | 31 | **Sync** on real stores: conflicts, deletions, copied, restored and emptied stores, damaged files, encryption, quota, every surface |
 
 ### The embedder seam and the fast suite
 
@@ -2365,6 +2380,8 @@ rejected before a collection is opened, not after.
 | `rebuild-vectors` | `io.py` | `store.rebuild_vectors()` — re-embed every memory after an embedder change or index damage; `--missing` → `store.repair_vectors()`, only those without a vector |
 | `info` | `io.py` | inspect a `.ahkai` archive without importing |
 | `backup` (group) | `backup.py` | create/list/verify/restore — the whole store (§19) |
+| `sync` | `sync.py` | take in and hand on changes through a shared folder (§42) |
+| `verify` | `verify.py` | which memories are about code that has changed (§41); exit 1 if any |
 | `quota` (group) | `quota.py` | status/plan/evict (§36) |
 | `feedback` | `feedback.py` | `store.feedback()` (§37) |
 | `gap` (group) | `gap.py` | open/list/resolve/check (§40) |
@@ -2874,6 +2891,7 @@ core memory layer, mirroring the project's lean-deps stance (cf. the stdlib
 | `POST /feedback` | whether memories helped: `{ids, signal, weight?, query?}` (§37) |
 | `POST /gaps` · `GET /gaps?status=&limit=` · `POST /gaps/{id}/resolve` | known gaps: open one (`{question, tags?}`; 201, or 200 when it was open already), list them, close one with `{answer_id}` (§40) |
 | `POST /backup` | back up the whole store to a server-side path (§19). Like `/export`, it requires a configured auth token |
+| `POST /sync` | `sync_with` the folder set on the server (§42), `dry_run?`. Requires a configured auth token; a request cannot name a folder |
 | `POST /ingest` · `GET /sources` · `POST /sources/forget` | tracked ingestion; the body carries the text, never a path (§29) |
 | `POST /checkpoint` · `GET /diary` · `POST /diary` · `GET /wakeup` · `GET /spool` | sessions (§30) |
 | `POST /links/suggest` · `POST /links/apply` | automatic links, in two steps (§31) |
@@ -2881,6 +2899,8 @@ core memory layer, mirroring the project's lean-deps stance (cf. the stdlib
 | `POST /nuke` | delete every memory — guarded by `{"confirm": "DELETE ALL"}` (and, like every route, refused for browser-origin requests — see Auth below) |
 | `POST /erase` | `erase_scope(...)`: counts only unless `apply`, which needs `{"confirm": "ERASE"}`; refused on a server or request bound to a scope (§38) |
 | `GET /privacy/scan` | `pii_scan(limit?)` (§38) |
+| `POST /code/verify` | `verify_code(ids?)` against the server's `code_root` (§41); 400 without one |
+| `POST /code/reanchor` | `reanchor(ids?)` (§41) |
 | `POST /journal/compact` | `compact_journal(keep_days?, before?)` (§38) |
 | `POST /export` · `POST /import` | `.ahkai` archives at server-side paths (§19). Because they reach past the store onto the filesystem, they **require a configured auth token** — a tokenless server refuses them |
 
@@ -3932,6 +3952,7 @@ hook finds it without knowing the store.
 | `entities.<key>.json` | your registry | your corrections |
 | `autolinks.<key>.json` | which links were automatic | they count as yours |
 | `links.<key>.json` | that incoming links are indexed (§12) | reads scan until the next tick rebuilds it |
+| `sync.<key>.json`, `sync.<key>.lock` | who this store is among the others, and what it has seen: ids, hashes, no text (§42) | the next sync joins anew under another name |
 | `journal.seq` | the last journal number, for a journal that starts afresh | taken from the journal files |
 | `keycheck.json` | that the journal is encrypted, and a way to check a key (§38) | sealed journal lines cannot be opened, and the store refuses to open: put it back from a backup |
 | `erasure-*.json` | the receipt of an erasure (§38) | the record that it happened |
@@ -4405,7 +4426,120 @@ diary.
 
 ---
 
-## 41. Feature Matrix
+## 41. Memories Tied to Code
+
+A memory about code is right until the code changes, and nothing in the text
+shows that it has. An anchor records which code a memory is about, so that it can
+be checked (`memory_system/anchors.py`).
+
+| Written as | Means | Found again by |
+|---|---|---|
+| `pkg/a.py` | the whole file | its path, compared by hash |
+| `pkg/a.py:10-20`, `pkg/a.py#L10-L20` | these lines | their hash, wherever in the file they now are |
+| `pkg/a.py#def first()` | this text somewhere in the file | the text |
+
+What is stored is the repository's name, the path inside it, a hash and the
+commit; of the code itself, only a text you gave (at most 200 characters). Hashes
+ignore line endings and trailing spaces. The repository is named by its remote
+without credentials (`github.com/org/app`), so every clone has the same name;
+without a remote, by its directory.
+
+| Status | |
+|---|---|
+| `ok` | the code is as it was |
+| `moved` | the same lines, elsewhere in the file |
+| `changed` | the lines, the text or the file are no longer that |
+| `missing` | no such file |
+| `unchecked` | an anchor into another repository than the one at hand |
+
+- **Checking changes nothing.** `verify_code()` reports; a memory with several
+  anchors counts as its worst one. Nothing is hidden, demoted or deleted for it:
+  changed code does not make a memory wrong, only worth reading again.
+- **Packs say so.** A line of `recall_pack` begins with `[code changed]` or
+  `[code gone]`, inside the token budget. `recall` and `get` over MCP and HTTP
+  carry `code` and `anchors`. Without a code root none of this is looked at.
+- **Two ways to settle it.** `reanchor()` follows lines that only moved.
+  `reanchor([id])` means "I read it, it still holds" and takes the code as it is
+  now. Both are journaled and can be undone.
+- **Where the code is.** `code_root` on the store. The CLI takes the working
+  directory; the MCP server the repository it was started in; the HTTP server
+  only what is configured. Paths cannot leave the repository, symlinks included.
+
+**Left out:** a renamed file shows as `missing`. Code elsewhere that the anchored
+lines depend on is not followed. The wake-up block is made ahead of time and is
+not marked. The `core` MCP profile has the marks but not `verify_code`.
+
+---
+
+## 42. Sync Between Machines
+
+`houkai sync <folder>` keeps a collection the same on several machines through a
+folder they already share: a network drive, Syncthing, a USB stick. There is no
+server and nobody is in charge.
+
+```
+machine a ── writes ──► <folder>/<collection>/<a>.ahksync ──► reads ── machine b
+machine b ── writes ──► <folder>/<collection>/<b>.ahksync ──► reads ── machine a
+```
+
+Each store writes only its own file, whole and atomically, so a file-sync program
+never has two versions of one to choose from. It holds the store's rows as they
+are, what version each part of them is, and which rows are gone. The merge rules
+are a model of their own without I/O (`memory_system/replica.py`), which the
+tests run through random histories; `sync.py` applies them to a store.
+
+**What wins.** A row is merged in parts (text, tags, links, standing, validity,
+supersession, feedback), so a tag added on one machine and a text corrected on
+another both hold. A version says which changes it has seen. One that has seen
+the other replaces it, whatever the clocks say. Only for changes made without
+knowing of each other does time decide:
+
+| Changed on both | Result |
+|---|---|
+| the text | the later one. The other is kept as a memory of its own, superseded by the winner and tagged `sync-conflict` |
+| tags, links | both sets |
+| another part | the later one |
+| text here, deleted there | the text stays |
+| anything else here, deleted there | deleted |
+| use counts, last use | the higher |
+
+- **Deletions go to the trash** of each store they reach. When more than 20
+  rows, and more than half of the store, were deleted since its last sync, it does not
+  hand that on until `--allow-deletes`. `--rejoin` is for a store that lost its rows by accident: it takes them
+  from the others instead of telling them to delete.
+- **A restored or copied store is a new participant.** It notices that its rows or
+  its own file are not what it recorded and takes another name, so that no two
+  stores ever write as one. Old rows do not bring back what was deleted since.
+- **A damaged, partial or newer file is skipped** with a warning, and the store
+  keeps what it knew. A folder that does not exist is an error, not an empty one: a
+  drive that is not mounted must not look like a fresh start.
+- **Key, privacy and quota hold.** With an encryption key the files are sealed
+  with it. Rows that arrive pass through the privacy tier. A sync that would
+  exceed the cap is refused whole.
+- **Incoming changes are journaled** with the actor `sync`. Use counts are not.
+
+**Left out, and what to know:**
+
+- It runs when asked: the command, the tool, or each maintenance tick with
+  `[sync] dir` set. It is not live.
+- Whole collections only, not one scope. Ingest records, the entity registry and
+  the journal stay with each store.
+- The folder holds your memories, in the clear unless a key is set.
+- Erasing a scope (§38) reaches the others as deletions: run `sync` afterwards, and
+  erase on each machine too, since their trash, journal and backups keep the text.
+- Restoring a backup does not roll the others back; they bring the restored store
+  up to date.
+- The same fact asserted on two machines gives two rows.
+- A tag removed on one machine while tags were changed on another comes back.
+- Ids of deleted rows are kept for good. The file of a machine you no longer have
+  can be deleted by hand once the others have synced.
+
+Cost with 5,000 memories and a fake embedder: 1.7 s for the first sync, 1.3 s when
+nothing changed, 7.6 s for an empty store that takes all of them in.
+
+---
+
+## 43. Feature Matrix
 
 One line per shipped capability; the numbered sections above explain the internals.
 
@@ -4427,6 +4561,8 @@ One line per shipped capability; the numbered sections above explain the interna
 | **Answer confidence** | `answer_confidence` says whether the results answer the question at all; `min_confidence` returns nothing when they do not; threshold per embedder, found by `houkai eval confidence` (§14) |
 | **Recall presets** | `preset="linked"` also finds answers one link away, `preset="confident"` returns nothing rather than a guess; options passed beside one win (§14) |
 | **Projects** | `recall(project=…)` and packs leave out what is tagged for other projects; each session starts with its own project's wake-up block (§14, §30) |
+| **Memories tied to code** | `anchors` name a file, lines or a text; `houkai verify` and packs say when that code has changed (§41) |
+| **Sync between machines** | `houkai sync` merges stores through a folder you already share; no server, no lost edits (§42) |
 | **TTL / expiry** | Per-memory `ttl_seconds`/`expires_at` — expired memories hidden from recall, reclaimed by `purge_expired` |
 | **Validity window** | `valid_from`/`valid_until` on a memory + `recall(as_of=T)` — "what was true at T", separate from the journal's "what did we know at T" |
 | **History / point-in-time** | `history()` timeline per memory + `state_at()`/`get_at()` journal replay ("what did I know as of T?") |
@@ -4478,10 +4614,10 @@ One line per shipped capability; the numbered sections above explain the interna
 | **Feedback** | Helpful / unhelpful / wrong per memory; optional ranking and decay weight, experimental (§37) |
 | **Portable import/export** | Gzipped `.ahkai` archives with embedded vectors, conflict policies, dry-run |
 | **Recall filters** | Narrow search by `source` provenance and a `since`/`until` creation-time window |
-| **MCP server** | 64 tools, 4 resources, 3 resource templates and 6 prompts for any MCP client |
+| **MCP server** | 67 tools, 4 resources, 3 resource templates and 6 prompts for any MCP client |
 | **HTTP/REST API** | `houkai serve` — stdlib JSON server (remember/recall/pack/links/history/metrics), `/health` + `/ready` probes, optional bearer-token auth |
 | **Diagnostics** | `houkai doctor` — active embedder probe (latency + dim), embedder identity, store/journal checks, `--audit`; `GET /ready` readiness endpoint (200/503, auth-exempt, minimal body, ~5 s cached, 5 s probe deadline) |
-| **CLI (`houkai`)** | 40 commands + 18 sub-groups — CRUD, graph, curation, trash, tags, sources, sessions, entities, facts, maintenance, diagnostics, eval, I/O |
+| **CLI (`houkai`)** | 42 commands + 18 sub-groups — CRUD, graph, curation, trash, tags, sources, sessions, entities, facts, maintenance, diagnostics, eval, I/O |
 | **Surface manifest, enforced** | `parity.json` is the single source of truth for the MCP tool list, HTTP routes and recall knobs; the suite asserts the servers against it, so drift fails a build instead of going unnoticed |
 | **Multi-provider** | Claude · OpenAI · Ollama (local) agent examples |
 

@@ -331,6 +331,7 @@ _GUIDE = textwrap.dedent("""
     | A question about past work, a person or a decision | `recall_pack` with `fence=true`, then answer |
     | User states a preference or coding convention | `remember` with `type="feedback"` or `"procedural"` |
     | You learn something about the codebase | `remember` with `type="semantic"` |
+    | What you store is about certain code | pass `anchors=["path/file.py:10-20"]` to `remember`; recalled lines marked `[code changed]` or `[code gone]` may be out of date, so read the code |
     | A stored fact has a typo or is imprecise | `edit` it in place |
     | A stored fact has changed, or the user corrects it | `remember` the new one, then `supersede` the old one with it — not `forget` |
     | You answered from recalled memories | `feedback`: `helpful` for the ones that helped, `wrong` for any that were not so |

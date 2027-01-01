@@ -265,3 +265,52 @@ def auto_entities(configured: bool = False) -> "Callable[[str], list[str]] | Non
     raw = os.environ.get(ENTITIES_ENV, "").strip().lower()
     on = raw in ("1", "true", "yes", "on") if raw else configured
     return extract_entities if on else None
+
+
+class EntitiesMixin:
+    """The names memories mention, mixed into :class:`MemoryStore`."""
+
+    def entity_registry(self) -> EntityRegistry:
+        """The user's entity registry, re-read when its file changes."""
+        path = EntityRegistry.path_for(self.path, self.collection_name)
+        try:
+            stamp = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            return EntityRegistry()
+        if self._registry is None or self._registry[0] != stamp:
+            self._registry = (stamp, EntityRegistry.load(path))
+        return self._registry[1]
+
+    def _entities_of(self, text: str, *, query: bool = False) -> list[str]:
+        """Names in *text*; for a stored text only when extraction is on."""
+        fn = self._entity_fn or (extract_entities if query else None)
+        if fn is None:
+            return []
+        if fn is extract_entities:
+            return extract_entities(text, registry=self.entity_registry())
+        return check_entities(fn(text))
+
+    def backfill_entities(self, *, apply: bool = False) -> dict[str, Any]:
+        """Record entities on memories that have none, without re-embedding.
+
+        Returns how many would change and the most frequent names; nothing is
+        written unless *apply*.
+        """
+        registry = self.entity_registry()
+        fn = self._entity_fn if self._entity_fn not in (None, extract_entities) else None
+        found, changes = {}, []
+        for mem in self._get_all_memories():
+            if not mem.entities:
+                names = (check_entities(fn(mem.text)) if fn
+                         else extract_entities(mem.text, registry=registry))
+                if names:
+                    found[mem.id] = names
+                    changes.append((mem.to_dict(), mem))
+                    mem.entities = check_entities(names)
+        if apply:
+            with self.as_actor("entities"):
+                self._save_edits(changes)
+            self._metric_calls["edit"] += len(changes)
+        top = Counter(n for names in found.values() for n in names)
+        return {"memories": len(found), "applied": apply,
+                "top": sorted(top.items(), key=lambda p: (-p[1], p[0]))[:20]}

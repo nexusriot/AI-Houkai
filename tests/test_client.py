@@ -147,8 +147,10 @@ class TestCoverage:
     def test_the_scope_headers_are_the_servers(self):
         assert SCOPE_HEADERS == SERVER_SCOPE_HEADERS
 
-    def test_every_route_answers(self, live, tmp_path):
+    def test_every_route_answers(self, live, tmp_path, monkeypatch):
         client, store = live
+        monkeypatch.setenv("AI_HOUKAI_SYNC_DIR", str(tmp_path))
+        store._init_anchors(tmp_path)
         used: list[tuple[str, str]] = []
         send = client.request
 
@@ -219,6 +221,11 @@ class TestCoverage:
         client.backup(str(tmp_path) + "/")
         client.purge_expired(dry_run=True)
         client.pii_scan(limit=5)
+        (tmp_path / "a.py").write_text("x = 1\n")
+        assert client.edit(b, anchors=["a.py#x = 1"])["anchors"][0]["at"] == "a.py#x = 1"
+        assert client.verify_code()["ok"] == client.reanchor([b])["ok"] == 1
+        assert client.get(b)["code"] == "ok"
+        assert client.sync()["published"] is True
         client.compact_journal(keep_days=30)
         assert client.erase_scope(owner_id="nobody")["applied"] is False
         client.forget(a)

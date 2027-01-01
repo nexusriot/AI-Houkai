@@ -39,7 +39,9 @@ def _fill(store: MemoryStore, who: str, mark: str) -> dict[str, str]:
     with store.scoped(owner_id=who):
         ids = {}
         ids["a"] = store.remember(f"{mark} the parcel depot opens at seven", tags=[f"{mark}-tag"],
-                                  source=f"{mark}-source").id
+                                  source=f"{mark}-source",
+                                  anchors=[{"repo": "depot", "path": f"{mark}.py",
+                                            "find": mark}]).id
         ids["b"] = store.remember(f"{mark} the night shift sorts parcels by region",
                                   type="procedural", pinned=True).id
         ids["c"] = store.remember(f"{mark} the scanner firmware was updated", type="episodic").id
@@ -141,6 +143,8 @@ READS = {
     "corecall_stats": lambda s, a, b: s.corecall_stats(),
     "backfill_entities": lambda s, a, b: s.backfill_entities(),
     "pii_scan": lambda s, a, b: s.pii_scan(),
+    "verify_code": lambda s, a, b: [s.verify_code(root=".").to_dict(),
+                                    s.verify_code([a["a"]], root=".").to_dict()],
     "gap_list": lambda s, a, b: s.gap_list("all"),
     "gap_matches": lambda s, a, b: s.gap_matches(f"{BOB} the parcel depot", threshold=0.01),
     "gap_status": lambda s, a, b: s.gap_status(),
@@ -190,6 +194,7 @@ WRITES = {
                                         KeyError, ValueError),
     "gap_resolve": lambda s, a, b: _raises(lambda: s.gap_resolve(b["gap"], a["a"]),
                                            KeyError, ValueError),
+    "reanchor": lambda s, a, b: _raises(lambda: s.reanchor([b["a"]], root="."), KeyError),
     "note_use": lambda s, a, b: s.note_use([b["a"]], "linked"),
     "note_write": lambda s, a, b: s.note_write([b["a"]]),
     "note_recall": lambda s, a, b: s.note_recall(f"{BOB} parcel depot", [b["a"]]),
@@ -227,6 +232,8 @@ WHOLE_STORE = {
     "unindexed": lambda s, tmp: s.unindexed(),
     "links_reindex": lambda s, tmp: s.links_reindex(),
     "erase_scope": lambda s, tmp: s.erase_scope({"owner_id": "anyone"}),
+    "sync_with": lambda s, tmp: s.sync_with(tmp),
+    "sync_status": lambda s, tmp: s.sync_status(tmp),
     "compact_journal": lambda s, tmp: s.compact_journal(),
     "encrypt_journal": lambda s, tmp: s.encrypt_journal(),
 }
@@ -237,6 +244,7 @@ EXEMPT = {
     "embedder_status", "probe_embedding", "readiness", "metrics", "flush_touches",
     "pending_touches", "vector_index_ok", "links_status", "feedback_status", "quota_evicted",
     "trash_path", "privacy", "implicit_status", "answer_threshold",
+    "code_root", "code_status", "anchor_info",
     # Take a plan or a parsed document built by the caller or by a scoped call above.
     "apply_fact_normalize", "plan_fact_normalize", "ingest_transcript",
     # Need a language model; tests/test_distill.py runs them within a scope.

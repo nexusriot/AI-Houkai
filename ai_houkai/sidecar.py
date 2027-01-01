@@ -103,6 +103,9 @@ SIDECARS = (
     SidecarSpec("recalls", ("recalls.{key}.json",)),
     # Made again from the collection.
     SidecarSpec("links", ("links.{key}.json",)),
+    # What a store knew of the others it syncs with. Not in a backup: a store
+    # that was put back is not where it was, and has to join again.
+    SidecarSpec("sync", ("sync.{key}.json",)),
     SidecarSpec("wakeup", ("wakeup.{key}.md", "wakeup.{key}.projects.json")),
     # About running processes, or left over from them.
     SidecarSpec("in-flight", (".write-in-flight.{key}.*",)),

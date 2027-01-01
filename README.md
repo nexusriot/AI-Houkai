@@ -46,6 +46,8 @@ houkai recall "git workflow" -k 3
 houkai ingest notes.md                            # repeat it: only changes are written
 houkai fact assert gateway status deprecated      # ends the previous status
 houkai backup                                     # every collection, checksummed
+houkai remember "retries stop at 5" -a net.py:40  # tied to code: houkai verify says when it changed
+houkai sync /mnt/nas/houkai                       # the same memories on every machine
 ```
 
 ```python

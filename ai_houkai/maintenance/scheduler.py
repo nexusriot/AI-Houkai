@@ -94,6 +94,9 @@ class TickResult:
     ran_backup: bool = False
     backup_path: str | None = None   # None when a recent enough one was found
     backup_error: str | None = None
+    ran_sync: bool = False
+    synced: int = 0             # memories taken in, changed or deleted by it
+    sync_error: str | None = None
 
     def summary(self) -> str:
         parts: list[str] = []
@@ -135,6 +138,10 @@ class TickResult:
             parts.append(f"backup FAILED: {self.backup_error}")
         elif self.backup_path:
             parts.append(f"backup written to {self.backup_path}")
+        if self.sync_error:
+            parts.append(f"sync FAILED: {self.sync_error}")
+        elif self.synced:
+            parts.append(f"sync took in {self.synced}")
         if self.spool_error:
             parts.append(f"spool FAILED: {self.spool_error}")
         elif self.spool_processed:
@@ -186,6 +193,8 @@ class MaintenanceScheduler:
         Seconds between backups of the whole store.  None (default) disables them.
     backup_keep, backup_dir
         How many scheduled backups of this store to keep, and where.
+    sync_dir
+        Folder to sync this store through on every tick.  None (default): none.
     """
 
     def __init__(
@@ -212,6 +221,7 @@ class MaintenanceScheduler:
         backup_keep: int = 7,
         backup_dir: str = DEFAULT_DIR,
         utility_weight: float = 0.0,
+        sync_dir: str | None = None,
     ) -> None:
         self.store = store
         self.wakeup_token_budget = wakeup_token_budget
@@ -220,6 +230,7 @@ class MaintenanceScheduler:
         self.backup_every = backup_every
         self.backup_keep = backup_keep
         self.backup_dir = backup_dir
+        self.sync_dir = sync_dir
         self.decay_every = decay_every
         self.reflect_every = reflect_every
         self.purge_every = purge_every
@@ -257,6 +268,9 @@ class MaintenanceScheduler:
         self._index_links(result)
         # Before anything below deletes what a backup should still hold.
         self._backup(state, result, t)
+        # And this before a decay, which goes by when a memory was last used
+        # on any of the machines.
+        self._sync(result)
 
         if self.decay_every is not None:
             next_at = state.next_run_at(state.last_decay_at, self.decay_every, now=t)
@@ -390,6 +404,17 @@ class MaintenanceScheduler:
         except Exception as exc:
             result.backup_error = str(exc)
             logger.exception("Backup failed: %s", exc)
+
+    def _sync(self, result: TickResult) -> None:
+        if not self.sync_dir:
+            return
+        result.ran_sync = True
+        try:
+            report = self.store.sync_with(self.sync_dir)
+            result.synced = report.added + report.updated + report.deleted
+        except Exception as exc:
+            result.sync_error = str(exc)
+            logger.exception("Sync failed: %s", exc)
 
     def _keep_quota(self, result: TickResult) -> None:
         """Writes keep to the cap; this is for one that was lowered since."""

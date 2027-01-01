@@ -16,13 +16,19 @@ def edit(
     valid_from: Optional[str] = typer.Option(
         None, "--valid-from",
         help="Set when this became true (ISO date, epoch, or '7d' ago; 0 = always). "
-             "With this or --valid-until, nothing else is edited."),
+             "Nothing else is edited then."),
     valid_until: Optional[str] = typer.Option(
         None, "--valid-until", help="Set when this stopped being true (0 = never)."),
+    anchor: List[str] = typer.Option(
+        [], "--anchor", "-a",
+        help="Tie it to this code instead: PATH, PATH:10-20 or PATH#text the file must "
+             "go on containing (repeatable); see `houkai verify`."),
+    no_anchors: bool = typer.Option(
+        False, "--no-anchors", help="Untie it from any code."),
 ) -> None:
     """Open a memory in $EDITOR. Re-embeds if text changes.
 
-    With --valid-from / --valid-until, set those and leave the editor closed.
+    With any option, set just that and leave the editor closed.
     """
     store = ctx.obj["store"]
     cfg = ctx.obj["config"]
@@ -38,10 +44,13 @@ def edit(
         typer.echo(f"Error: memory {id!r} not found", err=True)
         raise typer.Exit(1)
 
-    if valid_from is not None or valid_until is not None:
+    if anchor and no_anchors:
+        raise typer.BadParameter("pass either --anchor or --no-anchors")
+    if valid_from is not None or valid_until is not None or anchor or no_anchors:
         with out.friendly_errors():
             store.edit(full_id, valid_from=out.moment(valid_from, "--valid-from"),
-                       valid_until=out.moment(valid_until, "--valid-until"))
+                       valid_until=out.moment(valid_until, "--valid-until"),
+                       anchors=list(anchor) if anchor or no_anchors else None)
         typer.echo(full_id)
         return
 

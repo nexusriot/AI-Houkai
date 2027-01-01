@@ -4,11 +4,11 @@ Run with:
     ai-houkai-mcp
     # or: python -m ai_houkai.mcp_server.server [--read-only] [--profile core]
 
-Tools exposed (64):
-    remember(text, type?, tags?, importance?, source?, on_conflict?, polarity?, expires_at?, ttl_seconds?, pinned?, trust?, idempotent?)
+Tools exposed (67):
+    remember(text, type?, tags?, importance?, source?, on_conflict?, polarity?, expires_at?, ttl_seconds?, pinned?, trust?, idempotent?, anchors?)
     remember_many(items, batch_size?, on_conflict?, idempotent?)
     get(memory_id)
-    edit(memory_id, text?, type?, tags?, importance?, polarity?, source?, clear_source?, expires_at?, pinned?, trust?)
+    edit(memory_id, text?, type?, tags?, importance?, polarity?, source?, clear_source?, expires_at?, pinned?, trust?, anchors?)
     recall(query, k?, type?, tag?, min_importance?, source?, since?, until?, mode?, overfetch?, include_superseded?, include_expired?, explain?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, expand_*?, sanitize_query?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, confidence?, min_confidence?, preset?, project?)
     recall_pack(query, token_budget?, type?, tag?, min_importance?, source?, since?, until?, mode?, max_items?, compress?, compress_threshold?, compress_min_group?, fusion?, diversity?, dedup_threshold?, min_cosine?, graph?, touch?, header?, expand_*?, sanitize_query?, fence?, entity?, entity_weight?, utility_weight?, context?, exclude_tags?, surface_conflicts?, min_confidence?, preset?, project?)
     auto_context(task, token_budget?, max_phrases?, mode?, min_cosine?, touch?, header?, compress?, compress_threshold?, compress_min_group?, sanitize_query?, fence?, utility_weight?, project?)
@@ -36,6 +36,8 @@ Tools exposed (64):
     erase_scope(owner_id?, agent_id?, session_id?, apply?, confirm?)
     pii_scan(limit?)
     compact_journal(keep_days?)
+    verify_code(memory_ids?)
+    reanchor(memory_ids?)
     eval_recall(cases, k?, mode?, fusion?, graph?, diversity?, dedup_threshold?, min_cosine?, preset?)
     merge(target_id, other_id, separator?)
     versions(memory_id)
@@ -55,6 +57,7 @@ Tools exposed (64):
     export(path, include_vectors?, include_superseded?, type?, tag?, since?)
     import(path, on_conflict?, regenerate_vectors?, dry_run?, evict?)
     backup(path?, tar?)
+    sync(dry_run?)
     ingest(text, source, type?, tags?, importance?, trust?, chunker?, max_chars?, min_chars?, classify?, on_stale?, restore_missing?, max_chunks?, dry_run?)
     list_sources(prefix?)
     forget_source(source, dry_run?, hard?)
@@ -102,9 +105,9 @@ from ai_houkai import spool
 from ai_houkai.hooks.config import load_hooks
 from ai_houkai.maintenance.scheduler import MaintenanceScheduler
 from ai_houkai.maintenance.state import state_path_for
-from ai_houkai.cli.config import (load_answer, load_corecall, load_experimental, load_feedback,
+from ai_houkai.cli.config import (load_answer, load_code, load_corecall, load_experimental, load_feedback,
                                    load_maintenance, load_privacy,
-                                   load_quota)
+                                   load_quota, load_sync)
 from ai_houkai.mcp_server import prompts, resources
 from ai_houkai.mcp_server.gated import GatedMCP
 from ai_houkai.memory_system import MemoryStore, Scope
@@ -115,6 +118,7 @@ from ai_houkai.memory_system.sanitize import remote_default
 from ai_houkai.memory_system.autolinks import MAX_LINKS, MAX_PER_MEMORY
 from ai_houkai.memory_system.corecall import MIN_COUNT
 from ai_houkai.memory_system.gaps import gap_report, narrowed
+from ai_houkai.memory_system.anchors import CodeRoot
 from ai_houkai.memory_system.backup import DEFAULT_DIR, BackupError
 from ai_houkai.memory_system.context import CONTEXT_KEYS
 from ai_houkai.memory_system.entities import auto_entities
@@ -158,6 +162,15 @@ _serving = False
 _service: SpoolService | None = None
 
 
+def _code_root() -> dict[str, str | None]:
+    """The configured code root, else the repository this server was started
+    in: an agent's client starts it in the project being worked on."""
+    found = load_code()
+    if found["code_root"] is None and CodeRoot(".").in_git:
+        return {"code_root": os.getcwd()}
+    return found
+
+
 def get_store() -> MemoryStore:
     """Return the process-wide store, creating it on first use.
 
@@ -180,7 +193,7 @@ def get_store() -> MemoryStore:
             read_only=read_only_from_env(),
             scope=Scope.from_env(),
             **load_quota(), **load_feedback(), **load_corecall(), **load_privacy(),
-            **load_experimental(), **load_answer(),
+            **load_experimental(), **load_answer(), **_code_root(),
         )
         if _serving:
             _start_service(_store)
@@ -224,6 +237,7 @@ def remember(
     valid_from: float | None = None,
     valid_until: float | None = None,
     entities: list[str] | None = None,
+    anchors: list[str] | None = None,
 ) -> dict[str, Any]:
     """Store a new memory.
     type: episodic | semantic | procedural | feedback.
@@ -242,6 +256,9 @@ def remember(
     recallable but is filterable and is marked in packed context.
     entities: names this memory is about; omit to let the server find them, if
     it is set up to.
+    anchors: the code this memory is about, so that verify_code can say when it
+    has changed: "path" (the whole file), "path:10-20", or "path#text" that
+    must stay in the file (the steadiest: a function or setting name).
     idempotent: true makes a repeated assertion a no-op — if a live memory has
     the same normalised text, its access count is bumped and it is returned
     unchanged instead of writing a duplicate.
@@ -271,6 +288,7 @@ def remember(
             valid_from=valid_from,
             valid_until=valid_until,
             entities=entities,
+            anchors=anchors,
         )
     except ValueError as e:
         return {"stored": False, "error": str(e)}
@@ -299,7 +317,7 @@ def remember_many(
 ) -> dict[str, Any]:
     """Store many memories in one batched, embedding-efficient call.
     items: a list of objects, each with a required "text" plus optional "type",
-    "tags", "importance", "source", "polarity", "expires_at", "ttl_seconds"
+    "tags", "importance", "source", "polarity", "expires_at", "ttl_seconds", "anchors"
     (the same fields as remember). Embedding is batched, so N items cost
     ceil(N / batch_size) encode passes instead of N.
     on_conflict: ignore | warn | supersede (default: store policy). "raise" is
@@ -565,6 +583,7 @@ def recall(
             "created_at": m.created_at,
             "superseded_by": m.superseded_by or None,
             "expires_at": m.expires_at or None,
+            **get_store().anchor_info(m),
             **verdict,
         }
 
@@ -935,6 +954,7 @@ def _mem_dict(mem: Any) -> dict[str, Any]:
         "valid_from": mem.valid_from,
         "valid_until": mem.valid_until,
         "links": [{"to": lnk.to, "rel": lnk.rel} for lnk in mem.links],
+        **get_store().anchor_info(mem),
         **mem.scope.as_dict(),
     }
 
@@ -977,6 +997,7 @@ def edit(
     valid_from: float | None = None,
     valid_until: float | None = None,
     entities: list[str] | None = None,
+    anchors: list[str] | None = None,
 ) -> dict[str, Any]:
     """Update fields of an existing memory in place, keeping its id.
 
@@ -988,6 +1009,7 @@ def edit(
     otherwise means "leave unchanged"); do not combine with `source`.
     expires_at: set the TTL to this absolute epoch; pass 0 to clear it (omit to
     leave unchanged).
+    anchors: replaces the code the memory is tied to (see remember); [] unties it.
     """
     if clear_source and source is not None:
         return {"ok": False,
@@ -1015,6 +1037,8 @@ def edit(
         kwargs["valid_until"] = valid_until
     if entities is not None:
         kwargs["entities"] = entities
+    if anchors is not None:
+        kwargs["anchors"] = anchors
     if source is not None:
         kwargs["source"] = source
     if clear_source:
@@ -1039,6 +1063,7 @@ def edit(
         "valid_from": mem.valid_from,
         "valid_until": mem.valid_until,
         "entities": mem.entities,
+        **get_store().anchor_info(mem),
     }
 
 
@@ -1351,6 +1376,36 @@ def pii_scan(limit: int = 50) -> dict[str, Any]:
 
 
 @mcp.tool()
+def verify_code(memory_ids: list[str] | None = None) -> dict[str, Any]:
+    """Which memories are about code that has changed since they were written.
+
+    Compares each memory's anchors with the server's checkout: "moved" (same
+    lines, elsewhere in the file), "changed", "missing" (file gone or renamed),
+    "unchecked" (another repository). Lists what is not in order, or every
+    memory named in memory_ids. Changes nothing. Changed code does not make a
+    memory wrong: read the code, then edit or forget the memory, or confirm it
+    with reanchor.
+    """
+    try:
+        return {"ok": True, **get_store().verify_code(memory_ids).to_dict()}
+    except (KeyError, ValueError) as e:
+        return {"ok": False, "error": str(e.args[0] if e.args else e)}
+
+
+@mcp.tool()
+def reanchor(memory_ids: list[str] | None = None) -> dict[str, Any]:
+    """Confirm that memories are still true of the code as it is now.
+
+    memory_ids: memories you have checked against the code; their anchors then
+    stand for what is there today. Omit to only follow lines that moved.
+    """
+    try:
+        return {"ok": True, **get_store().reanchor(memory_ids).to_dict()}
+    except (KeyError, ValueError) as e:
+        return {"ok": False, "error": str(e.args[0] if e.args else e)}
+
+
+@mcp.tool()
 def compact_journal(keep_days: float = 30.0) -> dict[str, Any]:
     """Fold journal history older than keep_days into one snapshot per memory.
 
@@ -1618,6 +1673,9 @@ def maintenance_tick(
             "ran_backup": False,
             "backup_path": None,
             "backup_error": None,
+            "ran_sync": False,
+            "synced": 0,
+            "sync_error": None,
         }
     if reflect_apply is None:
         reflect_apply = mcfg.reflect_apply
@@ -1645,6 +1703,7 @@ def maintenance_tick(
         backup_every=mcfg.backup_every,
         backup_keep=mcfg.backup_keep,
         backup_dir=mcfg.backup_dir,
+        sync_dir=load_sync(),
     )
     result = sched.tick()
     return {
@@ -1673,6 +1732,9 @@ def maintenance_tick(
         "ran_backup": result.ran_backup,
         "backup_path": result.backup_path,
         "backup_error": result.backup_error,
+        "ran_sync": result.ran_sync,
+        "synced": result.synced,
+        "sync_error": result.sync_error,
     }
 
 
@@ -1754,6 +1816,26 @@ def backup(path: str = "", tar: bool = False) -> dict[str, Any]:
     except (BackupError, OSError) as e:
         return {"ok": False, "error": str(e)}
     return {"ok": True, **summary.to_dict()}
+
+
+@mcp.tool()
+def sync(dry_run: bool = False) -> dict[str, Any]:
+    """Exchange changes with this user's stores on other machines, through the
+    folder set up for it ([sync] dir or AI_HOUKAI_SYNC_DIR on the server).
+
+    Returns what came in (added, updated, deleted) and went out (sent). A
+    memory edited on two machines at once keeps the later text; "conflicts"
+    lists the ids of superseded copies holding the other. dry_run: only say
+    what would happen.
+    """
+    folder = load_sync()
+    if not folder:
+        return {"ok": False, "error": "no sync folder is set up on this server"}
+    try:
+        report = get_store().sync_with(folder, dry_run=dry_run)
+    except (OSError, RuntimeError, ValueError) as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, **report.to_dict()}
 
 
 @mcp.tool(name="import")

@@ -11,7 +11,7 @@ from chromadb.errors import ChromaError
 
 from importlib.metadata import version, PackageNotFoundError
 
-from ai_houkai.cli.config import (load as load_config, load_answer, load_corecall, load_experimental,
+from ai_houkai.cli.config import (load as load_config, load_answer, load_code, load_corecall, load_experimental,
                                    load_feedback, load_privacy,
                                   load_quota)
 from ai_houkai.memory_system import MemoryStore, Scope, ScopeError
@@ -59,6 +59,8 @@ from ai_houkai.cli.commands.topics import topics_app
 from ai_houkai.cli.commands.tui_cmd import tui
 from ai_houkai.cli.commands.maintenance import maintenance_app
 from ai_houkai.cli.commands.journal import changes, journal_app
+from ai_houkai.cli.commands.sync import sync
+from ai_houkai.cli.commands.verify import verify
 from ai_houkai.cli.commands.timetravel import (
     get_at,
     history,
@@ -111,6 +113,7 @@ class _CliContext(dict):
             scope=self.get("scope"),
             **load_quota(), **load_feedback(), **load_corecall(), **load_privacy(),
             **load_experimental(), **load_answer(),
+            code_root=load_code()["code_root"] or os.getcwd(),
         )
         # A process per command: what one showed, the next may use.
         keep_recalls_on_disk(store)
@@ -216,6 +219,8 @@ def _register() -> None:
     app.command("serve")(serve)
     app.command("tui")(tui)
     app.command("wakeup")(wakeup)
+    app.command("verify")(verify)
+    app.command("sync")(sync)
     app.add_typer(eval_app, name="eval")
     app.add_typer(backup_app, name="backup")
     app.add_typer(quota_app, name="quota")

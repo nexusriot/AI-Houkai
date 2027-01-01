@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import typer
 
-from ai_houkai.cli.config import load_maintenance
+from ai_houkai.cli.config import load_maintenance, load_sync
 from ai_houkai.hooks.config import load_hooks
 from ai_houkai.maintenance.daemon import (
     get_pid,
@@ -70,6 +70,7 @@ def _make_scheduler(store, mcfg) -> MaintenanceScheduler:
         backup_every=mcfg.backup_every,
         backup_keep=mcfg.backup_keep,
         backup_dir=mcfg.backup_dir,
+        sync_dir=load_sync(),
     )
 
 
@@ -127,12 +128,15 @@ def tick_cmd(ctx: typer.Context) -> None:
         typer.echo(f"  Quota error: {result.quota_error}", err=True)
     if result.backup_error:
         typer.echo(f"  Backup error: {result.backup_error}", err=True)
+    if result.sync_error:
+        typer.echo(f"  Sync error: {result.sync_error}", err=True)
     if result.links_error:
         typer.echo(f"  Link index error: {result.links_error}", err=True)
     if result.spool_error:
         typer.echo(f"  Spool error: {result.spool_error}", err=True)
 
-    if result.decay_error or result.reflect_error or purge_error or result.backup_error:
+    if result.decay_error or result.reflect_error or purge_error or result.backup_error \
+            or result.sync_error:
         raise typer.Exit(1)
 
 
@@ -253,6 +257,7 @@ def status_cmd(ctx: typer.Context) -> None:
     typer.echo(f"  Next decay:     {_fmt_next(state.last_decay_at, mcfg.decay_every)}")
     typer.echo(f"  Next reflect:   {_fmt_next(state.last_reflect_at, mcfg.reflect_every)}")
     typer.echo(f"  Next backup:    {_fmt_next(state.last_backup_at, mcfg.backup_every)}")
+    typer.echo(f"  Sync folder:    {load_sync() or 'none'}")
     typer.echo("─" * width)
     typer.echo(f"  State file:     {state_file}")
     typer.echo(f"  Log file:       {mcfg.log_path}")

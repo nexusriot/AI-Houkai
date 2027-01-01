@@ -24,7 +24,7 @@ def show(
         typer.echo(f"Error: memory {id!r} not found", err=True)
         raise typer.Exit(1)
 
-    out.print_memory_detail(mem)
+    out.print_memory_detail(mem, code=store.code_status(mem))
 
     if mem.superseded_by:
         typer.echo("\nSuperseded chain:")

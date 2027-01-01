@@ -55,7 +55,7 @@ def call(tmp_path, monkeypatch):
         srv._store = None
 
 
-def test_every_tool_answers_over_the_wire(call, tmp_path):
+def test_every_tool_answers_over_the_wire(call, tmp_path, monkeypatch):
     a = call("remember", text="The staging cluster runs in Frankfurt", tags=["infra"])["id"]
     b = call("remember", text="Backups go to the Dublin bucket", type="feedback", pinned=True)["id"]
     c, d, e = call("remember_many", items=[{"text": f"Ticket {i}: fix search"}
@@ -114,6 +114,10 @@ def test_every_tool_answers_over_the_wire(call, tmp_path):
     call("backup", path=str(tmp_path) + "/")
     call("forget", memory_id=a)
     call("pii_scan")
+    call("verify_code")
+    call("reanchor")
+    monkeypatch.setenv("AI_HOUKAI_SYNC_DIR", str(tmp_path))
+    assert call("sync")["published"]
     call("compact_journal", keep_days=30)
     call("erase_scope", owner_id="nobody")
     call("nuke", confirm="DELETE ALL")

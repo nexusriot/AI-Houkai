@@ -300,6 +300,30 @@ def load_privacy() -> dict[str, Any]:
             "encryption_key": read_key(key_file=key_file)}
 
 
+def load_code() -> dict[str, str | None]:
+    """The checkout memories are tied to, as an argument for ``MemoryStore``:
+    ``AI_HOUKAI_CODE_ROOT``, or ``code_root`` in the config file."""
+    root: Any = os.environ.get("AI_HOUKAI_CODE_ROOT")
+    if not root and _CONFIG_FILE.exists():
+        with open(_CONFIG_FILE, "rb") as f:
+            root = tomllib.load(f).get("code_root")
+    if root and not isinstance(root, str):
+        raise ValueError("code_root must be a path")
+    return {"code_root": os.path.expanduser(root) if root else None}
+
+
+def load_sync() -> str | None:
+    """The folder this store is synced through: ``AI_HOUKAI_SYNC_DIR``, or
+    ``dir`` under ``[sync]`` in the config file. ``None`` for not at all."""
+    folder: Any = os.environ.get("AI_HOUKAI_SYNC_DIR")
+    if not folder and _CONFIG_FILE.exists():
+        with open(_CONFIG_FILE, "rb") as f:
+            folder = tomllib.load(f).get("sync", {}).get("dir")
+    if folder and not isinstance(folder, str):
+        raise ValueError("[sync] dir must be a path")
+    return os.path.expanduser(folder) if folder else None
+
+
 def load_maintenance() -> MaintenanceConfig:
     file_cfg: dict = {}
     if _CONFIG_FILE.exists():

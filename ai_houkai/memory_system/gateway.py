@@ -123,7 +123,10 @@ class GatewayMixin:
     def _rows_update(self, mems: Sequence[Memory], *, reembed: bool = False) -> None:
         """Rewrite the metadata of existing rows; with *reembed* their text too."""
         for part in _parts(mems):
-            ids, metadatas = [m.id for m in part], [m.to_metadata() for m in part]
+            # An update leaves alone what it does not name, so anchors that were
+            # taken away have to be.
+            ids = [m.id for m in part]
+            metadatas = [{"anchors": "", **m.to_metadata()} for m in part]
             before = self._links_before(part)
             added: list[Edge] = []
             removed: list[Edge] = []

@@ -44,6 +44,10 @@ def remember(
     valid_until: Optional[str] = typer.Option(
         None, "--valid-until",
         help="When this stopped being true; see `recall --as-of`."),
+    anchor: List[str] = typer.Option(
+        [], "--anchor", "-a",
+        help="Code this is about: PATH, PATH:10-20 or PATH#text the file must "
+             "go on containing (repeatable); see `houkai verify`."),
     stdin: bool = typer.Option(False, "--stdin", help="Force reading text from stdin"),
     auto_importance: bool = typer.Option(
         False, "--auto-importance",
@@ -89,6 +93,7 @@ def remember(
                 idempotent=idempotent,
                 valid_from=valid[0],
                 valid_until=valid[1],
+                anchors=list(anchor),
             )
     except ConflictError as e:
         # --on-conflict raise doing its job: the memory was NOT stored.

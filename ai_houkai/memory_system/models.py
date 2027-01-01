@@ -275,12 +275,13 @@ class RememberItem:
     valid_from:  float | None = None
     valid_until: float | None = None
     entities:    tuple[str, ...] | None = None
+    anchors:     tuple[str | Mapping[str, Any], ...] | None = None
 
 
 _REMEMBER_ITEM_FIELDS = (
     "text", "type", "tags", "importance", "source",
     "polarity", "expires_at", "ttl_seconds", "pinned", "trust",
-    "valid_from", "valid_until", "entities",
+    "valid_from", "valid_until", "entities", "anchors",
 )
 
 
@@ -645,6 +646,9 @@ class Memory:
     owner_id:       str = ""
     agent_id:       str = ""
     session_id:     str = ""
+    # The code it is about, each {repo, path, and lines + sha256, sha256 or
+    # find}; see anchors.py. Empty for most, and then not stored at all.
+    anchors: list[dict[str, Any]] = field(default_factory=list)
     # Who links here, as recorded when the row was read (see link_index.py).
     # Derived from the links of other rows, so it is neither written back with
     # this one, nor part of its snapshots, nor compared. ``inbound_overflow``:
@@ -704,6 +708,7 @@ class Memory:
             # Only when set: an unscoped row is stored exactly as it was
             # before scopes existed.
             **self.scope.as_dict(),
+            **({"anchors": json.dumps(self.anchors, ensure_ascii=False)} if self.anchors else {}),
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -738,6 +743,7 @@ class Memory:
             "fb_neg":        self.fb_neg,
             "fb_at":         self.fb_at,
             **self.scope.as_dict(),
+            **({"anchors": [dict(a) for a in self.anchors]} if self.anchors else {}),
         }
 
     @classmethod
@@ -774,6 +780,7 @@ class Memory:
             owner_id=str(d.get("owner_id") or ""),
             agent_id=str(d.get("agent_id") or ""),
             session_id=str(d.get("session_id") or ""),
+            anchors=[dict(a) for a in (d.get("anchors") or [])],
         )
 
     @classmethod
@@ -783,6 +790,10 @@ class Memory:
             links = [Link(to=l["to"], rel=l["rel"]) for l in json.loads(raw_links)]
         except (json.JSONDecodeError, KeyError, TypeError):
             links = []
+        try:
+            anchors = [dict(a) for a in json.loads(meta.get("anchors") or "[]")]
+        except (json.JSONDecodeError, TypeError, ValueError):
+            anchors = []
         return cls(
             id=mid,
             text=text,
@@ -820,6 +831,7 @@ class Memory:
             owner_id=str(meta.get("owner_id") or ""),
             agent_id=str(meta.get("agent_id") or ""),
             session_id=str(meta.get("session_id") or ""),
+            anchors=anchors,
             inbound=parse_inbound(meta) if meta.get("links_in") else [],
             inbound_overflow=bool(meta.get("links_in_overflow", False)),
             stored_links=frozenset((lnk.to, lnk.rel) for lnk in links),

@@ -54,6 +54,9 @@ class PrivacyMixin:
         if self._privacy == "off" or not isinstance(text, str) or not isinstance(meta, dict):
             return
         tags = meta.get("tags")
+        anchors = meta.get("anchors")
+        if isinstance(anchors, list) and all(isinstance(a, dict) for a in anchors):
+            meta["anchors"] = self._anchors_private(anchors)
         new, new_tags = self._private(text, list(tags) if isinstance(tags, list) else [])
         if new_tags and (isinstance(tags, list) or tags is None):
             meta["tags"] = new_tags

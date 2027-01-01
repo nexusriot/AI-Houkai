@@ -23,6 +23,8 @@ For the minimal setup see the [README](../README.md); for internals see
 - [From other programs](#from-other-programs)
 - [Privacy and compliance](#privacy-and-compliance)
 - [Backup and restore](#backup-and-restore)
+- [Memories tied to code](#memories-tied-to-code)
+- [Sync between machines](#sync-between-machines)
 - [Library usage](#library-usage)
 - [CLI reference — `houkai`](#cli-reference--houkai)
 - [Retrieval evaluation](#retrieval-evaluation)
@@ -157,6 +159,10 @@ implicit_feedback   = false      # experimental. true: weak feedback from what a
 privacy             = "off"      # "tag": mark memories holding personal data; "redact": store placeholders
 # pii_kinds         = ["email", "phone", "card", "iban", "ssn", "secret"]   # add "ip" if wanted
 # key_file          = "~/.ai_houkai/key"   # encrypt the journal and exports with the key in this file
+# code_root           = "~/src/app"   # the repository anchors are checked in; the CLI takes the current one
+
+[sync]                           # see "Sync between machines" below
+# dir = "/mnt/nas/houkai"        # unset = no sync on maintenance ticks
 
 [quota]                          # see "A cap on the number of memories" below
 max_memories  = 0                # 0 = no cap
@@ -209,6 +215,8 @@ short text about you that opens every wake-up block.
 | `AI_HOUKAI_PRIVACY` | CLI, MCP, HTTP, hooks | `off` (default), `tag` or `redact`: what to do about personal data in what is stored |
 | `AI_HOUKAI_PII_KINDS` | CLI, MCP, HTTP | comma-separated kinds to look for instead of the defaults |
 | `AI_HOUKAI_KEY` / `AI_HOUKAI_KEY_FILE` | CLI, MCP, HTTP | the encryption key, or a file whose first line is the key; needs the `crypto` extra |
+| `AI_HOUKAI_CODE_ROOT` | CLI, MCP, HTTP | the repository that memories tied to code are checked in. Unset: the current directory for the CLI, the repository it was started in for MCP, none for HTTP |
+| `AI_HOUKAI_SYNC_DIR` | CLI, MCP, HTTP, maintenance | the folder `sync` uses when none is named |
 | `AI_HOUKAI_NOTIFY_INTERVAL` | MCP | seconds between looks at the change feed while a client is subscribed to a resource (default `1`); `0` switches the notifications off |
 | `AI_HOUKAI_CORECALL` | CLI, MCP, HTTP | `1` → count which memories recalls return together, for `houkai links suggest --corecall` |
 | `AI_HOUKAI_GAP_RESOLVE` | CLI, MCP, HTTP | experimental. `1` → close a known gap when a memory that close to its question is stored; a number sets the similarity (default `0.65`) |
@@ -1082,6 +1090,73 @@ Things to know:
 - **Windows** has no `flock`: a backup keeps out writers in its own process only.
   Stop other writers first.
 - A backup holds your memories in the clear. Its files are readable only by you.
+
+## Memories tied to code
+
+Say which code a memory is about, and AI-Houkai can tell you when that code has
+changed:
+
+```bash
+houkai remember "retries are capped at 5" --anchor net/client.py:40-52
+houkai remember "first() must stay pure" -a "pkg/a.py#def first()"
+houkai verify                     # what is about code that changed; exit 1 if any
+houkai verify --update            # follow lines that only moved
+houkai verify 3f2a --accept       # read it, still true: tie it to the code as it is now
+houkai edit 3f2a --no-anchors
+```
+
+An anchor is a file, lines of it, or a text in it. `houkai verify` finds lines that
+moved within the file. In CI, its exit code can flag memories to read again.
+
+Agents pass `anchors=["net/client.py:40-52"]` to `remember` or `edit`, and see
+`[code changed]` or `[code gone]` before such a memory in `recall_pack`. The tools
+are `verify_code` and `reanchor`. The HTTP server needs `code_root` set. In the
+library it is `MemoryStore(code_root=".")`.
+
+A mark means "read this again", not "this is wrong". A renamed file shows as
+missing. Details: [DESIGN.md](DESIGN.md#41-memories-tied-to-code).
+
+## Sync between machines
+
+Point every machine at one folder they share (a network drive, Syncthing, a USB
+stick):
+
+```bash
+houkai sync /mnt/nas/houkai --dry-run    # what would happen
+houkai sync /mnt/nas/houkai
+houkai sync --status                     # which stores take part, and how recent they are
+```
+
+With the folder in the config file, `houkai sync` needs no argument and every
+maintenance tick syncs by itself; so can an agent, with the `sync` tool:
+
+```toml
+[sync]
+dir = "/mnt/nas/houkai"
+```
+
+The folder must exist. Use the same collection name and embedder on each machine.
+Changes arrive at the next sync of the other machine, not at once.
+
+- **Edited on both:** the later text holds. The other is kept, superseded, with the
+  tag `sync-conflict`; `houkai list --tag sync-conflict --include-superseded` shows them.
+- **Deleted on one:** it goes to the trash on the others, unless its text was
+  rewritten there meanwhile.
+- **Most of a store deleted:** refused until you say `--allow-deletes`. If the
+  store was emptied by accident, `--rejoin` fills it from the others.
+- **Clocks** should be roughly right; they decide between two edits of one text.
+
+Things to know:
+
+- The folder holds your memories in the clear, unless an encryption key is set.
+  Then every machine needs the same key.
+- After `houkai privacy erase`, sync, and erase on the other machines too: their
+  trash, journal and backups still hold the text.
+- Do not put the store itself (`.chroma`) in a synced folder.
+- Tracked sources and your entity registry are not synced. Ingest a file on one
+  machine only.
+
+Details: [DESIGN.md](DESIGN.md#42-sync-between-machines).
 
 ## Library usage
 

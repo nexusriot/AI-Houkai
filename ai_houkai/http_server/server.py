@@ -37,12 +37,15 @@ Routes (all JSON in / JSON out):
     POST   /nuke         {confirm}                 delete every memory (guarded)
     POST   /erase        {owner_id?,agent_id?,session_id?,apply?,confirm?,verify?}  erase one scope everywhere (guarded; counts only without apply)
     GET    /privacy/scan?limit=                    which memories hold personal data (no values)
+    POST   /code/verify  {ids?}                    which memories are about code that has changed
+    POST   /code/reanchor {ids?}                   confirm them against the code as it is now
     POST   /journal/compact {keep_days?,before?}   fold the journal's older part into snapshots
     GET    /journal?n=&op=&since=                  audit-journal tail
     GET    /changes?since=&limit=&include=&wait=   what changed after a journal number (long-poll)
     POST   /export       {path,…}                  write a .ahkai archive (server-side path)
     POST   /import       {path,on_conflict?,…}     read a .ahkai archive (server-side path)
     POST   /backup       {path?,tar?}              back up the whole store (server-side path)
+    POST   /sync         {dry_run?}                exchange changes with other machines (configured folder)
     POST   /merge        {target_id,other_id,…}    fold one memory into another
     GET    /memories/{id}/versions                 past text states from the journal
     GET    /tags?include_superseded=               tag usage counts
@@ -72,7 +75,7 @@ Routes (all JSON in / JSON out):
 Optional bearer-token auth: pass ``auth_token`` (or set ``AI_HOUKAI_HTTP_TOKEN``)
 and every request must carry ``Authorization: Bearer <token>``.  ``/health`` and
 ``/ready`` stay reachable so liveness/readiness probes work without the secret.
-``/export``, ``/import`` and ``/backup`` (which read/write server-side paths) additionally
+``/export``, ``/import``, ``/backup`` and ``/sync`` (which read/write server-side paths) additionally
 require a token to be configured at all; a tokenless server refuses them.
 
 A read-only server (``AI_HOUKAI_READ_ONLY=1`` or ``houkai serve --read-only``)
@@ -107,8 +110,8 @@ from ai_houkai.capabilities import (
     registry,
 )
 from ai_houkai import spool
-from ai_houkai.cli.config import (load_answer, load_corecall, load_experimental, load_feedback, load_privacy,
-                                   load_quota)
+from ai_houkai.cli.config import (load_answer, load_code, load_corecall, load_experimental, load_feedback, load_privacy,
+                                   load_quota, load_sync)
 from ai_houkai import prometheus
 from ai_houkai.embed import EmbeddingError, EmbeddingRefused
 from ai_houkai.hooks.config import load_hooks
@@ -120,6 +123,8 @@ from ai_houkai.memory_system.sanitize import remote_default, sanitize_query
 from ai_houkai.memory_system.textmath import fanout_queries
 from ai_houkai.memory_system.autolinks import (MAX_LINKS, MAX_PER_MEMORY,
                                                 StalePlanError)
+from ai_houkai.memory_system.anchors import anchor_label
+from ai_houkai.memory_system.sync import SyncError
 from ai_houkai.memory_system.backup import DEFAULT_DIR, BackupBusyError, BackupError
 from ai_houkai.memory_system.corecall import MIN_COUNT
 from ai_houkai.memory_system.gaps import gap_report, narrowed
@@ -153,6 +158,8 @@ class HttpError(Exception):
 
 def _mem_dict(mem: Any) -> dict[str, Any]:
     return {
+        **({"anchors": [{"repo": a["repo"], "at": anchor_label(a)} for a in mem.anchors]}
+           if mem.anchors else {}),
         "id": mem.id,
         "text": mem.text,
         "type": mem.type,
@@ -183,9 +190,9 @@ def _mem_dict(mem: Any) -> dict[str, Any]:
     }
 
 
-def _hit_dict(mem: Any, score: float,
+def _hit_dict(store: MemoryStore, mem: Any, score: float,
               explanation: dict[str, Any] | None = None) -> dict[str, Any]:
-    d = _mem_dict(mem)
+    d = {**_mem_dict(mem), **store.anchor_info(mem)}
     d["score"] = round(score, 4)
     if explanation is not None:
         d["explain"] = explanation
@@ -463,6 +470,14 @@ def _body_entities(b: dict[str, Any]) -> "tuple[str, ...] | None":
     return tuple(names)
 
 
+def _body_list(b: dict[str, Any], name: str) -> "tuple[Any, ...] | None":
+    """A list the store validates the members of; None when absent."""
+    value = b.get(name)
+    if value is not None and not isinstance(value, list):
+        raise HttpError(400, f"{name}: must be a list")
+    return None if value is None else tuple(value)
+
+
 def _evicted_since(store: MemoryStore, before: int) -> dict[str, int]:
     """How many memories a write moved out, absent when it was none."""
     n = store.quota_evicted - before
@@ -496,6 +511,7 @@ def _remember(store: MemoryStore, m, q, b):
             valid_from=_body_float(b, "valid_from"),
             valid_until=_body_float(b, "valid_until"),
             entities=_body_entities(b),
+            anchors=_body_list(b, "anchors"),
             on_conflict=b.get("on_conflict"),
         )
     except ConflictError as e:
@@ -545,6 +561,7 @@ def _remember_many(store: MemoryStore, m, q, b):
             valid_from=_body_float(it, "valid_from"),
             valid_until=_body_float(it, "valid_until"),
             entities=_body_entities(it),
+            anchors=_body_list(it, "anchors"),
         ))
     started = time.time()
     evicted = store.quota_evicted
@@ -574,7 +591,7 @@ def _get_one(store: MemoryStore, m, q, b):
     if mem is None:
         raise HttpError(404, "memory not found")
     store.note_use([mem.id], "opened")
-    return 200, _mem_dict(mem)
+    return 200, {**_mem_dict(mem), **store.anchor_info(mem)}
 
 
 def _forget(store: MemoryStore, m, q, b):
@@ -612,6 +629,8 @@ def _edit(store: MemoryStore, m, q, b):
         kwargs["valid_until"] = _body_float(b, "valid_until")
     if b.get("entities") is not None:
         kwargs["entities"] = _body_entities(b)
+    if b.get("anchors") is not None:
+        kwargs["anchors"] = _body_list(b, "anchors")
     if b.get("expires_at") is not None:
         # null = unchanged; an explicit 0 clears the TTL.
         kwargs["expires_at"] = _body_float(b, "expires_at")
@@ -781,7 +800,7 @@ def _recall(store: MemoryStore, m, q, b):
         store.note_recall(p["query"], [hit[0].id for hit in hits], narrowed=narrowed(
             *(p.get(name) for name in _NARROWING)))
     if p["context"] and not p["explain"]:
-        return 200, {"results": [{**_hit_dict(mem, s), **extra} for mem, s, extra in hits],
+        return 200, {"results": [{**_hit_dict(store, mem, s), **extra} for mem, s, extra in hits],
                      **verdict}
     if p.get("explain"):
         payload: dict[str, Any] = {}
@@ -789,10 +808,10 @@ def _recall(store: MemoryStore, m, q, b):
             payload["query"] = hits[0][2].pop("_query")
         around = [{name: expl.pop(name) for name in CONTEXT_KEYS if name in expl}
                   for _, _, expl in hits]
-        payload["results"] = [{**_hit_dict(mem, s, expl), **near}
+        payload["results"] = [{**_hit_dict(store, mem, s, expl), **near}
                               for (mem, s, expl), near in zip(hits, around)]
         return 200, {**payload, **verdict}
-    return 200, {"results": [_hit_dict(mem, s) for mem, s in hits], **verdict}
+    return 200, {"results": [_hit_dict(store, mem, s) for mem, s in hits], **verdict}
 
 
 def _compress_threshold(body: dict[str, Any]) -> float:
@@ -1230,6 +1249,34 @@ def _export(store: MemoryStore, m, q, b):
                  "bytes": summary.bytes, "elapsed": round(summary.elapsed, 4)}
 
 
+def _code_verify(store: MemoryStore, m, q, b):
+    """Needs a code root in the server's configuration: a client cannot name a
+    directory to look in."""
+    try:
+        return 200, store.verify_code(_body_list(b, "ids")).to_dict()
+    except KeyError as exc:
+        raise HttpError(404, str(exc.args[0]))
+
+
+def _code_reanchor(store: MemoryStore, m, q, b):
+    try:
+        return 200, store.reanchor(_body_list(b, "ids")).to_dict()
+    except KeyError as exc:
+        raise HttpError(404, str(exc.args[0]))
+
+
+def _sync(store: MemoryStore, m, q, b):
+    """Through the folder in the server's configuration; a client cannot name
+    another."""
+    folder = load_sync()
+    if not folder:
+        raise HttpError(400, "no sync folder is set up on this server")
+    try:
+        return 200, store.sync_with(folder, dry_run=_body_bool(b, "dry_run")).to_dict()
+    except SyncError as exc:
+        raise HttpError(409, str(exc))
+
+
 @_on_disk
 def _backup(store: MemoryStore, m, q, b):
     """Back up the whole store to a server-side path (requires a token, see
@@ -1549,11 +1596,14 @@ _ROUTES: list[Route] = [
     ("POST",   re.compile(r"^/nuke$"),                           _nuke,        True, True),
     ("POST",   re.compile(r"^/erase$"),                          _erase,       True, True),
     ("GET",    re.compile(r"^/privacy/scan$"),                   _privacy_scan, False, True),
+    ("POST",   re.compile(r"^/code/verify$"),                    _code_verify, True, True),
+    ("POST",   re.compile(r"^/code/reanchor$"),                  _code_reanchor, True, True),
     ("POST",   re.compile(r"^/journal/compact$"),                _journal_compact, True, True),
     ("GET",    re.compile(r"^/journal$"),                        _journal,     False, True),
     ("GET",    re.compile(r"^/changes$"),                        _changes,     False, False),
     ("POST",   re.compile(r"^/export$"),                         _export,      True, True),
     ("POST",   re.compile(r"^/import$"),                         _import,      True, True),
+    ("POST",   re.compile(r"^/sync$"),                           _sync,        True, True),
     ("POST",   re.compile(r"^/backup$"),                         _backup,      True, True),
     ("POST",   re.compile(r"^/merge$"),                          _merge,       True, True),
     ("GET",    re.compile(r"^/memories/(?P<id>[^/]+)/versions$"), _versions,   False, True),
@@ -1860,7 +1910,7 @@ def make_server(
         store = MemoryStore(path=path, collection=collection, actor="http",
                             entity_fn=auto_entities(), scope=Scope.from_env(),
                             **load_quota(), **load_feedback(), **load_corecall(),
-                            **load_experimental(), **load_answer(),
+                            **load_experimental(), **load_answer(), **load_code(),
                             **load_privacy())
     lock = threading.Lock()
     handler = build_handler(store, auth_token=auth_token, read_only=read_only,

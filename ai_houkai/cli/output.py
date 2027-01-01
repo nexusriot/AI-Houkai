@@ -11,11 +11,13 @@ from typing import Any, Iterator, Sequence
 
 import typer
 
+from ai_houkai.memory_system.anchors import anchor_label
 from ai_houkai.memory_system.quota import QuotaExceededError
 from ai_houkai.memory_system.store import Memory
 from ai_houkai.timeparse import parse_timestamp
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.panel import Panel
 
@@ -221,7 +223,7 @@ def print_memories_json(rows: list[tuple[Memory, float | None]]) -> None:
     print(json.dumps(out, indent=2))
 
 
-def print_memory_detail(mem: Memory) -> None:
+def print_memory_detail(mem: Memory, *, code: str | None = None) -> None:
     console = Console()
 
     meta = Table.grid(padding=(0, 2))
@@ -242,6 +244,10 @@ def print_memory_detail(mem: Memory) -> None:
     if mem.links:
         links_str = "\n".join(f"  {l.rel} → {l.to[:8]}" for l in mem.links)
         meta.add_row("[bold]links[/]", links_str)
+    if mem.anchors:
+        meta.add_row("[bold]code[/]", escape(
+            "\n".join(f"  {anchor_label(a)}" for a in mem.anchors)
+            + (f"\n  ({code})" if code else "")))
 
     console.print(Panel(mem.text, title=f"[cyan]{mem.id[:8]}[/]", border_style="cyan"))
     console.print(meta)
@@ -265,6 +271,7 @@ def _mem_to_dict(mem: Memory) -> dict[str, Any]:
         "valid_from": mem.valid_from,
         "valid_until": mem.valid_until,
         "links": [{"to": l.to, "rel": l.rel} for l in mem.links],
+        **({"anchors": mem.anchors} if mem.anchors else {}),
         **mem.scope.as_dict(),
     }
 

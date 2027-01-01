@@ -18,6 +18,7 @@ from ai_houkai.crypto import Cipher, EncryptionError, EncryptionKeyError, is_enc
 from ai_houkai.embed import EmbeddingError, EmbeddingRefused
 from ai_houkai.sidecar import DAMAGED
 
+from .anchors import check_anchors
 from .entities import check_entities
 from .facts import fact_problem
 from .gateway import whole
@@ -107,6 +108,7 @@ def _import_row_problem(row: dict[str, Any], meta: dict[str, Any]) -> str | None
         return problem
     try:
         check_entities(meta.get("entities") or [])
+        check_anchors(meta.get("anchors") or [])
     except (TypeError, ValueError) as exc:
         return str(exc)
     return None

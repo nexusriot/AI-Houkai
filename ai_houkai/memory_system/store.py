@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 import warnings
-from collections import Counter, deque
+from collections import deque
 from collections.abc import Collection, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from itertools import islice, repeat
@@ -37,6 +37,7 @@ from ai_houkai.embed import (
     local_embedder,
 )
 
+from .anchors import AnchorsMixin
 from .autolinks import AutolinkMixin
 from .corecall import CorecallMixin
 from .gaps import GapsMixin
@@ -48,7 +49,7 @@ from .cards import CardsMixin
 from .context import ContextMixin
 from .curation import CurationMixin
 from .diary import DiaryMixin
-from .entities import EntityRegistry, check_entities, extract_entities
+from .entities import EntitiesMixin, EntityRegistry, check_entities, extract_entities  # noqa: F401
 from .embedder_guard import EmbedderGuardMixin
 from .facts import FactsMixin
 from .feedback import FeedbackMixin
@@ -63,6 +64,7 @@ from .links import LinksMixin
 from .packing import PackMixin
 from .privacy import PrivacyMixin
 from .quota import QuotaMixin
+from .sync import SyncMixin
 from .sources import SourcesMixin, delete_ledger
 from .timeline import TimelineMixin
 from .trust import TRUST_LEVELS, TrustLevel
@@ -108,7 +110,8 @@ _get_embed_fn = local_embedder
 class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMixin, PackMixin, LinksMixin, ConflictsMixin,
                   PortableMixin, BackupMixin, TimelineMixin, EmbedderGuardMixin, CurationMixin, SourcesMixin, DiaryMixin,
                   WakeupMixin, AutolinkMixin, CorecallMixin, DistillMixin, PrivacyMixin, ErasureMixin, ContextMixin, CardsMixin, FactsMixin,
-                  FeedbackMixin, ConfidenceMixin, GapsMixin, ImplicitMixin, FreshnessMixin):
+                  FeedbackMixin, ConfidenceMixin, GapsMixin, ImplicitMixin, FreshnessMixin, EntitiesMixin, AnchorsMixin,
+                  SyncMixin):
     """Long-term memory backed by ChromaDB with linking, conflict detection,
     and hybrid retrieval.
 
@@ -161,6 +164,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         privacy: Literal["off", "tag", "redact"] = "off",
         pii_kinds: Iterable[str] | None = None,
         encryption_key: str | None = None,
+        code_root: str | Path | None = None,
     ) -> None:
         # Whose memories this store sees and writes; see scoped(). Set before
         # the collection is, which is read through it.
@@ -235,6 +239,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         self._init_implicit(implicit_feedback)
         self._init_confidence(answer_threshold)
         self._init_privacy(privacy, pii_kinds)
+        self._init_anchors(code_root)
         self._registry: tuple[int, EntityRegistry] | None = None
 
         # Process-local runtime metrics (not persisted; reset on restart).
@@ -407,6 +412,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         valid_from: float | None = None,
         valid_until: float | None = None,
         entities: Iterable[str] | None = None,
+        anchors: Iterable[str | Mapping[str, Any]] | None = None,
     ) -> Memory:
         """Validate inputs and construct a :class:`Memory` — no store write, no
         journal, no conflict scan.
@@ -467,53 +473,9 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
             content_hash=content_hash(clean),
             entities=(self._entities_of(clean) if entities is None
                       else check_entities(entities)),
+            anchors=self._anchors_of(anchors),
             **self._scope.as_dict(),
         )
-
-    def entity_registry(self) -> EntityRegistry:
-        """The user's entity registry, re-read when its file changes."""
-        path = EntityRegistry.path_for(self.path, self.collection_name)
-        try:
-            stamp = path.stat().st_mtime_ns
-        except FileNotFoundError:
-            return EntityRegistry()
-        if self._registry is None or self._registry[0] != stamp:
-            self._registry = (stamp, EntityRegistry.load(path))
-        return self._registry[1]
-
-    def _entities_of(self, text: str, *, query: bool = False) -> list[str]:
-        """Names in *text*; for a stored text only when extraction is on."""
-        fn = self._entity_fn or (extract_entities if query else None)
-        if fn is None:
-            return []
-        if fn is extract_entities:
-            return extract_entities(text, registry=self.entity_registry())
-        return check_entities(fn(text))
-
-    def backfill_entities(self, *, apply: bool = False) -> dict[str, Any]:
-        """Record entities on memories that have none, without re-embedding.
-
-        Returns how many would change and the most frequent names; nothing is
-        written unless *apply*.
-        """
-        registry = self.entity_registry()
-        fn = self._entity_fn if self._entity_fn not in (None, extract_entities) else None
-        found, changes = {}, []
-        for mem in self._get_all_memories():
-            if not mem.entities:
-                names = (check_entities(fn(mem.text)) if fn
-                         else extract_entities(mem.text, registry=registry))
-                if names:
-                    found[mem.id] = names
-                    changes.append((mem.to_dict(), mem))
-                    mem.entities = check_entities(names)
-        if apply:
-            with self.as_actor("entities"):
-                self._save_edits(changes)
-            self._metric_calls["edit"] += len(changes)
-        top = Counter(n for names in found.values() for n in names)
-        return {"memories": len(found), "applied": apply,
-                "top": sorted(top.items(), key=lambda p: (-p[1], p[0]))[:20]}
 
     def remember(
         self,
@@ -534,6 +496,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         valid_from: float | None = None,
         valid_until: float | None = None,
         entities: Iterable[str] | None = None,
+        anchors: Iterable[str | Mapping[str, Any]] | None = None,
     ) -> Memory:
         """Store a new memory.
 
@@ -555,6 +518,10 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
 
         ``entities`` lists the names the memory is about. Omitted, they are
         found by the store's ``entity_fn``, if it has one.
+
+        ``anchors`` ties the memory to code in the store's ``code_root``: a
+        ``path``, a ``path:10-20``, or a ``path#text`` the file must go on
+        containing. :meth:`verify_code` says when that code has changed.
         """
         if on_conflict is not None:
             _validate_choice(on_conflict, CONFLICT_POLICIES, "on_conflict")
@@ -568,6 +535,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
             polarity=polarity, expires_at=expires_at, ttl_seconds=ttl_seconds,
             pinned=pinned, trust=trust,
             valid_from=valid_from, valid_until=valid_until, entities=entities,
+            anchors=anchors,
         )
         policy = on_conflict if on_conflict is not None else self._conflict_policy
         cfn = contradiction_fn or self._contradiction_fn
@@ -839,6 +807,7 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         valid_from: float | None = None,
         valid_until: float | None = None,
         entities: Iterable[str] | None = None,
+        anchors: Iterable[str | Mapping[str, Any]] | None = None,
     ) -> Memory:
         """Update fields of an existing memory in place, keeping its id.
 
@@ -862,7 +831,8 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
         rejected — the same thing :meth:`remember` does with it, so a value
         does not mean one thing on write and another on edit. ``entities``
         replaces the recorded names; otherwise a text change re-extracts them
-        when the store has an ``entity_fn``.
+        when the store has an ``entity_fn``. ``anchors`` replaces what ties
+        the memory to code; ``[]`` unties it.
         """
         mem = self.get(memory_id)
         if mem is None:
@@ -918,6 +888,8 @@ class MemoryStore(GatewayMixin, ScopeMixin, QuotaMixin, LinkIndexMixin, RecallMi
                     mem.entities = self._entities_of(new_text)
         if entities is not None:
             mem.entities = check_entities(entities)
+        if anchors is not None:
+            mem.anchors = self._anchors_of(anchors)
 
         after = mem.to_dict()
         if after == before:

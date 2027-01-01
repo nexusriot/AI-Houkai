@@ -62,6 +62,8 @@ from .diary import CheckpointResult
 from .entities import EntityRegistry
 from .facts import TIMELINE_LIMIT, FactQuery, FactResult
 from .feedback import FeedbackSignal
+from .anchors import CodeReport
+from .sync import SyncReport
 from .backup import BackupSummary
 from .journal import JournalEntry
 from .link_index import LinkIndexReport
@@ -122,6 +124,7 @@ class AsyncMemoryStore:
         privacy: Literal["off", "tag", "redact"] = "off",
         pii_kinds: Iterable[str] | None = None,
         encryption_key: str | None = None,
+        code_root: str | Path | None = None,
         scope: "Scope | Mapping[str, Any] | None" = None,
     ) -> None:
         self.sync = MemoryStore(
@@ -161,6 +164,7 @@ class AsyncMemoryStore:
             privacy=privacy,
             pii_kinds=pii_kinds,
             encryption_key=encryption_key,
+            code_root=code_root,
         )
         # Single thread: ChromaDB (SQLite) is not thread-safe under writes.
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="houkai")
@@ -220,6 +224,7 @@ class AsyncMemoryStore:
         valid_from: float | None = None,
         valid_until: float | None = None,
         entities: Iterable[str] | None = None,
+        anchors: Iterable[str | Mapping[str, Any]] | None = None,
     ) -> Memory:
         return await self.run(
             self.sync.remember,
@@ -235,7 +240,7 @@ class AsyncMemoryStore:
             trust=trust,
             idempotent=idempotent,
             valid_from=valid_from,
-            valid_until=valid_until, entities=entities,
+            valid_until=valid_until, entities=entities, anchors=anchors,
             on_conflict=on_conflict,
             contradiction_fn=contradiction_fn,
         )
@@ -280,6 +285,7 @@ class AsyncMemoryStore:
         valid_from: float | None = None,
         valid_until: float | None = None,
         entities: Iterable[str] | None = None,
+        anchors: Iterable[str | Mapping[str, Any]] | None = None,
     ) -> Memory:
         """Update fields of an existing memory in place — see MemoryStore.edit."""
         return await self.run(
@@ -287,7 +293,7 @@ class AsyncMemoryStore:
             text=text, type=type, tags=tags, importance=importance,
             polarity=polarity, expires_at=expires_at, source=source,
             pinned=pinned, trust=trust,
-            valid_from=valid_from, valid_until=valid_until, entities=entities,
+            valid_from=valid_from, valid_until=valid_until, entities=entities, anchors=anchors,
         )
 
     async def nuke(self) -> int:
@@ -987,6 +993,29 @@ class AsyncMemoryStore:
                           verify: bool = True) -> dict[str, Any]:
         """Erase one scope everywhere — see MemoryStore.erase_scope."""
         return await self.run(self.sync.erase_scope, scope, apply=apply, verify=verify)
+
+    async def verify_code(self, memory_ids: Iterable[str] | None = None, *,
+                          root: str | Path | None = None) -> CodeReport:
+        return await self.run(self.sync.verify_code, memory_ids, root=root)
+
+    async def code_status(self, mem: Memory) -> str | None:
+        return await self.run(self.sync.code_status, mem)
+
+    async def anchor_info(self, mem: Memory) -> dict[str, Any]:
+        return await self.run(self.sync.anchor_info, mem)
+
+    async def reanchor(self, memory_ids: Iterable[str] | None = None, *,
+                       root: str | Path | None = None) -> CodeReport:
+        return await self.run(self.sync.reanchor, memory_ids, root=root)
+
+    async def sync_with(self, folder: str | Path, *, dry_run: bool = False,
+                        allow_deletes: bool = False, rejoin: bool = False) -> SyncReport:
+        """One round of sync through *folder* — see MemoryStore.sync_with."""
+        return await self.run(self.sync.sync_with, folder, dry_run=dry_run,
+                              allow_deletes=allow_deletes, rejoin=rejoin)
+
+    async def sync_status(self, folder: str | Path) -> dict[str, Any]:
+        return await self.run(self.sync.sync_status, folder)
 
     async def compact_journal(self, *, keep_days: float = 30.0,
                               before: float | None = None) -> CompactSummary:

@@ -389,6 +389,18 @@ the tag), a default project for a server, and `project` on facts and lists.
 
 ---
 
+## Code anchors and sync · M each
+
+| Item | State |
+|---|---|
+| **Memories tied to code** | Built ([DESIGN.md](DESIGN.md) §41). A memory names the code it is about; `houkai verify` and packs say when it changed. `tests/test_anchors.py` |
+| **Sync between machines** | Built (§42). Stores merge through a shared folder, without a server. `tests/test_replica.py`, `tests/test_sync.py` |
+
+Left out: following renamed files, marks in the wake-up block, syncing one scope
+only, and syncing ingest records and the entity registry.
+
+---
+
 ## Known limits, not scheduled
 
 - **Corpus-lexical recall is a linear scan** — about 4.5 ms at 25k rows, growing

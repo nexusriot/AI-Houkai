@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover — non-POSIX platforms degrade to no lo
 
 from ai_houkai.sidecar import DAMAGED, quarantine
 
+from .anchors import MAX_ANCHORS
 from .entities import normalise
 from .gateway import whole
 from .trust import worst_trust
@@ -199,6 +200,8 @@ class CurationMixin:
         # so a tag only it carried vanished from the whole collection.
         target.tags = list(dict.fromkeys([*target.tags, *other.tags]))
         target.entities = normalise([*target.entities, *other.entities])
+        target.anchors += [a for a in other.anchors if a not in target.anchors]
+        del target.anchors[MAX_ANCHORS:]
 
         existing = {(lnk.to, lnk.rel) for lnk in target.links}
         there = self.get_many(lnk.to for lnk in other.links)

@@ -76,11 +76,14 @@ ROUTES: dict[str, str] = {
     "erase_scope": "POST /erase",
     "pii_scan": "GET /privacy/scan",
     "compact_journal": "POST /journal/compact",
+    "verify_code": "POST /code/verify",
+    "reanchor": "POST /code/reanchor",
     "journal_tail": "GET /journal",
     "changes": "GET /changes",
     "export": "POST /export",
     "import_": "POST /import",
     "backup": "POST /backup",
+    "sync": "POST /sync",
     "list_tags": "GET /tags",
     "rename_tag": "POST /tags/rename",
     "merge_tags": "POST /tags/merge",
@@ -484,6 +487,21 @@ class HoukaiClient:
 
     def backup(self, path: str | None = None, **options: Any) -> dict[str, Any]:
         return self._call("backup", body={**_given({"path": path}), **options})
+
+    def sync(self, dry_run: bool = False) -> dict[str, Any]:
+        """Have the server exchange changes with the user's other machines,
+        through the folder it is configured with."""
+        return self._call("sync", body={"dry_run": dry_run})
+
+    def verify_code(self, memory_ids: list[str] | None = None) -> dict[str, Any]:
+        """Which memories are about code that has changed, by the checkout the
+        server was given."""
+        return self._call("verify_code", body=_given({"ids": memory_ids}))
+
+    def reanchor(self, memory_ids: list[str] | None = None) -> dict[str, Any]:
+        """Confirm these memories against the code as it is now; without ids,
+        only follow lines that moved."""
+        return self._call("reanchor", body=_given({"ids": memory_ids}))
 
     def compact_journal(self, **options: Any) -> dict[str, Any]:
         """Fold older journal history into snapshots. *options*: keep_days, before."""
